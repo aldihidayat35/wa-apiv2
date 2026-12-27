@@ -1,0 +1,97 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --ink: #10100f;
+  --paper: #fffbf2;
+  --paper-muted: #f7f1e3;
+  --mint: #56ebc0;
+  --mint-soft: #a2f9db;
+  --lemon: #fff367;
+  --lilac: #d9b7fa;
+  --success: #096343;
+  --success-bg: #d7f9e8;
+  --danger: #aa2336;
+  --danger-bg: #fde2e6;
+  --warm-line: #e3dac5;
+}
+
+html,
+body {
+  font-family: 'Nunito Sans', ui-rounded, system-ui, -apple-system, sans-serif;
+  background-color: var(--paper);
+  color: var(--ink);
+  overflow-x: clip;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Comic halftone dot pattern for the Mint Pop banner */
+.halftone-lemon {
+  background-image: radial-gradient(rgba(16, 16, 15, 0.22) 1.5px, transparent 1.5px);
+  background-size: 8px 8px;
+}
+
+/* Crisp Mint Pop utilities */
+.pop-card {
+  background-color: var(--paper);
+  border: 2px solid var(--ink);
+  border-radius: 14px;
+  box-shadow: 3px 4px 0px var(--ink);
+}
+
+.pop-btn {
+  border: 2px solid var(--ink);
+  border-radius: 12px;
+  box-shadow: 2px 3px 0px var(--ink);
+  font-weight: 800;
+  transition: transform 80ms ease, box-shadow 80ms ease, background-color 120ms ease;
+}
+
+.pop-btn:hover:not(:disabled) {
+  transform: translate(-1px, -1px);
+  box-shadow: 3px 4px 0px var(--ink);
+}
+
+.pop-btn:active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow: 0px 1px 0px var(--ink);
+}
+
+.pop-btn:focus-visible,
+.pop-focus:focus-visible {
+  outline: 3px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.pop-wordmark {
+  font-style: italic;
+  font-weight: 900;
+  letter-spacing: -0.04em;
+  color: #ffffff;
+  -webkit-text-stroke: 2.2px var(--ink);
+  text-shadow: 3px 3px 0px var(--ink);
+}
+
+@keyframes pop-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(-10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-pop-toast-in {
+  animation: pop-toast-in 180ms ease-out both;
+}

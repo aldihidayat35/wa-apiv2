@@ -1,0 +1,896 @@
+package httpapi
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/projekgowa/app/internal/auth"
+	"github.com/projekgowa/app/internal/ws"
+)
+
+func verifyHMACSHA256(secret string, body []byte, sigHeader string) bool {
+	if secret == "" {
+		return false
+	}
+	sig := strings.TrimSpace(sigHeader)
+	sig = strings.TrimPrefix(sig, "sha256=")
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	expected := hex.EncodeToString(mac.Sum(nil))
+	return hmac.Equal([]byte(strings.ToLower(expected)), []byte(strings.ToLower(sig)))
+}
+
+func computeHMACSHA256(secret string, body []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+type waHookPayload struct {
+	EventType        string `json:"event_type"` // message | ack
+	GatewayAccount   string `json:"gateway_account"`
+	GatewayMessageID string `json:"gateway_message_id"`
+	WAJID            string `json:"wa_jid"`
+	Phone            string `json:"phone"`
+	SenderName       string `json:"sender_name"`
+	FromMe           bool   `json:"from_me"`
+	ContentType      string `json:"content_type"`
+	Body             string `json:"body"`
+	QuotedGatewayID  string `json:"quoted_gateway_id"`
+	DeliveryStatus   string `json:"delivery_status"` // sent | delivered | read | failed
+	Source           string `json:"source"`          // instagram | referral | whatsapp
+}
+
+func (s *Server) handleWhatsAppWebhook(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "read_error"})
+		return
+	}
+	sig := r.Header.Get("X-Hub-Signature-256")
+	simBypass := s.cfg.SimulationMode && r.Header.Get("X-Simulator-Internal") == "true"
+	if !simBypass && s.cfg.GowaWebhookSec != "" {
+		if !verifyHMACSHA256(s.cfg.GowaWebhookSec, body, sig) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid_signature"})
+			return
+		}
+	}
+
+	// Detect GOWA v10.9.0 native webhook envelope ({event, device_id, payload}) vs simulator flat payload
+	var probe struct {
+		Event    string          `json:"event"`
+		DeviceID string          `json:"device_id"`
+		Payload  json.RawMessage `json:"payload"`
+	}
+	if json.Unmarshal(body, &probe) == nil && probe.Event != "" && len(probe.Payload) > 0 {
+		res, status := s.processNativeGowaWebhook(r.Context(), probe.Event, probe.DeviceID, probe.Payload)
+		writeJSON(w, status, res)
+		return
+	}
+
+	var p waHookPayload
+	if err := json.Unmarshal(body, &p); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_payload"})
+		return
+	}
+	res, status, err := s.processWhatsAppEvent(r.Context(), p)
+	if err != nil {
+		writeJSON(w, status, map[string]any{"error": "process_failed", "message": err.Error()})
+		return
+	}
+	writeJSON(w, status, res)
+}
+
+func (s *Server) processNativeGowaWebhook(ctx context.Context, event, deviceID string, rawPayload json.RawMessage) (map[string]any, int) {
+	if deviceID == "" {
+		deviceID = s.cfg.GowaDeviceID
+	}
+	switch {
+	case strings.HasPrefix(event, "device."):
+		s.hub.BroadcastToRoles(ws.Event{Type: "gateway.status", Payload: s.gw.Status(ctx)}, "owner")
+		s.hub.BroadcastToRoles(ws.Event{Type: "gowa.device", Payload: map[string]any{"event": event, "device_id": deviceID}}, "owner")
+		return map[string]any{"status": "device_event_broadcast", "event": event}, http.StatusOK
+
+	case event == "message":
+		var mp struct {
+			ID                string `json:"id"`
+			ChatID            string `json:"chat_id"`
+			From              string `json:"from"`
+			SenderDisplayName string `json:"sender_display_name"`
+			FromName          string `json:"from_name"`
+			IsFromMe          bool   `json:"is_from_me"`
+			Body              string `json:"body"`
+			Message           string `json:"message"`
+			Text              string `json:"text"`
+			Caption           string `json:"caption"`
+			RepliedToID       string `json:"replied_to_id"`
+		}
+		if err := json.Unmarshal(rawPayload, &mp); err != nil || mp.ID == "" {
+			return map[string]any{"status": "ignored"}, http.StatusOK
+		}
+		msgBody := mp.Body
+		if strings.TrimSpace(msgBody) == "" {
+			if strings.TrimSpace(mp.Message) != "" {
+				msgBody = mp.Message
+			} else if strings.TrimSpace(mp.Text) != "" {
+				msgBody = mp.Text
+			} else if strings.TrimSpace(mp.Caption) != "" {
+				msgBody = mp.Caption
+			}
+		}
+		chatJID := mp.ChatID
+		if chatJID == "" {
+			chatJID = mp.From
+		}
+		senderName := mp.SenderDisplayName
+		if senderName == "" {
+			senderName = mp.FromName
+		}
+		if senderName == "" {
+			senderName = strings.Split(chatJID, "@")[0]
+		}
+		// Never store status@broadcast into business inbox
+		if chatJID == "status@broadcast" {
+			return map[string]any{"status": "status_ignored"}, http.StatusOK
+		}
+		// Store DM/group event (default ai_mode='manual' in live mode!)
+		res, _, _ := s.processWhatsAppEvent(ctx, waHookPayload{
+			EventType:        "message",
+			GatewayAccount:   deviceID,
+			GatewayMessageID: mp.ID,
+			WAJID:            chatJID,
+			Phone:            strings.Split(chatJID, "@")[0],
+			SenderName:       senderName,
+			FromMe:           mp.IsFromMe,
+			ContentType:      "text",
+			Body:             msgBody,
+			QuotedGatewayID:  mp.RepliedToID,
+			Source:           "whatsapp",
+		})
+		upsertChatLastMessage(ctx, s.pool, chatLastMsgRow{
+			DeviceID:    deviceID,
+			ChatJID:     chatJID,
+			MessageID:   mp.ID,
+			SenderName:  senderName,
+			IsFromMe:    mp.IsFromMe,
+			Content:     msgBody,
+			MessageTime: time.Now(),
+		})
+		s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+			"event": event, "device_id": deviceID, "chat_jid": chatJID, "message_id": mp.ID,
+		}}, "owner")
+		if !mp.IsFromMe && !strings.HasSuffix(chatJID, "@g.us") && res != nil && res["status"] == "stored" && strings.TrimSpace(msgBody) != "" {
+			if cid, ok := res["conversation_id"].(uuid.UUID); ok {
+				s.scheduleInboundAI(cid, deviceID, chatJID)
+			}
+		}
+		return map[string]any{"status": "native_message_processed", "event": event}, http.StatusOK
+
+	case event == "message.reaction":
+		var rp struct {
+			ChatID            string `json:"chat_id"`
+			From              string `json:"from"`
+			ReactedMessageID  string `json:"reacted_message_id"`
+			TargetMessageID   string `json:"target_message_id"`
+			MessageID         string `json:"message_id"`
+			ID                string `json:"id"`
+			Reaction          string `json:"reaction"`
+			Emoji             string `json:"emoji"`
+			SenderID          string `json:"sender_id"`
+			SenderJID         string `json:"sender_jid"`
+			SenderDisplayName string `json:"sender_display_name"`
+			FromName          string `json:"from_name"`
+			IsFromMe          bool   `json:"is_from_me"`
+			TargetPreview     string `json:"target_preview"`
+		}
+		if err := json.Unmarshal(rawPayload, &rp); err != nil {
+			return map[string]any{"status": "ignored"}, http.StatusOK
+		}
+		chatJID := rp.ChatID
+		if chatJID == "" {
+			chatJID = rp.From
+		}
+		if chatJID == "status@broadcast" {
+			return map[string]any{"status": "status_ignored"}, http.StatusOK
+		}
+		targetMsgID := rp.ReactedMessageID
+		if targetMsgID == "" {
+			targetMsgID = rp.TargetMessageID
+		}
+		if targetMsgID == "" {
+			targetMsgID = rp.MessageID
+		}
+		if targetMsgID == "" {
+			targetMsgID = rp.ID
+		}
+		emoji := rp.Reaction
+		if emoji == "" {
+			emoji = rp.Emoji
+		}
+		senderJID := rp.SenderID
+		if senderJID == "" {
+			senderJID = rp.SenderJID
+		}
+		if senderJID == "" {
+			senderJID = rp.From
+		}
+		if rp.IsFromMe {
+			senderJID = "me"
+		}
+		senderName := rp.SenderDisplayName
+		if senderName == "" {
+			senderName = rp.FromName
+		}
+		if rp.IsFromMe {
+			senderName = "Anda"
+		} else if senderName == "" && chatJID != "" {
+			senderName = strings.Split(chatJID, "@")[0]
+		}
+		targetPreview := rp.TargetPreview
+		if targetPreview == "" && chatJID != "" {
+			var mt, fn, cnt string
+			if s.pool.QueryRow(ctx, `
+				SELECT media_type, filename, content FROM chat_last_messages
+				WHERE device_id = $1 AND chat_jid = $2 AND message_id = $3
+			`, deviceID, chatJID, targetMsgID).Scan(&mt, &fn, &cnt) == nil {
+				targetPreview = formatReactionTargetLabel(mt, fn, cnt)
+			}
+		}
+		if targetMsgID != "" && senderJID != "" {
+			_ = upsertChatReaction(ctx, s.pool, deviceID, chatJID, targetMsgID, senderJID, senderName, rp.IsFromMe, emoji, targetPreview, time.Now())
+		}
+		s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+			"event": event, "device_id": deviceID, "chat_jid": chatJID, "message_id": targetMsgID, "emoji": emoji,
+		}}, "owner")
+		return map[string]any{"status": "native_reaction_processed", "event": event}, http.StatusOK
+
+	case event == "message.ack":
+		var ap struct {
+			IDs     []string `json:"ids"`
+			Receipt string   `json:"receipt_type"`
+		}
+		_ = json.Unmarshal(rawPayload, &ap)
+		for _, mid := range ap.IDs {
+			_, _, _ = s.processWhatsAppEvent(ctx, waHookPayload{
+				EventType: "ack", GatewayAccount: deviceID, GatewayMessageID: mid, DeliveryStatus: ap.Receipt,
+			})
+		}
+		s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{"event": event, "device_id": deviceID}}, "owner")
+		return map[string]any{"status": "ack_processed"}, http.StatusOK
+
+	default:
+		var anyMap map[string]any
+		_ = json.Unmarshal(rawPayload, &anyMap)
+		s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+			"event": event, "device_id": deviceID, "chat_jid": anyMap["chat_id"],
+		}}, "owner")
+		return map[string]any{"status": "event_forwarded", "event": event}, http.StatusOK
+	}
+}
+
+func (s *Server) processWhatsAppEvent(ctx context.Context, p waHookPayload) (map[string]any, int, error) {
+	if p.GatewayAccount == "" {
+		p.GatewayAccount = s.cfg.GowaDeviceID
+	}
+	if p.EventType == "" {
+		p.EventType = "message"
+	}
+	if p.ContentType == "" {
+		p.ContentType = "text"
+	}
+	if p.GatewayMessageID == "" {
+		return nil, http.StatusBadRequest, fmt.Errorf("gateway_message_id wajib diisi")
+	}
+
+	// Receipt / ACK event updates delivery_status without creating duplicate messages or triggering takeover
+	if p.EventType == "ack" {
+		st := p.DeliveryStatus
+		if st == "" {
+			st = "delivered"
+		}
+		_, err := s.pool.Exec(ctx, `
+			UPDATE messages SET delivery_status = $3
+			WHERE gateway_account = $1 AND gateway_message_id = $2
+		`, p.GatewayAccount, p.GatewayMessageID, st)
+		if err != nil {
+			return nil, http.StatusInternalServerError, err
+		}
+		s.hub.BroadcastToRoles(ws.Event{Type: "inbox.ack", Payload: map[string]any{"gateway_message_id": p.GatewayMessageID, "status": st}}, "owner")
+		return map[string]any{"status": "ack_updated", "gateway_message_id": p.GatewayMessageID}, http.StatusOK, nil
+	}
+
+	if p.WAJID == "" {
+		return nil, http.StatusBadRequest, fmt.Errorf("wa_jid wajib diisi")
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+	defer tx.Rollback(ctx)
+
+	// Deduplication check: if gateway_message_id already exists, return cleanly without takeover!
+	var existingID uuid.UUID
+	var existingOrigin string
+	err = tx.QueryRow(ctx, `
+		SELECT id, origin FROM messages
+		WHERE gateway_account = $1 AND gateway_message_id = $2
+		LIMIT 1
+	`, p.GatewayAccount, p.GatewayMessageID).Scan(&existingID, &existingOrigin)
+	if err == nil {
+		// Echo of our own sent message -> optionally update status, NEVER treat as phone takeover
+		if p.FromMe && p.DeliveryStatus != "" {
+			_, _ = tx.Exec(ctx, `UPDATE messages SET delivery_status = $2 WHERE id = $1`, existingID, p.DeliveryStatus)
+		}
+		_ = tx.Commit(ctx)
+		return map[string]any{
+			"status":     "duplicate_ignored",
+			"message_id": existingID,
+			"origin":     existingOrigin,
+			"takeover":   false,
+		}, http.StatusOK, nil
+	}
+
+	// Upsert customer
+	phone := p.Phone
+	if phone == "" {
+		phone = strings.TrimSuffix(p.WAJID, "@s.whatsapp.net")
+	}
+	senderName := strings.TrimSpace(p.SenderName)
+	if senderName == "" {
+		senderName = phone
+	}
+	source := p.Source
+	if source == "" {
+		source = "whatsapp"
+	}
+
+	var customerID uuid.UUID
+	convBrandID, _ := s.resolveBrandForDevice(ctx, p.GatewayAccount)
+	err = tx.QueryRow(ctx, `SELECT id FROM customers WHERE brand_id = $1 AND wa_jid = $2 LIMIT 1`, convBrandID, p.WAJID).Scan(&customerID)
+	if err != nil {
+		customerID = uuid.New()
+		_, err = tx.Exec(ctx, `
+			INSERT INTO customers (id, brand_id, wa_jid, phone, name, avatar_seed, latest_source)
+			VALUES ($1, $2, $3, $4, $5, $6, $7)
+		`, customerID, convBrandID, p.WAJID, phone, senderName, strings.ToLower(strings.Split(senderName, " ")[0]), source)
+		if err != nil {
+			return nil, http.StatusInternalServerError, err
+		}
+	}
+
+	// Upsert conversation (safe default: 'manual' in LIVE mode, 'copilot' in simulator mode)
+	defaultAIMode := "copilot"
+	if s.cfg.GowaMode == "live" {
+		defaultAIMode = "manual"
+	}
+	var convID uuid.UUID
+	var curAIMode string
+	err = tx.QueryRow(ctx, `SELECT id, ai_mode FROM conversations WHERE customer_id = $1 FOR UPDATE`, customerID).Scan(&convID, &curAIMode)
+	if err != nil {
+		convID = uuid.New()
+		curAIMode = defaultAIMode
+		_, err = tx.Exec(ctx, `
+			INSERT INTO conversations (id, brand_id, gateway_device_id, customer_id, ai_mode, unread_count, chat_version)
+			VALUES ($1, $2, $3, $4, $5, 0, 1)
+		`, convID, convBrandID, p.GatewayAccount, customerID, defaultAIMode)
+		if err != nil {
+			return nil, http.StatusInternalServerError, err
+		}
+	} else {
+		_, _ = tx.Exec(ctx, `UPDATE conversations SET gateway_device_id = CASE WHEN $2 <> '' THEN $2 ELSE gateway_device_id END WHERE id = $1`, convID, p.GatewayAccount)
+	}
+
+	// Lookup quoted message if any
+	var quotedID *uuid.UUID
+	if p.QuotedGatewayID != "" {
+		var qid uuid.UUID
+		if err := tx.QueryRow(ctx, `SELECT id FROM messages WHERE gateway_account=$1 AND gateway_message_id=$2 LIMIT 1`, p.GatewayAccount, p.QuotedGatewayID).Scan(&qid); err == nil {
+			quotedID = &qid
+		}
+	}
+
+	direction := "inbound"
+	origin := "customer"
+	deliveryStatus := "delivered"
+	unreadDelta := 1
+	takeover := false
+
+	if p.FromMe {
+		// New outbound message not matching our own stored gateway_message_id => manual reply from Owner's phone!
+		direction = "outbound"
+		origin = "owner_phone"
+		deliveryStatus = "sent"
+		unreadDelta = 0
+		takeover = true
+	}
+
+	msgID := uuid.New()
+	now := time.Now().UTC()
+	_, err = tx.Exec(ctx, `
+		INSERT INTO messages (id, conversation_id, gateway_account, gateway_message_id, direction, origin, content_type, body, quoted_message_id, delivery_status, sent_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+	`, msgID, convID, p.GatewayAccount, p.GatewayMessageID, direction, origin, p.ContentType, p.Body, quotedID, deliveryStatus, now)
+	if err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+
+	preview := p.Body
+	if len(preview) > 120 {
+		preview = preview[:120] + "…"
+	}
+	cancelledDrafts := 0
+	if takeover {
+		// U10: owner phone reply switches conversation to manual and cancels pending AI drafts
+		_, _ = tx.Exec(ctx, `
+			UPDATE conversations
+			SET ai_mode = 'manual',
+			    last_message_at = $2,
+			    last_message_preview = $3,
+			    chat_version = chat_version + 1,
+			    updated_at = NOW()
+			WHERE id = $1
+		`, convID, now, preview)
+		tag, _ := tx.Exec(ctx, `
+			UPDATE ai_runs SET status = 'cancelled', error_message = 'Dibatalkan otomatis karena owner membalas dari HP'
+			WHERE conversation_id = $1 AND status = 'drafted'
+		`, convID)
+		cancelledDrafts = int(tag.RowsAffected())
+	} else {
+		_, _ = tx.Exec(ctx, `
+			UPDATE conversations
+			SET unread_count = unread_count + $2,
+			    last_message_at = $3,
+			    last_message_preview = $4,
+			    chat_version = chat_version + 1,
+			    updated_at = NOW()
+			WHERE id = $1
+		`, convID, unreadDelta, now, preview)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+
+	evt := map[string]any{
+		"conversation_id":  convID,
+		"message_id":       msgID,
+		"origin":           origin,
+		"direction":        direction,
+		"body":             p.Body,
+		"takeover":         takeover,
+		"cancelled_drafts": cancelledDrafts,
+	}
+	s.hub.BroadcastToRoles(ws.Event{Type: "inbox.message", Payload: evt}, "owner")
+
+	return map[string]any{
+		"status":           "stored",
+		"conversation_id":  convID,
+		"message_id":       msgID,
+		"origin":           origin,
+		"takeover":         takeover,
+		"cancelled_drafts": cancelledDrafts,
+	}, http.StatusOK, nil
+}
+
+func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	brandFilter, allowed, st, msg := s.resolveBrandFilter(r.Context(), r, p)
+	if st != 0 {
+		writeJSON(w, st, map[string]any{"error": "forbidden", "message": msg})
+		return
+	}
+	var allowedCS []uuid.UUID
+	if p.Role == "worker" {
+		_, _, allowedCS = s.loadUserAssignedBrands(r.Context(), p.UserID)
+		if brandFilter != nil && !s.userHasBrandAccess(r.Context(), p, *brandFilter, true) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "cs_forbidden", "message": "Anda tidak memiliki akses CS untuk brand ini"})
+			return
+		}
+		if len(allowedCS) == 0 {
+			writeJSON(w, http.StatusOK, map[string]any{"items": []any{}})
+			return
+		}
+		_ = allowed
+	}
+	q := strings.TrimSpace(strings.ToLower(r.URL.Query().Get("q")))
+	filter := strings.TrimSpace(strings.ToLower(r.URL.Query().Get("filter")))
+
+	args := []any{q}
+	sql := `
+		SELECT cv.id, cv.brand_id, b.name, b.color_token, cv.gateway_device_id,
+		       cv.customer_id, c.name, c.phone, c.wa_jid, c.avatar_seed, c.latest_source,
+		       cv.ai_mode, cv.is_muted, cv.unread_count, cv.last_message_at, cv.last_message_preview,
+		       cv.active_order_id, cv.chat_version,
+		       (SELECT COUNT(*)::bigint FROM orders o WHERE o.customer_id = c.id AND o.brand_id = cv.brand_id AND o.status IN ('draft','awaiting_initial_payment','active')) AS active_orders_count,
+		       (SELECT COUNT(*)::bigint FROM ai_runs ar WHERE ar.conversation_id = cv.id AND ar.status = 'drafted') AS draft_count
+		FROM conversations cv
+		JOIN customers c ON c.id = cv.customer_id
+		JOIN brands b ON b.id = cv.brand_id
+		WHERE ($1 = '' OR lower(c.name) LIKE '%' || $1 || '%' OR c.phone LIKE '%' || $1 || '%' OR lower(cv.last_message_preview) LIKE '%' || $1 || '%')
+	`
+	if brandFilter != nil {
+		args = append(args, *brandFilter)
+		sql += fmt.Sprintf(" AND cv.brand_id = $%d", len(args))
+	} else if p.Role == "worker" {
+		args = append(args, allowedCS)
+		sql += fmt.Sprintf(" AND cv.brand_id = ANY($%d)", len(args))
+	}
+	switch filter {
+	case "unread":
+		sql += " AND cv.unread_count > 0"
+	case "manual", "copilot", "auto":
+		sql += fmt.Sprintf(" AND cv.ai_mode = '%s'", filter)
+	}
+	sql += " ORDER BY cv.last_message_at DESC NULLS LAST LIMIT 100"
+
+	rows, err := s.pool.Query(r.Context(), sql, args...)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "db_error"})
+		return
+	}
+	defer rows.Close()
+
+	type row struct {
+		ID                 uuid.UUID  `json:"id"`
+		BrandID            uuid.UUID  `json:"brand_id"`
+		BrandName          string     `json:"brand_name"`
+		BrandColor         string     `json:"brand_color"`
+		GatewayDeviceID    string     `json:"gateway_device_id"`
+		CustomerID         uuid.UUID  `json:"customer_id"`
+		CustomerName       string     `json:"customer_name"`
+		CustomerPhone      string     `json:"customer_phone"`
+		WAJID              string     `json:"wa_jid"`
+		AvatarSeed         string     `json:"avatar_seed"`
+		LatestSource       string     `json:"latest_source"`
+		AIMode             string     `json:"ai_mode"`
+		IsMuted            bool       `json:"is_muted"`
+		UnreadCount        int        `json:"unread_count"`
+		LastMessageAt      *time.Time `json:"last_message_at"`
+		LastMessagePreview string     `json:"last_message_preview"`
+		ActiveOrderID      *uuid.UUID `json:"active_order_id"`
+		ChatVersion        int64      `json:"chat_version"`
+		ActiveOrdersCount  int64      `json:"active_orders_count"`
+		DraftCount         int64      `json:"draft_count"`
+	}
+	items := make([]row, 0)
+	for rows.Next() {
+		var it row
+		if err := rows.Scan(&it.ID, &it.BrandID, &it.BrandName, &it.BrandColor, &it.GatewayDeviceID, &it.CustomerID, &it.CustomerName, &it.CustomerPhone, &it.WAJID, &it.AvatarSeed, &it.LatestSource, &it.AIMode, &it.IsMuted, &it.UnreadCount, &it.LastMessageAt, &it.LastMessagePreview, &it.ActiveOrderID, &it.ChatVersion, &it.ActiveOrdersCount, &it.DraftCount); err == nil {
+			items = append(items, it)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleGetConversationMessages(w http.ResponseWriter, r *http.Request) {
+	convID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_id"})
+		return
+	}
+	ctx := r.Context()
+
+	var custID, convBrandID uuid.UUID
+	var custName, custPhone, waJID, aiMode string
+	var isMuted bool
+	var activeOrderID *uuid.UUID
+	var chatVersion int64
+	err = s.pool.QueryRow(ctx, `
+		SELECT cv.customer_id, cv.brand_id, c.name, c.phone, c.wa_jid, cv.ai_mode, cv.is_muted, cv.active_order_id, cv.chat_version
+		FROM conversations cv JOIN customers c ON c.id = cv.customer_id
+		WHERE cv.id = $1
+	`, convID).Scan(&custID, &convBrandID, &custName, &custPhone, &waJID, &aiMode, &isMuted, &activeOrderID, &chatVersion)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	if p, ok := auth.PrincipalFromContext(ctx); ok && p.Role == "worker" {
+		if !s.userHasBrandAccess(ctx, p, convBrandID, true) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "cs_forbidden", "message": "Akses CS ke percakapan brand ini tidak diizinkan"})
+			return
+		}
+	}
+
+	// Mark read on open
+	_, _ = s.pool.Exec(ctx, `UPDATE conversations SET unread_count = 0 WHERE id = $1 AND unread_count > 0`, convID)
+
+	// Messages (oldest -> newest)
+	type msgItem struct {
+		ID               uuid.UUID  `json:"id"`
+		GatewayMessageID *string    `json:"gateway_message_id"`
+		Direction        string     `json:"direction"`
+		Origin           string     `json:"origin"`
+		ContentType      string     `json:"content_type"`
+		Body             string     `json:"body"`
+		QuotedMessageID  *uuid.UUID `json:"quoted_message_id"`
+		DeliveryStatus   string     `json:"delivery_status"`
+		SentAt           time.Time  `json:"sent_at"`
+	}
+	msgs := make([]msgItem, 0)
+	mrows, err := s.pool.Query(ctx, `
+		SELECT id, gateway_message_id, direction, origin, content_type, body, quoted_message_id, delivery_status, sent_at
+		FROM messages WHERE conversation_id = $1 ORDER BY sent_at ASC LIMIT 200
+	`, convID)
+	if err == nil {
+		defer mrows.Close()
+		for mrows.Next() {
+			var m msgItem
+			if err := mrows.Scan(&m.ID, &m.GatewayMessageID, &m.Direction, &m.Origin, &m.ContentType, &m.Body, &m.QuotedMessageID, &m.DeliveryStatus, &m.SentAt); err == nil {
+				msgs = append(msgs, m)
+			}
+		}
+	}
+
+	// Customer's orders for right context panel
+	type orderSummary struct {
+		ID                    uuid.UUID  `json:"id"`
+		OrderCode             string     `json:"order_code"`
+		Title                 string     `json:"title"`
+		Status                string     `json:"status"`
+		PaymentStatus         string     `json:"payment_status"`
+		JobStatus             string     `json:"job_status"`
+		NetAmount             int64      `json:"net_amount"`
+		PaidAmount            int64      `json:"paid_amount"`
+		RemainingAmount       int64      `json:"remaining_amount"`
+		NeedsOwnerPrice       bool       `json:"needs_owner_price"`
+		HasApprovedSubmission bool       `json:"has_approved_submission"`
+		DeadlineAt            *time.Time `json:"deadline_at"`
+		CreatedAt             time.Time  `json:"created_at"`
+	}
+	orders := make([]orderSummary, 0)
+	orows, err := s.pool.Query(ctx, `
+		SELECT o.id, o.order_code, o.title, o.status, o.payment_status,
+		       COALESCE(a.status, 'pending_assignment') AS job_status,
+		       o.net_amount, o.paid_amount, o.remaining_amount, o.needs_owner_price,
+		       (o.approved_submission_id IS NOT NULL) AS has_approved_submission,
+		       o.deadline_at, o.created_at
+		FROM orders o
+		LEFT JOIN assignments a ON a.order_id = o.id
+		WHERE o.customer_id = $1
+		ORDER BY o.created_at DESC
+	`, custID)
+	if err == nil {
+		defer orows.Close()
+		for orows.Next() {
+			var o orderSummary
+			if err := orows.Scan(&o.ID, &o.OrderCode, &o.Title, &o.Status, &o.PaymentStatus, &o.JobStatus, &o.NetAmount, &o.PaidAmount, &o.RemainingAmount, &o.NeedsOwnerPrice, &o.HasApprovedSubmission, &o.DeadlineAt, &o.CreatedAt); err == nil {
+				orders = append(orders, o)
+			}
+		}
+	}
+
+	// Pending AI drafts
+	type aiDraft struct {
+		ID            uuid.UUID       `json:"id"`
+		Intent        string          `json:"intent"`
+		DraftReply    string          `json:"draft_reply"`
+		ChatVersion   int64           `json:"chat_version"`
+		StructuredOut json.RawMessage `json:"structured_out"`
+		Status        string          `json:"status"`
+		TokensIn      int             `json:"tokens_in"`
+		TokensOut     int             `json:"tokens_out"`
+		CostIDR       int64           `json:"cost_idr"`
+		CreatedAt     time.Time       `json:"created_at"`
+	}
+	drafts := make([]aiDraft, 0)
+	drows, err := s.pool.Query(ctx, `
+		SELECT id, intent, draft_reply, chat_version, structured_out, status, tokens_in, tokens_out, cost_idr, created_at
+		FROM ai_runs WHERE conversation_id = $1 AND status = 'drafted' ORDER BY created_at DESC LIMIT 5
+	`, convID)
+	if err == nil {
+		defer drows.Close()
+		for drows.Next() {
+			var d aiDraft
+			if err := drows.Scan(&d.ID, &d.Intent, &d.DraftReply, &d.ChatVersion, &d.StructuredOut, &d.Status, &d.TokensIn, &d.TokensOut, &d.CostIDR, &d.CreatedAt); err == nil {
+				drafts = append(drafts, d)
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"conversation": map[string]any{
+			"id":              convID,
+			"customer_id":     custID,
+			"customer_name":   custName,
+			"customer_phone":  custPhone,
+			"wa_jid":          waJID,
+			"ai_mode":         aiMode,
+			"is_muted":        isMuted,
+			"active_order_id": activeOrderID,
+			"chat_version":    chatVersion,
+		},
+		"messages":  msgs,
+		"orders":    orders,
+		"ai_drafts": drafts,
+	})
+}
+
+func (s *Server) handleUpdateConversation(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	convID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_id"})
+		return
+	}
+	var req struct {
+		AIMode        *string    `json:"ai_mode"`
+		IsMuted       *bool      `json:"is_muted"`
+		ActiveOrderID *uuid.UUID `json:"active_order_id"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
+		return
+	}
+	if req.AIMode != nil {
+		m := strings.ToLower(*req.AIMode)
+		if m != "manual" && m != "copilot" && m != "auto" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_ai_mode"})
+			return
+		}
+		_, _ = s.pool.Exec(r.Context(), `UPDATE conversations SET ai_mode=$2, chat_version=chat_version+1, updated_at=NOW() WHERE id=$1`, convID, m)
+		if m == "manual" {
+			_, _ = s.pool.Exec(r.Context(), `UPDATE ai_runs SET status='cancelled', error_message='Owner beralih ke mode manual' WHERE conversation_id=$1 AND status='drafted'`, convID)
+		}
+		s.audit(r.Context(), p, "conversation.ai_mode_changed", "conversation", convID.String(), map[string]any{"ai_mode": m})
+	}
+	if req.IsMuted != nil {
+		_, _ = s.pool.Exec(r.Context(), `UPDATE conversations SET is_muted=$2, updated_at=NOW() WHERE id=$1`, convID, *req.IsMuted)
+	}
+	if req.ActiveOrderID != nil {
+		_, _ = s.pool.Exec(r.Context(), `UPDATE conversations SET active_order_id=$2, updated_at=NOW() WHERE id=$1`, convID, *req.ActiveOrderID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "updated"})
+}
+
+func (s *Server) handleSendConversationMessage(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	convID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_id"})
+		return
+	}
+	var req struct {
+		Body            string     `json:"body"`
+		QuotedMessageID *uuid.UUID `json:"quoted_message_id"`
+		Takeover        bool       `json:"takeover"`
+	}
+	if err := readJSON(r, &req); err != nil || strings.TrimSpace(req.Body) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "empty_message", "message": "Isi pesan wajib diisi"})
+		return
+	}
+
+	var waJID, convDeviceID string
+	var convBrandID uuid.UUID
+	err = s.pool.QueryRow(r.Context(), `
+		SELECT c.wa_jid, cv.brand_id, COALESCE(cv.gateway_device_id,'')
+		FROM conversations cv JOIN customers c ON c.id = cv.customer_id WHERE cv.id = $1
+	`, convID).Scan(&waJID, &convBrandID, &convDeviceID)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	if p != nil && p.Role == "worker" && !s.userHasBrandAccess(r.Context(), p, convBrandID, true) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "cs_forbidden", "message": "Akses CS ke percakapan brand ini tidak diizinkan"})
+		return
+	}
+	replyDevice := strings.TrimSpace(convDeviceID)
+	if replyDevice == "" {
+		replyDevice = s.cfg.GowaDeviceID
+	}
+
+	var gwMsgID *string
+	var gwErr error
+	deliveryStatus := "sent"
+	if live, ok := s.liveGOWA(); ok {
+		code, raw, lerr := live.ProxyJSON(r.Context(), http.MethodPost, "/send/message", replyDevice, map[string]any{
+			"phone":   waJID,
+			"message": req.Body,
+		})
+		if lerr != nil || code < 200 || code >= 300 {
+			gwErr = lerr
+			deliveryStatus = "queued"
+		} else {
+			var parsed struct {
+				Results struct {
+					MessageID string `json:"message_id"`
+				} `json:"results"`
+			}
+			_ = json.Unmarshal(raw, &parsed)
+			if parsed.Results.MessageID != "" {
+				idCopy := parsed.Results.MessageID
+				gwMsgID = &idCopy
+			}
+		}
+	} else {
+		resp, err := s.gw.SendText(r.Context(), struct {
+			To              string `json:"to"`
+			Body            string `json:"body"`
+			QuotedMessageID string `json:"quoted_message_id,omitempty"`
+		}{To: waJID, Body: req.Body})
+		if err != nil {
+			gwErr = err
+			deliveryStatus = "queued"
+		} else if resp.GatewayMessageID != "" {
+			idCopy := resp.GatewayMessageID
+			gwMsgID = &idCopy
+		}
+	}
+
+	msgID := uuid.New()
+	now := time.Now().UTC()
+	_, err = s.pool.Exec(r.Context(), `
+		INSERT INTO messages (id, conversation_id, gateway_account, gateway_message_id, direction, origin, content_type, body, quoted_message_id, delivery_status, sent_at)
+		VALUES ($1, $2, $3, $4, 'outbound', 'owner_ui', 'text', $5, $6, $7, $8)
+	`, msgID, convID, replyDevice, gwMsgID, req.Body, req.QuotedMessageID, deliveryStatus, now)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "db_error"})
+		return
+	}
+
+	preview := req.Body
+	if len(preview) > 120 {
+		preview = preview[:120] + "…"
+	}
+	if req.Takeover {
+		_, _ = s.pool.Exec(r.Context(), `
+			UPDATE conversations SET ai_mode='manual', last_message_at=$2, last_message_preview=$3, chat_version=chat_version+1, updated_at=NOW() WHERE id=$1
+		`, convID, now, preview)
+	} else {
+		_, _ = s.pool.Exec(r.Context(), `
+			UPDATE conversations SET last_message_at=$2, last_message_preview=$3, chat_version=chat_version+1, updated_at=NOW() WHERE id=$1
+		`, convID, now, preview)
+	}
+	// Cancel any pending AI draft because owner replied manually
+	_, _ = s.pool.Exec(r.Context(), `UPDATE ai_runs SET status='cancelled', error_message='Owner membalas manual' WHERE conversation_id=$1 AND status='drafted'`, convID)
+	s.audit(r.Context(), p, "inbox.message_sent", "conversation", convID.String(), map[string]any{"delivery_status": deliveryStatus, "takeover": req.Takeover})
+	s.hub.BroadcastToRoles(ws.Event{Type: "inbox.message", Payload: map[string]any{"conversation_id": convID, "message_id": msgID, "origin": "owner_ui", "body": req.Body}}, "owner")
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"message_id":         msgID,
+		"gateway_message_id": gwMsgID,
+		"delivery_status":    deliveryStatus,
+		"gateway_error":      errStr(gwErr),
+	})
+}
+
+func errStr(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func (s *Server) handleSimWhatsAppInbound(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.SimulationMode {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "simulation_disabled"})
+		return
+	}
+	var p waHookPayload
+	if err := readJSON(r, &p); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
+		return
+	}
+	if p.GatewayMessageID == "" {
+		p.GatewayMessageID = fmt.Sprintf("SIM-IN-%d", time.Now().UnixNano())
+	}
+	res, code, err := s.processWhatsAppEvent(r.Context(), p)
+	if err != nil {
+		writeJSON(w, code, map[string]any{"error": "sim_failed", "message": err.Error()})
+		return
+	}
+	// Trigger real signed webhook path sanity helper? Return result directly
+	_ = bytes.NewReader(nil)
+	writeJSON(w, code, res)
+}

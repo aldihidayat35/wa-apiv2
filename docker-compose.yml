@@ -1,0 +1,130 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=256MB"
+      - "-c"
+      - "work_mem=4MB"
+      - "-c"
+      - "maintenance_work_mem=64MB"
+      - "-c"
+      - "max_connections=60"
+      - "-c"
+      - "effective_cache_size=512MB"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-gowa_biz}
+      POSTGRES_USER: ${POSTGRES_USER:-pingapp}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      TZ: UTC
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - internal
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-pingapp} -d ${POSTGRES_DB:-gowa_biz}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  gowa:
+    image: ghcr.io/aldinokemal/go-whatsapp-web-multidevice:v10.9.0
+    restart: unless-stopped
+    environment:
+      APP_PORT: "3000"
+      APP_HOST: "0.0.0.0"
+      APP_TIMEZONE: ${APP_TIMEZONE:-Asia/Jakarta}
+      APP_BASIC_AUTH: ${GOWA_BASIC_AUTH:?GOWA_BASIC_AUTH is required}
+      WHATSAPP_WEBHOOK: http://backend:8080/hooks/whatsapp
+      WHATSAPP_WEBHOOK_SECRET: ${GOWA_WEBHOOK_SECRET:?GOWA_WEBHOOK_SECRET is required}
+      WHATSAPP_WEBHOOK_EVENTS: message,message.reaction,message.revoked,message.edited,message.ack
+      WHATSAPP_AUTO_DOWNLOAD_MEDIA: "true"
+      WHATSAPP_AUTO_REPLY: ""
+      APP_UI_ENABLED: "false"
+      MCP_ENABLED: "false"
+    volumes:
+      - gowa_storages:/app/storages
+      - gowa_statics:/app/statics
+    networks:
+      - internal
+    mem_limit: 256m
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      APP_NAME: ${APP_NAME:-Ping!}
+      APP_WORKSPACE_NAME: ${APP_WORKSPACE_NAME:-Bisnis Jasa WA}
+      APP_HOST: "0.0.0.0"
+      APP_PORT: "8080"
+      APP_TIMEZONE: ${APP_TIMEZONE:-Asia/Jakarta}
+      APP_STATIC_DIR: /app/web
+      UPLOAD_DIR: /app/uploads
+      SIMULATION_MODE: ${SIMULATION_MODE:-false}
+      SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET is required}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      DATABASE_URL: postgres://${POSTGRES_USER:-pingapp}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-gowa_biz}?sslmode=disable
+      GOWA_MODE: ${GOWA_MODE:-live}
+      GOWA_BASE_URL: http://gowa:3000
+      GOWA_BASIC_AUTH: ${GOWA_BASIC_AUTH}
+      GOWA_WEBHOOK_SECRET: ${GOWA_WEBHOOK_SECRET}
+      GOWA_DEVICE_ID: ${GOWA_DEVICE_ID:-default}
+      GOWA_BUSINESS_PHONE: ${GOWA_BUSINESS_PHONE:-}
+      AI_MODE: ${AI_MODE:-simulator}
+      AI_BASE_URL: ${AI_BASE_URL:-}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_MODEL: ${AI_MODEL:-GLM-5.3-Flash}
+      PAYMENT_MODE: ${PAYMENT_MODE:-simulator}
+      PAYMENT_PROVIDER: ${PAYMENT_PROVIDER:-simulator}
+      PAYMENT_API_KEY: ${PAYMENT_API_KEY:-}
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-}
+    volumes:
+      - app_uploads:/app/uploads
+    networks:
+      - internal
+    mem_limit: 384m
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./deploy/landing:/srv/landing:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    networks:
+      - internal
+    mem_limit: 128m
+
+volumes:
+  pgdata:
+  gowa_storages:
+  gowa_statics:
+  app_uploads:
+  caddy_data:
+  caddy_config:
+
+networks:
+  internal:
+    driver: bridge

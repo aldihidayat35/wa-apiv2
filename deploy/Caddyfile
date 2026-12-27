@@ -1,0 +1,27 @@
+{$DOMAIN:localhost} {
+	encode gzip zstd
+
+	# API, WebSocket, webhooks, and health probes -> Go backend
+	handle /api/* {
+		reverse_proxy backend:8080
+	}
+	handle /hooks/* {
+		reverse_proxy backend:8080
+	}
+	handle /ws {
+		reverse_proxy backend:8080
+	}
+	handle /healthz {
+		reverse_proxy backend:8080
+	}
+	handle /readyz {
+		reverse_proxy backend:8080
+	}
+
+	# Dashboard SPA (served from Go backend static dir).
+	# If hosting a separate marketing landing page on "/", move the SPA to "/app/*"
+	# or a dedicated subdomain (e.g. app.example.com) and serve /srv/landing at "/".
+	handle {
+		reverse_proxy backend:8080
+	}
+}

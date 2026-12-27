@@ -1,0 +1,22 @@
+# Portable toolchain & local data (never commit)
+.tools/
+.local/
+uploads/
+*.log
+*.exe
+
+# Live standalone GOWA files (separate from app source)
+storages/
+statics/
+whatsapp.exe
+.env
+.env.dev
+start-gowa.bat
+start-gowa.ps1
+
+# Build & dependency artifacts
+node_modules/
+frontend/node_modules/
+frontend/dist/
+backend/bin/
+backend/tmp/
