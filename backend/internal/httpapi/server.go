@@ -22,6 +22,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/projekgowa/app/internal/ai"
 	"github.com/projekgowa/app/internal/auth"
 	"github.com/projekgowa/app/internal/config"
 	"github.com/projekgowa/app/internal/gateway"
@@ -45,6 +46,8 @@ type Server struct {
 	historyLoaderOverride func(ctx context.Context, brandID, custID, convID uuid.UUID) ClientHistoryContext
 	attachmentFetcher     func(ctx context.Context, deviceID, chatJID, gwMsgID, sourcePath string) ([]byte, error)
 	attachmentWaitMax     time.Duration
+	visionProofAnalyzer   func(ctx context.Context, imgBytes []byte, mimeType string, expectedAmt int64, caption string) ai.PaymentProofAnalysis
+	visionImageAnalyzer   func(ctx context.Context, imgBytes []byte, mimeType, caption, contextHint string) ai.VisionImageResult
 	fileAckMu             sync.Mutex
 	fileAckLastSent       map[uuid.UUID]time.Time
 }

@@ -237,48 +237,59 @@ func (s *Server) triggerAIEscalation(ctx context.Context, p escalationParams) (e
 	}
 
 	var msgText string
-	if strings.TrimSpace(p.ClientMessage) != "" || strings.TrimSpace(p.CustomerName) != "" || strings.TrimSpace(p.CustomerPhone) != "" {
-		devLabel := strings.TrimSpace(p.DeviceID)
-		if devLabel == "" {
-			devLabel = "-"
+	devLabel := strings.TrimSpace(p.DeviceID)
+	if devLabel == "" {
+		devLabel = "-"
+	}
+	cName := strings.TrimSpace(p.CustomerName)
+	cPhone := strings.TrimSpace(p.CustomerPhone)
+	if cPhone == "" && strings.TrimSpace(p.CustomerWAJID) != "" {
+		cPhone = strings.Split(strings.TrimSpace(p.CustomerWAJID), "@")[0]
+	}
+	clientLabel := cName
+	if cPhone != "" && cPhone != cName {
+		if clientLabel != "" {
+			clientLabel += " (" + cPhone + ")"
+		} else {
+			clientLabel = cPhone
 		}
-		cName := strings.TrimSpace(p.CustomerName)
-		cPhone := strings.TrimSpace(p.CustomerPhone)
-		if cPhone == "" && strings.TrimSpace(p.CustomerWAJID) != "" {
-			cPhone = strings.Split(strings.TrimSpace(p.CustomerWAJID), "@")[0]
-		}
-		clientLabel := cName
-		if cPhone != "" && cPhone != cName {
-			if clientLabel != "" {
-				clientLabel += " (" + cPhone + ")"
-			} else {
-				clientLabel = cPhone
-			}
-		}
-		if clientLabel == "" {
-			clientLabel = "Pelanggan"
-		}
-		quote := strings.TrimSpace(p.ClientMessage)
-		if len(quote) > 400 {
-			quote = quote[:400] + "…"
-		}
-		reasonLine := strings.TrimSpace(p.Summary)
-		if reasonLine == "" {
-			reasonLine = "Perlu dicek langsung oleh owner"
-		}
-		msgText = fmt.Sprintf("🔔 [%s] Perlu Cek Owner (Sesi: %s)\nKlien: %s\nAlasan: %s",
-			brandName, devLabel, clientLabel, reasonLine)
+	}
+	if clientLabel == "" {
+		clientLabel = "Pelanggan"
+	}
+	quote := strings.TrimSpace(p.ClientMessage)
+	if len([]rune(quote)) > 400 {
+		quote = string([]rune(quote)[:400]) + "…"
+	}
+	reasonLine := strings.TrimSpace(p.Summary)
+	if reasonLine == "" {
+		reasonLine = "Perlu dicek langsung oleh owner"
+	}
+
+	isPriceQuote := p.ReasonCategory == "needs_owner_price" || p.ReasonCategory == "custom_quote"
+	if isPriceQuote {
+		msgText = fmt.Sprintf("💰 *CEK HARGA FLEKSIBEL*\n\n• Brand: %s\n• Referensi: %s\n• Sesi WA: %s\n• Klien: %s",
+			brandName, refLabel, devLabel, clientLabel)
+		msgText += "\n\n📝 *Detail Tugas*\n" + reasonLine
 		if quote != "" {
-			msgText += fmt.Sprintf("\n\nPesan klien:\n\"%s\"", quote)
+			msgText += fmt.Sprintf("\n\n💬 *Pesan Klien*\n\"%s\"", quote)
 		}
 		if q := strings.TrimSpace(p.Question); q != "" {
-			msgText += "\n\nCatatan: " + q
+			msgText += "\n\n📌 *Catatan*\n" + q
 		}
-		msgText += "\n\n💬 *Reply pesan ini* dengan jawaban/arahan singkat Anda — AI akan merapikannya dengan sopan dan langsung mengirimkannya ke klien."
-		msgText += "\n\nBuka chat di Ping!: " + internalLink
+		msgText += "\n\n👉 *Reply pesan ini dengan harga fix*\n• Contoh: 150k dp 50k\n• Contoh: 150k lunas\n• Contoh: 200k (DP 20–30% otomatis)"
+		msgText += "\n\n🔗 Buka di Ping!:\n" + internalLink
 	} else {
-		msgText = fmt.Sprintf("%s • %s. %s %s Buka percakapan di Ping! untuk meninjau (perlu login): %s",
-			brandName, refLabel, strings.TrimSpace(p.Summary), strings.TrimSpace(p.Question), internalLink)
+		msgText = fmt.Sprintf("🔔 *PERLU CEK OWNER*\n\n• Brand: %s\n• Sesi WA: %s\n• Klien: %s\n• Referensi: %s\n• Alasan: %s",
+			brandName, devLabel, clientLabel, refLabel, reasonLine)
+		if quote != "" {
+			msgText += fmt.Sprintf("\n\n💬 *Pesan Klien*\n\"%s\"", quote)
+		}
+		if q := strings.TrimSpace(p.Question); q != "" {
+			msgText += "\n\n📌 *Catatan*\n" + q
+		}
+		msgText += "\n\n👉 *Reply pesan ini* dengan jawaban/arahan singkat — AI akan merapikannya dengan sopan dan langsung mengirimkannya ke klien."
+		msgText += "\n\n🔗 Buka di Ping!:\n" + internalLink
 	}
 
 	ownerJID := ownerPhone + "@s.whatsapp.net"

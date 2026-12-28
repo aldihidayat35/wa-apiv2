@@ -79,12 +79,13 @@ type BrandDPRule struct {
 }
 
 type stageInboundAttachment struct {
-	Filename   string
-	MimeType   string
-	SizeBytes  int64
-	BodyBase64 string
-	StorageKey string
-	AIContexts []ai.AttachmentContext
+	Filename     string
+	MimeType     string
+	SizeBytes    int64
+	BodyBase64   string
+	StorageKey   string
+	AIContexts   []ai.AttachmentContext
+	PaymentProof *paymentProofAlertPayload
 }
 
 type stageTurnResult struct {
@@ -1640,37 +1641,159 @@ func (s *Server) sendOutboundStageQRIS(ctx context.Context, convID uuid.UUID, de
 	return gwMsgID, nil
 }
 
-func (s *Server) sendOwnerDPVerificationAlert(ctx context.Context, brandID, orderID, convID, invID uuid.UUID, orderCode, invCode, deviceID string, amount int64, paymentRef string) (string, string, error) {
-	brandName, _ := s.loadBrandNameAndColor(ctx, brandID)
+type ownerPaymentAlertParams struct {
+	BrandID    uuid.UUID
+	OrderID    uuid.UUID
+	ConvID     uuid.UUID
+	InvID      uuid.UUID
+	OrderCode  string
+	InvCode    string
+	DeviceID   string
+	Amount     int64
+	PaymentRef string
+	Proof      *paymentProofAlertPayload
+}
+
+func formatOwnerPaymentVerificationMessage(
+	brandName, orderCode, payLabel, invCode, clientLabel string,
+	expectedAmt int64,
+	paymentRef string,
+	proof *paymentProofAlertPayload,
+) string {
+	var b strings.Builder
+	b.WriteString("💳 *VERIFIKASI PEMBAYARAN*\n\n")
+	b.WriteString(fmt.Sprintf("• Brand: %s\n", strings.TrimSpace(brandName)))
+	b.WriteString(fmt.Sprintf("• Pesanan: %s\n", strings.TrimSpace(orderCode)))
+	b.WriteString(fmt.Sprintf("• Jenis: %s\n", strings.TrimSpace(payLabel)))
+	b.WriteString(fmt.Sprintf("• Invoice: %s\n", strings.TrimSpace(invCode)))
+	if strings.TrimSpace(clientLabel) != "" {
+		b.WriteString(fmt.Sprintf("• Klien: %s\n", strings.TrimSpace(clientLabel)))
+	}
+	b.WriteString(fmt.Sprintf("• Tagihan: %s\n", formatRupiahID(expectedAmt)))
+
+	b.WriteString("\n🔍 *Hasil Analisis Bukti Transfer*\n")
+	if proof != nil && proof.Analysis != nil && proof.Analysis.Analyzed {
+		a := proof.Analysis
+		statusLabel := "⚠️ Tidak terbaca"
+		switch strings.ToLower(strings.TrimSpace(a.Status)) {
+		case "berhasil":
+			statusLabel = "✅ Berhasil"
+		case "pending":
+			statusLabel = "⏳ Pending"
+		case "gagal":
+			statusLabel = "❌ Gagal"
+		}
+		b.WriteString(fmt.Sprintf("• Status: %s\n", statusLabel))
+
+		if a.Amount > 0 {
+			cmp := ""
+			switch {
+			case a.Amount == expectedAmt:
+				cmp = " (✅ COCOK dengan tagihan)"
+			case a.Amount > expectedAmt:
+				cmp = fmt.Sprintf(" (⚠️ SELISIH LEBIH %s dari tagihan)", formatRupiahID(a.Amount-expectedAmt))
+			default:
+				cmp = fmt.Sprintf(" (⚠️ SELISIH KURANG %s dari tagihan)", formatRupiahID(expectedAmt-a.Amount))
+			}
+			b.WriteString(fmt.Sprintf("• Nominal: %s%s\n", formatRupiahID(a.Amount), cmp))
+		} else {
+			b.WriteString("• Nominal: Tidak terbaca (⚠️ cek manual di gambar)\n")
+		}
+		if strings.TrimSpace(a.Channel) != "" {
+			b.WriteString(fmt.Sprintf("• Kanal: %s\n", strings.TrimSpace(a.Channel)))
+		}
+		if strings.TrimSpace(a.SenderName) != "" {
+			b.WriteString(fmt.Sprintf("• Pengirim: %s\n", strings.TrimSpace(a.SenderName)))
+		}
+		if strings.TrimSpace(a.Timestamp) != "" {
+			b.WriteString(fmt.Sprintf("• Waktu: %s\n", strings.TrimSpace(a.Timestamp)))
+		}
+		if strings.TrimSpace(a.ReferenceID) != "" {
+			b.WriteString(fmt.Sprintf("• Ref: %s\n", strings.TrimSpace(a.ReferenceID)))
+		}
+		if strings.TrimSpace(a.Notes) != "" {
+			b.WriteString(fmt.Sprintf("• Catatan: %s\n", strings.TrimSpace(a.Notes)))
+		}
+		if !a.IsPaymentProof {
+			b.WriteString("⚠️ *Perhatian:* Gambar terdeteksi bukan bukti transfer standar — mohon cek manual.\n")
+		}
+	} else if proof != nil && len(proof.ImageBytes) > 0 {
+		fb := "Analisis otomatis belum tersedia."
+		if proof.Analysis != nil && strings.TrimSpace(proof.Analysis.FallbackNote) != "" {
+			fb = strings.TrimSpace(proof.Analysis.FallbackNote)
+		}
+		b.WriteString(fmt.Sprintf("• ⚠️ %s\n", fb))
+		if strings.TrimSpace(paymentRef) != "" {
+			b.WriteString(fmt.Sprintf("• File: %s\n", strings.TrimSpace(paymentRef)))
+		}
+	} else {
+		b.WriteString("• Klien mengabarkan sudah bayar tanpa melampirkan screenshot bukti.\n")
+		if strings.TrimSpace(paymentRef) != "" {
+			b.WriteString(fmt.Sprintf("• Ref: %s\n", strings.TrimSpace(paymentRef)))
+		}
+	}
+
+	b.WriteString("\n👉 *Reply pesan ini dengan:*\n")
+	b.WriteString("ACC — jika dana sudah masuk & sesuai")
+	return b.String()
+}
+
+func (s *Server) sendOwnerPaymentVerificationAlert(ctx context.Context, p ownerPaymentAlertParams) (string, string, error) {
+	brandName, _ := s.loadBrandNameAndColor(ctx, p.BrandID)
 	var invType string
-	_ = s.pool.QueryRow(ctx, `SELECT COALESCE(invoice_type, 'dp') FROM invoices WHERE id = $1`, invID).Scan(&invType)
+	_ = s.pool.QueryRow(ctx, `SELECT COALESCE(invoice_type, 'dp') FROM invoices WHERE id = $1`, p.InvID).Scan(&invType)
 	payLabel := "DP"
-	if invType == "settlement" || invType == "addon" || strings.HasPrefix(strings.ToUpper(invCode), "INV-SET") || strings.HasPrefix(strings.ToUpper(invCode), "INV-REV") {
+	if invType == "settlement" || invType == "addon" || strings.HasPrefix(strings.ToUpper(p.InvCode), "INV-SET") || strings.HasPrefix(strings.ToUpper(p.InvCode), "INV-REV") {
 		payLabel = "Pelunasan"
-	} else if invType == "full" || strings.HasPrefix(strings.ToUpper(invCode), "INV-FULL-") {
+	} else if invType == "full" || strings.HasPrefix(strings.ToUpper(p.InvCode), "INV-FULL-") {
 		payLabel = "Pembayaran Lunas (Awal)"
 	}
+
+	clientLabel := ""
+	var cName, cPhone string
+	if s.pool.QueryRow(ctx, `
+		SELECT COALESCE(c.name, ''), COALESCE(c.phone, '')
+		FROM orders o JOIN customers c ON c.id = o.customer_id
+		WHERE o.id = $1
+	`, p.OrderID).Scan(&cName, &cPhone) == nil {
+		clientLabel = strings.TrimSpace(cName)
+		cPhone = strings.TrimSpace(cPhone)
+		if cPhone != "" && cPhone != clientLabel {
+			if clientLabel != "" {
+				clientLabel += " (" + cPhone + ")"
+			} else {
+				clientLabel = cPhone
+			}
+		}
+	}
+
 	gcfg := s.loadGlobalSettings(ctx)
 	ownerPhone := normalizeOwnerWAPhone(gcfg.OwnerWANumber)
 	if ownerPhone == "" {
 		errMsg := "Nomor WhatsApp Owner belum diatur di Pengaturan Global."
-		s.notifyOwnersEscalation(ctx, brandID, "Verifikasi "+payLabel+" Tertunda • "+brandName,
-			fmt.Sprintf("%s • Pesanan %s • %s %s. %s", brandName, orderCode, payLabel, formatRupiahID(amount), errMsg), orderID.String())
+		s.notifyOwnersEscalation(ctx, p.BrandID, "Verifikasi "+payLabel+" Tertunda • "+brandName,
+			fmt.Sprintf("%s • Pesanan %s • %s %s. %s", brandName, p.OrderCode, payLabel, formatRupiahID(p.Amount), errMsg), p.OrderID.String())
 		return "", "", fmt.Errorf("%s", errMsg)
 	}
 
-	refPart := ""
-	if strings.TrimSpace(paymentRef) != "" {
-		refPart = " Ref: " + strings.TrimSpace(paymentRef) + "."
-	}
-	ownerMsg := fmt.Sprintf("%s • Pesanan %s • %s %s (Invoice %s).%s Klien mengabarkan sudah bayar. Mohon cek dana masuk. Jika sudah sesuai, balas langsung pesan ini dengan ACC.",
-		brandName, orderCode, payLabel, formatRupiahID(amount), invCode, refPart)
-
+	ownerMsg := formatOwnerPaymentVerificationMessage(brandName, p.OrderCode, payLabel, p.InvCode, clientLabel, p.Amount, p.PaymentRef, p.Proof)
 	ownerJID := ownerPhone + "@s.whatsapp.net"
-	dev := strings.TrimSpace(deviceID)
+	dev := strings.TrimSpace(p.DeviceID)
 	if dev == "" {
-		if devs := s.listDeviceIDsForBrand(ctx, brandID); len(devs) > 0 {
+		if devs := s.listDeviceIDsForBrand(ctx, p.BrandID); len(devs) > 0 {
 			dev = devs[0]
+		}
+	}
+
+	hasImage := p.Proof != nil && len(p.Proof.ImageBytes) > 0
+	filename := "bukti-bayar.jpg"
+	mimeType := "image/jpeg"
+	if hasImage {
+		if fn := strings.TrimSpace(p.Proof.Filename); fn != "" {
+			filename = fn
+		}
+		if mt := strings.TrimSpace(p.Proof.MimeType); strings.HasPrefix(strings.ToLower(mt), "image/") {
+			mimeType = mt
 		}
 	}
 
@@ -1678,44 +1801,92 @@ func (s *Server) sendOwnerDPVerificationAlert(ctx context.Context, brandID, orde
 	var sendErr error
 	if live, ok := s.liveGOWA(); ok {
 		dev = s.resolveLiveSendDevice(ctx, live, dev)
-		code, raw, err := live.ProxyJSON(ctx, http.MethodPost, "/send/message", dev, map[string]any{
-			"phone":   ownerJID,
-			"message": ownerMsg,
-		})
-		if err != nil {
-			sendErr = err
-		} else if code < 200 || code >= 300 {
-			sendErr = errString(string(raw))
-		} else {
-			var parsed struct {
-				Results struct {
-					MessageID string `json:"message_id"`
-				} `json:"results"`
+		if hasImage {
+			var buf bytes.Buffer
+			mw := multipart.NewWriter(&buf)
+			_ = mw.WriteField("phone", ownerJID)
+			_ = mw.WriteField("caption", ownerMsg)
+			if part, perr := createMultipartFileWithMIME(mw, "image", filename, mimeType); perr == nil {
+				_, _ = part.Write(p.Proof.ImageBytes)
+				_ = mw.Close()
+				code, raw, err := live.ProxyMultipart(ctx, "/send/image", dev, mw.FormDataContentType(), &buf)
+				if err == nil && code >= 200 && code < 300 {
+					var parsed struct {
+						Results struct {
+							MessageID string `json:"message_id"`
+						} `json:"results"`
+					}
+					_ = json.Unmarshal(raw, &parsed)
+					gwMsgID = parsed.Results.MessageID
+				} else {
+					slog.Warn("owner proof image send failed, falling back to text", "code", code, "err", err)
+				}
 			}
-			_ = json.Unmarshal(raw, &parsed)
-			gwMsgID = parsed.Results.MessageID
+		}
+		if gwMsgID == "" {
+			code, raw, err := live.ProxyJSON(ctx, http.MethodPost, "/send/message", dev, map[string]any{
+				"phone":   ownerJID,
+				"message": ownerMsg,
+			})
+			if err != nil {
+				sendErr = err
+			} else if code < 200 || code >= 300 {
+				sendErr = errString(string(raw))
+			} else {
+				var parsed struct {
+					Results struct {
+						MessageID string `json:"message_id"`
+					} `json:"results"`
+				}
+				_ = json.Unmarshal(raw, &parsed)
+				gwMsgID = parsed.Results.MessageID
+			}
 		}
 	} else {
 		if dev == "" {
 			dev = s.cfg.GowaDeviceID
 		}
-		resp, err := s.gw.SendText(ctx, gateway.SendTextRequest{To: ownerJID, Body: ownerMsg})
-		if err != nil {
-			sendErr = err
-		} else {
-			gwMsgID = resp.GatewayMessageID
+		if hasImage {
+			tmpPath := filepath.Join(os.TempDir(), fmt.Sprintf("ping-proof-%s-%d-%s", p.InvCode, time.Now().UnixNano(), filepath.Base(filename)))
+			if werr := os.WriteFile(tmpPath, p.Proof.ImageBytes, 0o600); werr == nil {
+				defer os.Remove(tmpPath)
+				resp, err := s.gw.SendFile(ctx, gateway.SendFileRequest{
+					To: ownerJID, FilePath: tmpPath, Filename: filename, Caption: ownerMsg, SendAs: "media",
+				})
+				if err == nil {
+					gwMsgID = resp.GatewayMessageID
+				} else {
+					slog.Warn("sim owner proof image send failed, falling back to text", "err", err)
+				}
+			}
+		}
+		if gwMsgID == "" {
+			resp, err := s.gw.SendText(ctx, gateway.SendTextRequest{To: ownerJID, Body: ownerMsg})
+			if err != nil {
+				sendErr = err
+			} else {
+				gwMsgID = resp.GatewayMessageID
+			}
 		}
 	}
 
 	if sendErr != nil {
-		s.notifyOwnersEscalation(ctx, brandID, "Gagal Kirim Notifikasi Verifikasi "+payLabel+" • "+brandName,
-			fmt.Sprintf("Pesanan %s • %s %s: %s", orderCode, payLabel, formatRupiahID(amount), sendErr.Error()), orderID.String())
+		s.notifyOwnersEscalation(ctx, p.BrandID, "Gagal Kirim Notifikasi Verifikasi "+payLabel+" • "+brandName,
+			fmt.Sprintf("Pesanan %s • %s %s: %s", p.OrderCode, payLabel, formatRupiahID(p.Amount), sendErr.Error()), p.OrderID.String())
 		return dev, "", sendErr
 	}
-	_ = convID
-	s.notifyOwnersEscalation(ctx, brandID, "Menunggu Verifikasi "+payLabel+" • "+brandName,
-		fmt.Sprintf("Pesanan %s • %s %s. Balas langsung pesan WA dengan ACC.", orderCode, payLabel, formatRupiahID(amount)), orderID.String())
+	_ = p.ConvID
+	s.notifyOwnersEscalation(ctx, p.BrandID, "Menunggu Verifikasi "+payLabel+" • "+brandName,
+		fmt.Sprintf("Pesanan %s • %s %s. Balas langsung pesan WA dengan ACC.", p.OrderCode, payLabel, formatRupiahID(p.Amount)), p.OrderID.String())
 	return dev, gwMsgID, nil
+}
+
+func (s *Server) sendOwnerDPVerificationAlert(ctx context.Context, brandID, orderID, convID, invID uuid.UUID, orderCode, invCode, deviceID string, amount int64, paymentRef string) (string, string, error) {
+	return s.sendOwnerPaymentVerificationAlert(ctx, ownerPaymentAlertParams{
+		BrandID: brandID, OrderID: orderID, ConvID: convID, InvID: invID,
+		OrderCode: orderCode, InvCode: invCode, DeviceID: deviceID,
+		Amount: amount, PaymentRef: paymentRef,
+	})
 }
 
 // tryHandleClientSettlementPaymentReport catches payment reports ("sudah tf", "done ya kak", etc.)
@@ -1726,13 +1897,19 @@ func (s *Server) tryHandleClientSettlementPaymentReport(
 	brandID, convID, custID uuid.UUID,
 	deviceID, waJID, custName, text string,
 	autoSend bool,
+	proofOpt ...*paymentProofAlertPayload,
 ) (stageTurnResult, bool) {
 	var res stageTurnResult
 	if s.pool == nil || brandID == uuid.Nil || convID == uuid.Nil {
 		return res, false
 	}
+	var proof *paymentProofAlertPayload
+	if len(proofOpt) > 0 {
+		proof = proofOpt[0]
+	}
+	hasAtt := proof != nil && len(proof.ImageBytes) > 0
 	trimmed := strings.TrimSpace(text)
-	if !isPaymentReportMessage(trimmed, false) {
+	if !isPaymentReportMessage(trimmed, hasAtt) {
 		return res, false
 	}
 	var orderID, invID uuid.UUID
@@ -1774,20 +1951,28 @@ func (s *Server) tryHandleClientSettlementPaymentReport(
 
 	gcfg := s.loadGlobalSettings(ctx)
 	ownerPhone := normalizeOwnerWAPhone(gcfg.OwnerWANumber)
+	payRef := ""
+	if proof != nil {
+		payRef = strings.TrimSpace(proof.Filename)
+	}
 	verID := uuid.New()
 	_, _ = s.pool.Exec(ctx, `
 		INSERT INTO dp_verification_requests (
 			id, brand_id, order_id, conversation_id, invoice_id, expected_amount, payment_ref, owner_phone_snapshot, status
-		) VALUES ($1,$2,$3,$4,$5,$6,'',$7,'pending')
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pending')
 		ON CONFLICT (invoice_id) WHERE status = 'pending' DO NOTHING
-	`, verID, brandID, orderID, convID, invID, expectedAmt, ownerPhone)
+	`, verID, brandID, orderID, convID, invID, expectedAmt, payRef, ownerPhone)
 
 	reply := "Terima kasih, Kak! Pembayaran pelunasannya kami cek dulu ya 😊 Begitu terkonfirmasi, file hasilnya akan otomatis terkirim."
 	reply = sanitizeNoProfileName(sanitizeReplyNoOwnerNumber(ctx, s, reply), custName)
 	if autoSend {
 		_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
 	}
-	notifyDev, notifyMsgID, nerr := s.sendOwnerDPVerificationAlert(ctx, brandID, orderID, convID, invID, orderCode, invCode, deviceID, expectedAmt, "")
+	notifyDev, notifyMsgID, nerr := s.sendOwnerPaymentVerificationAlert(ctx, ownerPaymentAlertParams{
+		BrandID: brandID, OrderID: orderID, ConvID: convID, InvID: invID,
+		OrderCode: orderCode, InvCode: invCode, DeviceID: deviceID,
+		Amount: expectedAmt, PaymentRef: payRef, Proof: proof,
+	})
 	if nerr != nil {
 		_, _ = s.pool.Exec(ctx, `
 			UPDATE dp_verification_requests SET status='failed', notify_device_id=$2, last_error=$3, updated_at=NOW()
@@ -2016,7 +2201,7 @@ func (s *Server) tryHandleOwnerDPVerificationReply(ctx context.Context, p waHook
 	ownerConfirmMsg := fmt.Sprintf("✅ DP %s diverifikasi & pesanan diproses.", orderCode)
 	wsPayStatus := "dp_paid"
 	if invType == "full" {
-		confirmText = "Oke Kak, pembayarannya sudah terkonfirmasi ya. Pengecekannya langsung kami proses sesuai antrean."
+		confirmText = "Oke Kak, pembayaran lunasnya sudah terkonfirmasi ya. Pesanannya langsung kami proses sesuai antrean."
 		ownerConfirmMsg = fmt.Sprintf("✅ Pembayaran lunas awal %s diverifikasi & pesanan diproses.", orderCode)
 		wsPayStatus = "paid_full"
 	}
@@ -2855,8 +3040,38 @@ func (s *Server) runStage1Turn(
 		return res, nil
 
 	case StageMenungguSetujuDP:
+		fullUpfront := dpPercent == 100 || isUpfrontFullPaymentService(svcCode, svcNameLookup)
+		minDP := int64(0)
+		if dpOfferedAmt != nil && *dpOfferedAmt > 0 {
+			minDP = *dpOfferedAmt
+		}
+		var payOv clientPaymentOverride
+		if !fullUpfront && minDP > 0 {
+			payOv = parseClientPaymentOverride(trimmed, netAmt, minDP)
+		}
+		if payOv.Kind == "dp_too_low" {
+			fallback := fmt.Sprintf("Maaf Kak, untuk pesanan ini minimal DP-nya %s ya. Kalau mau DP lebih besar atau langsung lunas %s juga bisa banget 😊 Mau lanjut di nominal berapa, Kak?",
+				formatRupiahID(minDP), formatRupiahID(netAmt))
+			reply := s1Reply(map[string]any{
+				"stage":               StageMenungguSetujuDP,
+				"action":              "reject_dp_below_minimum",
+				"min_dp_amount_str":   formatRupiahID(minDP),
+				"full_amount_str":     formatRupiahID(netAmt),
+				"requested_amount":    formatRupiahID(payOv.RequestedAmount),
+				"instruction":         "Tolak dengan sopan nominal DP di bawah min_dp_amount_str. Sampaikan bahwa klien bisa DP lebih besar dari minimal atau langsung lunas sebesar full_amount_str.",
+			}, fallback)
+			if autoSend {
+				_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+			}
+			markEvent(orderID, "stage1_dp_below_min_rejected")
+			res.Stage = StageMenungguSetujuDP
+			res.ReplyText = reply
+			res.Intent = "dp_too_low"
+			return res, nil
+		}
+
 		// If client adds a new requirement/change before agreeing to DP -> invalidate confirmation & go back to GALI_KEBUTUHAN!
-		if !isDPApprovalAnswer(trimmed) && isSubstantiveNewRequirement(trimmed) && !strings.Contains(trimmed, "?") {
+		if payOv.Kind == "" && !isDPApprovalAnswer(trimmed) && isSubstantiveNewRequirement(trimmed) && !strings.Contains(trimmed, "?") {
 			notes = append(notes, StageBriefNote{
 				Text:           trimmed,
 				SourceMsgID:    inboundMsgID,
@@ -2886,8 +3101,7 @@ func (s *Server) runStage1Turn(
 			res.ReplyText = reply
 			return res, nil
 		}
-		fullUpfront := dpPercent == 100 || isUpfrontFullPaymentService(svcCode, svcNameLookup)
-		if strings.Contains(trimmed, "?") && !isPaymentDestinationRequest(trimmed) {
+		if payOv.Kind == "" && strings.Contains(trimmed, "?") && !isPaymentDestinationRequest(trimmed) {
 			dpLabel := "sesuai nominal yang disepakati"
 			if dpOfferedAmt != nil && *dpOfferedAmt > 0 {
 				dpLabel = formatRupiahID(*dpOfferedAmt)
@@ -2912,7 +3126,7 @@ func (s *Server) runStage1Turn(
 			res.ReplyText = reply
 			return res, nil
 		}
-		if !isDPApprovalAnswer(trimmed) {
+		if payOv.Kind == "" && !isDPApprovalAnswer(trimmed) {
 			reply := "Oke, Kak. Kalau nominal DP-nya sudah cocok, kabari kami ya biar langsung kami kirimkan QRIS-nya."
 			if fullUpfront {
 				reply = "Oke Kak, kalau nominal pelunasan awalnya sudah cocok, kabari kami ya biar langsung kami kirim QRIS-nya."
@@ -2926,7 +3140,7 @@ func (s *Server) runStage1Turn(
 			return res, nil
 		}
 
-		// Client APPROVED DP / full upfront -> lock order atomically, create/reuse invoice, send Dynamic QRIS once!
+		// Client APPROVED DP / full upfront (or requested custom higher DP / lunas) -> lock atomically, create/reuse invoice, send Dynamic QRIS once!
 		tx, terr := s.pool.Begin(ctx)
 		if terr != nil {
 			return res, terr
@@ -2948,12 +3162,25 @@ func (s *Server) runStage1Turn(
 			return res, nil
 		}
 		dpAmt := *lockedDPAmt
+		if payOv.Kind == "full" || payOv.Kind == "custom_dp" {
+			dpAmt = payOv.RequestedAmount
+			fullUpfront = (payOv.Kind == "full")
+			_, _ = tx.Exec(ctx, `
+				UPDATE orders SET dp_offered_amount=$2, dp_amount=$2, dp_percent=$3, updated_at=NOW() WHERE id=$1
+			`, orderID, dpAmt, payOv.RequestedPercent)
+		}
 		invType := "dp"
 		invPrefix := "INV-DP"
 		if fullUpfront {
 			invType = "full"
 			invPrefix = "INV-FULL"
 		}
+		// Cancel older unpaid dp/full invoices whose nominal or type differs from the selected option.
+		_, _ = tx.Exec(ctx, `
+			UPDATE invoices SET status='cancelled', updated_at=NOW()
+			WHERE order_id=$1 AND invoice_type IN ('dp','full') AND status IN ('created','pending')
+			  AND (amount <> $2 OR invoice_type <> $3)
+		`, orderID, dpAmt, invType)
 		var invID uuid.UUID
 		var invCode string
 		if ierr := tx.QueryRow(ctx, `
@@ -3003,6 +3230,89 @@ func (s *Server) runStage1Turn(
 
 	case StageMenungguBayarDP:
 		if !isPaymentReportMessage(trimmed, att != nil) {
+			// Allow client to upgrade from DP -> higher DP or full upfront even AFTER initial QRIS was sent (if still unpaid)!
+			minDP := int64(0)
+			if dpOfferedAmt != nil && *dpOfferedAmt > 0 {
+				minDP = *dpOfferedAmt
+			}
+			if minDP > 0 {
+				payOv := parseClientPaymentOverride(trimmed, netAmt, minDP)
+				if payOv.Kind == "dp_too_low" {
+					reply := fmt.Sprintf("Maaf Kak, untuk pesanan ini minimal DP-nya %s ya, jadi QRIS sebelumnya masih bisa dipakai 😊 Kalau mau DP lebih besar atau langsung lunas %s, kabari kami saja ya Kak.",
+						formatRupiahID(minDP), formatRupiahID(netAmt))
+					if autoSend {
+						_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+					}
+					markEvent(orderID, "stage1_dp_upgrade_below_min")
+					res.Stage = StageMenungguBayarDP
+					res.ReplyText = reply
+					res.Intent = "dp_too_low"
+					return res, nil
+				}
+				if (payOv.Kind == "full" || payOv.Kind == "custom_dp") && payOv.RequestedAmount != minDP {
+					tx, terr := s.pool.Begin(ctx)
+					if terr != nil {
+						return res, terr
+					}
+					var lockedStage string
+					var hasVerReq bool
+					if qerr := tx.QueryRow(ctx, `SELECT agent_stage FROM orders WHERE id = $1 FOR UPDATE`, orderID).Scan(&lockedStage); qerr != nil {
+						_ = tx.Rollback(ctx)
+						return res, qerr
+					}
+					_ = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM dp_verification_requests WHERE order_id=$1 AND status IN ('pending','verified'))`, orderID).Scan(&hasVerReq)
+					if lockedStage == StageMenungguBayarDP && !hasVerReq {
+						newAmt := payOv.RequestedAmount
+						isFull := payOv.Kind == "full"
+						invType := "dp"
+						invPrefix := "INV-DP"
+						if isFull {
+							invType = "full"
+							invPrefix = "INV-FULL"
+						}
+						_, _ = tx.Exec(ctx, `
+							UPDATE invoices SET status='cancelled', updated_at=NOW()
+							WHERE order_id=$1 AND invoice_type IN ('dp','full') AND status IN ('created','pending')
+						`, orderID)
+						invID := uuid.New()
+						invCode := fmt.Sprintf("%s-%s", invPrefix, strings.ToUpper(invID.String()[:6]))
+						payURL := fmt.Sprintf("http://127.0.0.1:%d/pay-sim/%s", s.cfg.Port, invCode)
+						exp := time.Now().UTC().Add(24 * time.Hour)
+						if _, perr := tx.Exec(ctx, `
+							INSERT INTO invoices (id, brand_id, order_id, invoice_code, invoice_type, amount, currency, status, provider, payment_url, expires_at)
+							VALUES ($1,$2,$3,$4,$5,$6,'IDR','pending',$7,$8,$9)
+						`, invID, brandID, orderID, invCode, invType, newAmt, "qris_manual_acc", payURL, exp); perr != nil {
+							_ = tx.Rollback(ctx)
+							return res, perr
+						}
+						now := time.Now().UTC()
+						_, _ = tx.Exec(ctx, `
+							UPDATE orders SET dp_offered_amount=$2, dp_amount=$2, dp_percent=$3, dp_qris_sent_at=$4, updated_at=NOW() WHERE id=$1
+						`, orderID, newAmt, payOv.RequestedPercent, now)
+						if cerr := tx.Commit(ctx); cerr != nil {
+							return res, cerr
+						}
+						qrisMsgID, qerr := s.sendOutboundStageQRIS(ctx, convID, deviceID, waJID, orderID, orderCode, invCode, brandID, newAmt)
+						if qerr != nil {
+							return res, qerr
+						}
+						_, _ = s.pool.Exec(ctx, `UPDATE orders SET dp_qris_message_id=$2 WHERE id=$1`, orderID, qrisMsgID)
+						markEvent(orderID, "stage1_qris_upgraded")
+						res.Stage = StageMenungguBayarDP
+						res.QRISSent = true
+						res.QRISAmount = newAmt
+						res.QRISMsgID = qrisMsgID
+						if isFull {
+							res.ReplyText = fmt.Sprintf("Siap Kak, ini QRIS baru untuk pembayaran lunas %s ya. Kalau sudah bayar, kabari kami ya.", formatRupiahID(newAmt))
+						} else {
+							res.ReplyText = fmt.Sprintf("Siap Kak, ini QRIS baru untuk DP %s ya. Kalau sudah bayar, kabari kami ya.", formatRupiahID(newAmt))
+						}
+						return res, nil
+					}
+					_ = tx.Rollback(ctx)
+				}
+			}
+
 			reply := s1Reply(map[string]any{
 				"stage":       StageMenungguBayarDP,
 				"action":      "waiting_for_payment",
@@ -3017,7 +3327,7 @@ func (s *Server) runStage1Turn(
 			return res, nil
 		}
 
-		// Client reported payment -> NEVER mark paid! Create pending owner verification request + notify owner WA!
+		// Client reported payment -> NEVER mark paid! Create pending owner verification request + notify owner WA with proof image & Vision data!
 		var invID uuid.UUID
 		var invCode string
 		var expectedAmt int64
@@ -3029,6 +3339,10 @@ func (s *Server) runStage1Turn(
 			return res, fmt.Errorf("invoice DP tidak ditemukan untuk pesanan %s", orderCode)
 		}
 
+		var proof *paymentProofAlertPayload
+		if att != nil {
+			proof = att.PaymentProof
+		}
 		gcfg := s.loadGlobalSettings(ctx)
 		ownerPhone := normalizeOwnerWAPhone(gcfg.OwnerWANumber)
 		verID := uuid.New()
@@ -3051,7 +3365,11 @@ func (s *Server) runStage1Turn(
 		if autoSend {
 			_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
 		}
-		notifyDev, notifyMsgID, nerr := s.sendOwnerDPVerificationAlert(ctx, brandID, orderID, convID, invID, orderCode, invCode, deviceID, expectedAmt, savedAssetName)
+		notifyDev, notifyMsgID, nerr := s.sendOwnerPaymentVerificationAlert(ctx, ownerPaymentAlertParams{
+			BrandID: brandID, OrderID: orderID, ConvID: convID, InvID: invID,
+			OrderCode: orderCode, InvCode: invCode, DeviceID: deviceID,
+			Amount: expectedAmt, PaymentRef: savedAssetName, Proof: proof,
+		})
 		if nerr != nil {
 			_, _ = s.pool.Exec(ctx, `
 				UPDATE dp_verification_requests SET status='failed', notify_device_id=$2, last_error=$3, updated_at=NOW()

@@ -744,6 +744,20 @@ func unescapePDFLiteral(s string) string {
 	return strings.TrimSpace(r.Replace(s))
 }
 
+func extractChatImageMetadataOnly(raw []byte) ExtractedFileResult {
+	res := ExtractedFileResult{DetectedKind: "image", HasImages: true, PageCount: 1}
+	if _, _, err := image.DecodeConfig(bytes.NewReader(raw)); err != nil {
+		res.Status = "failed"
+		res.Error = "File gambar rusak atau tidak dapat dibuka."
+		return res
+	}
+	// Defer AI Vision decision until Smart Debounce flushes the full burst (saves tokens on >5 documentation photos).
+	res.Status = "complete"
+	res.Pages = nil
+	res.UnreadablePages = nil
+	return res
+}
+
 func extractChatImage(ctx context.Context, raw []byte, filename string) ExtractedFileResult {
 	res := ExtractedFileResult{DetectedKind: "image", HasImages: true, PageCount: 1}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
@@ -980,6 +994,16 @@ func (s *Server) sendFileReadingAckIfEligible(ctx context.Context, brandID, conv
 		if awaitingPay {
 			return
 		}
+		var recentImgCount int
+		_ = s.pool.QueryRow(ctx, `
+			SELECT COUNT(*) FROM chat_attachments
+			WHERE brand_id=$1 AND conversation_id=$2
+			  AND (media_type='image' OR detected_kind='image' OR mime_type LIKE 'image/%')
+			  AND received_at >= NOW() - interval '2 minutes'
+		`, brandID, convID).Scan(&recentImgCount)
+		if recentImgCount > smartImageGateBulkThreshold {
+			return
+		}
 	}
 
 	s.fileAckMu.Lock()
@@ -1087,7 +1111,12 @@ func (s *Server) processInboundChatAttachment(
 		return
 	}
 
-	extRes := extractChatFileLocally(ctx, raw, filename, mimeType)
+	var extRes ExtractedFileResult
+	if mediaType == "image" || detectRealFileKind(raw, filename, mimeType) == "image" {
+		extRes = extractChatImageMetadataOnly(raw)
+	} else {
+		extRes = extractChatFileLocally(ctx, raw, filename, mimeType)
+	}
 	unreadB, _ := json.Marshal(extRes.UnreadablePages)
 	if len(extRes.UnreadablePages) == 0 {
 		unreadB = []byte("[]")

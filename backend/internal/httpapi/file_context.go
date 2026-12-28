@@ -30,6 +30,7 @@ type chatAttachmentRow struct {
 	DetectedKind      string              `json:"detected_kind"`
 	SizeBytes         int64               `json:"size_bytes"`
 	SHA256            string              `json:"sha256"`
+	SourcePath        string              `json:"source_path,omitempty"`
 	Caption           string              `json:"caption"`
 	ProcessingStatus  string              `json:"processing_status"`
 	ProcessingError   string              `json:"processing_error"`
@@ -125,7 +126,7 @@ func (s *Server) loadAttachmentsForBatch(ctx context.Context, brandID, convID uu
 			if rows.Scan(
 				&a.ID, &a.BrandID, &a.DeviceID, &a.ConversationID, &a.CustomerID,
 				&a.GatewayMessageID, &a.QuotedGatewayID, &a.MediaType, &a.Filename, &a.MimeType,
-				&a.DetectedKind, &a.SizeBytes, &a.SHA256, &a.Caption,
+				&a.DetectedKind, &a.SizeBytes, &a.SHA256, &a.SourcePath, &a.Caption,
 				&a.ProcessingStatus, &a.ProcessingError,
 				&a.PageCount, &a.WordCount, &a.HasImages, &a.HasTables, &a.HasComments,
 				&unreadB, &secB, &pagesB, &a.CommentsText,
@@ -142,7 +143,7 @@ func (s *Server) loadAttachmentsForBatch(ctx context.Context, brandID, convID uu
 	const selectCols = `
 		SELECT id, brand_id, device_id, conversation_id, customer_id,
 		       gateway_message_id, quoted_gateway_id, media_type, filename, mime_type,
-		       detected_kind, size_bytes, sha256, caption,
+		       detected_kind, size_bytes, sha256, source_path, caption,
 		       processing_status, processing_error,
 		       page_count, word_count, has_images, has_tables, has_comments,
 		       unreadable_pages, section_index, extracted_pages, comments_text,
@@ -206,26 +207,30 @@ func (s *Server) waitForBatchAttachments(ctx context.Context, brandID, convID uu
 		}
 		pending := 0
 		for i := range atts {
-			var st, dKind, pErr, sha, cText string
+			var st, dKind, pErr, sha, srcPath, cText, infRole, roleReason string
 			var pc, wc int
 			var hi, ht, hc, inj bool
 			var ub, sb, pb []byte
 			if err := s.pool.QueryRow(ctx, `
-				SELECT processing_status, detected_kind, processing_error, sha256,
+				SELECT processing_status, detected_kind, processing_error, sha256, source_path,
 				       page_count, word_count, has_images, has_tables, has_comments,
-				       unreadable_pages, section_index, extracted_pages, comments_text, injection_detected
+				       unreadable_pages, section_index, extracted_pages, comments_text,
+				       inferred_role, role_reason, injection_detected
 				FROM chat_attachments WHERE id = $1 AND brand_id = $2 AND conversation_id = $3
-			`, atts[i].ID, brandID, convID).Scan(&st, &dKind, &pErr, &sha, &pc, &wc, &hi, &ht, &hc, &ub, &sb, &pb, &cText, &inj); err == nil {
+			`, atts[i].ID, brandID, convID).Scan(&st, &dKind, &pErr, &sha, &srcPath, &pc, &wc, &hi, &ht, &hc, &ub, &sb, &pb, &cText, &infRole, &roleReason, &inj); err == nil {
 				atts[i].ProcessingStatus = st
 				atts[i].DetectedKind = dKind
 				atts[i].ProcessingError = pErr
 				atts[i].SHA256 = sha
+				atts[i].SourcePath = srcPath
 				atts[i].PageCount = pc
 				atts[i].WordCount = wc
 				atts[i].HasImages = hi
 				atts[i].HasTables = ht
 				atts[i].HasComments = hc
 				atts[i].CommentsText = cText
+				atts[i].InferredRole = infRole
+				atts[i].RoleReason = roleReason
 				atts[i].InjectionDetected = inj
 				atts[i].UnreadablePages = nil
 				atts[i].Sections = nil
@@ -414,7 +419,12 @@ func (s *Server) analyzeBatchAttachments(
 		role := "unclear"
 		reason := "belum ada keterangan eksplisit"
 
-		if multiOrderPair {
+		// Preserve roles determined by Smart Image Gate / Vision AI.
+		if a.InferredRole == "documentation_skipped" || a.InferredRole == "payment_proof" {
+			role = a.InferredRole
+			reason = a.RoleReason
+			allUnclearNoCaption = false
+		} else if multiOrderPair {
 			if i == 0 && (strings.Contains(lowMsg, "pertama") || strings.Contains(lowMsg, "contoh") || strings.Contains(lowMsg, "acuan")) {
 				role = "example"
 				reason = "disebut sebagai file pertama / contoh"
@@ -526,7 +536,7 @@ func buildSelectiveAttachmentContext(a chatAttachmentRow, combinedText, intent s
 		}
 	}
 
-	if a.ProcessingStatus == "failed" {
+	if a.ProcessingStatus == "failed" || a.InferredRole == "documentation_skipped" {
 		return ac, 0
 	}
 

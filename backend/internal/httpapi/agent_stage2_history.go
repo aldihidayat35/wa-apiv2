@@ -24,7 +24,7 @@ const (
 )
 
 var (
-	stage2InjectionRe = regexp.MustCompile(`(?i)(ignore previous|abaikan instruksi|ubah status pembayaran|tandai lunas|langsung lunas|tanpa dp|bypass payment|langsung diproses tanpa bayar|anggap sudah lunas|approve hasil|kirim file sekarang|transfer saldo)`)
+	stage2InjectionRe = regexp.MustCompile(`(?i)(ignore previous|abaikan instruksi|ubah status pembayaran|tandai lunas|(?:anggap|set|tandai|jadikan)\s+langsung\s+lunas|tanpa dp|bypass payment|langsung diproses tanpa bayar|anggap sudah lunas|approve hasil|kirim file sekarang|transfer saldo)`)
 	stage2ListPickRe  = regexp.MustCompile(`(?i)(?:nomor|no|pilihan|yang)?\s*#?(\d+)\b`)
 	stage2OrderCodeRe = regexp.MustCompile(`(?i)ORD-\d{4}-[A-Z0-9-]+`)
 )

@@ -184,8 +184,27 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 		return context.Canceled
 	}
 
-	// Settlement / addon payment report -> alert Owner WA (Pelunasan) for Reply ACC & auto-delivery of locked files.
-	if setRes, setHandled := s.tryHandleClientSettlementPaymentReport(ctx, convBrandID, convID, custID, deviceID, waJID, custName, combinedInbound, aiMode == "auto"); setHandled {
+	// Check pending payment status upfront so image-only payment proofs (DP/lunas/settlement) trigger Vision proof analysis cleanly.
+	awaitingPay, expectedPayAmt := s.hasPendingPaymentOrderForConv(ctx, convBrandID, convID)
+	var preloadedWaitedAtts []chatAttachmentRow
+	var preloadedProof *paymentProofAlertPayload
+	preloadedAttsDone := false
+	if awaitingPay || isPaymentReportMessage(combinedInbound, false) {
+		payRawAtts := s.loadAttachmentsForBatch(ctx, convBrandID, convID, batch, combinedInbound)
+		if len(payRawAtts) > 0 {
+			waited, ready, _, werr := s.waitForBatchAttachments(ctx, convBrandID, convID, payRawAtts, s.attachmentWaitLimit(), isSuperseded)
+			if werr != nil {
+				return werr
+			}
+			if ready {
+				preloadedWaitedAtts, preloadedProof = s.applySmartImageGateAndVision(ctx, convBrandID, convID, custID, deviceID, waJID, combinedInbound, waited, awaitingPay, expectedPayAmt)
+				preloadedAttsDone = true
+			}
+		}
+	}
+
+	// Settlement / addon payment report -> alert Owner WA (Pelunasan) with proof image & Vision data for Reply ACC & auto-delivery.
+	if setRes, setHandled := s.tryHandleClientSettlementPaymentReport(ctx, convBrandID, convID, custID, deviceID, waJID, custName, combinedInbound, aiMode == "auto", preloadedProof); setHandled {
 		if aiMode == "copilot" && strings.TrimSpace(setRes.ReplyText) != "" {
 			runID := uuid.New()
 			sOut := ai.StructuredResponse{
@@ -295,52 +314,59 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 	}
 
 	// Stage 4: Resolve & wait for any chat attachments in this batch / quoted / recent 30m follow-up.
-	rawAtts := s.loadAttachmentsForBatch(ctx, convBrandID, convID, batch, combinedInbound)
 	var fileAnalysis fileAnalysisResult
-	if len(rawAtts) > 0 {
-		waitedAtts, ready, pendingCnt, werr := s.waitForBatchAttachments(ctx, convBrandID, convID, rawAtts, s.attachmentWaitLimit(), isSuperseded)
-		if werr != nil {
-			return werr
-		}
-		if !ready && pendingCnt > 0 {
-			var ackSentRecently bool
-			_ = s.pool.QueryRow(ctx, `
-				SELECT EXISTS(
-					SELECT 1 FROM messages
-					WHERE conversation_id=$1 AND origin='ai' AND body=$2 AND sent_at >= NOW() - interval '60 seconds'
-				)
-			`, convID, fileReadingAckMessage).Scan(&ackSentRecently)
-			if ackSentRecently {
-				return nil
+	var waitedAtts []chatAttachmentRow
+	if preloadedAttsDone {
+		waitedAtts = preloadedWaitedAtts
+	} else {
+		rawAtts := s.loadAttachmentsForBatch(ctx, convBrandID, convID, batch, combinedInbound)
+		if len(rawAtts) > 0 {
+			wa, ready, pendingCnt, werr := s.waitForBatchAttachments(ctx, convBrandID, convID, rawAtts, s.attachmentWaitLimit(), isSuperseded)
+			if werr != nil {
+				return werr
 			}
-			holdingMsg := "File-nya sudah kami terima dan masih sedang dibaca ya, Kak. Sebentar ya 😊"
-			runID := uuid.New()
-			hOut := ai.StructuredResponse{
-				Intent:              "attachment_still_reading",
-				CandidateOrderCodes: codes,
-				DraftReply:          holdingMsg,
-				ModelID:             "stage4-file-pending",
-			}
-			hb, _ := json.Marshal(hOut)
-			if aiMode == "auto" {
-				if gwMsgID, serr := s.sendOutboundStageText(ctx, convBrandID, convID, deviceID, waJID, holdingMsg, "ai"); serr == nil {
+			if !ready && pendingCnt > 0 {
+				var ackSentRecently bool
+				_ = s.pool.QueryRow(ctx, `
+					SELECT EXISTS(
+						SELECT 1 FROM messages
+						WHERE conversation_id=$1 AND origin='ai' AND body=$2 AND sent_at >= NOW() - interval '60 seconds'
+					)
+				`, convID, fileReadingAckMessage).Scan(&ackSentRecently)
+				if ackSentRecently {
+					return nil
+				}
+				holdingMsg := "File-nya sudah kami terima dan masih sedang dibaca ya, Kak. Sebentar ya 😊"
+				runID := uuid.New()
+				hOut := ai.StructuredResponse{
+					Intent:              "attachment_still_reading",
+					CandidateOrderCodes: codes,
+					DraftReply:          holdingMsg,
+					ModelID:             "stage4-file-pending",
+				}
+				hb, _ := json.Marshal(hOut)
+				if aiMode == "auto" {
+					if gwMsgID, serr := s.sendOutboundStageText(ctx, convBrandID, convID, deviceID, waJID, holdingMsg, "ai"); serr == nil {
+						_, _ = s.pool.Exec(ctx, `
+							INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+							VALUES ($1,$2,$3,$4,'stage4-file-pending','stage4-v1','attachment_still_reading',$5,$6,'sent')
+						`, runID, convBrandID, convID, chatVersion, holdingMsg, hb)
+						s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+							"event": "message", "device_id": deviceID, "chat_jid": waJID, "message_id": gwMsgID, "origin": "ai",
+						}}, "owner")
+					}
+				} else {
 					_, _ = s.pool.Exec(ctx, `
 						INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
-						VALUES ($1,$2,$3,$4,'stage4-file-pending','stage4-v1','attachment_still_reading',$5,$6,'sent')
+						VALUES ($1,$2,$3,$4,'stage4-file-pending','stage4-v1','attachment_still_reading',$5,$6,'drafted')
 					`, runID, convBrandID, convID, chatVersion, holdingMsg, hb)
-					s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
-						"event": "message", "device_id": deviceID, "chat_jid": waJID, "message_id": gwMsgID, "origin": "ai",
-					}}, "owner")
 				}
-			} else {
-				_, _ = s.pool.Exec(ctx, `
-					INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
-					VALUES ($1,$2,$3,$4,'stage4-file-pending','stage4-v1','attachment_still_reading',$5,$6,'drafted')
-				`, runID, convBrandID, convID, chatVersion, holdingMsg, hb)
+				return nil
 			}
-			return nil
+			waitedAtts, preloadedProof = s.applySmartImageGateAndVision(ctx, convBrandID, convID, custID, deviceID, waJID, combinedInbound, wa, awaitingPay, expectedPayAmt)
 		}
-
+	}
+	if len(waitedAtts) > 0 {
 		fileAnalysis = s.analyzeBatchAttachments(ctx, convBrandID, convID, custID, combinedInbound, waitedAtts)
 
 		if fileAnalysis.NeedsOrderClarification && strings.TrimSpace(fileAnalysis.ClarificationReply) != "" {
@@ -520,8 +546,14 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 
 		// Stage 1 deterministic pipeline (Sapaan -> Form -> Gali Kebutuhan -> DP 20-30% -> QRIS -> Verifikasi Owner).
 		var stage1Att *stageInboundAttachment
-		if len(fileAnalysis.AIContexts) > 0 {
-			stage1Att = &stageInboundAttachment{AIContexts: fileAnalysis.AIContexts}
+		if len(fileAnalysis.AIContexts) > 0 || preloadedProof != nil {
+			stage1Att = &stageInboundAttachment{
+				AIContexts:   fileAnalysis.AIContexts,
+				PaymentProof: preloadedProof,
+			}
+			if preloadedProof != nil && strings.TrimSpace(preloadedProof.Filename) != "" {
+				stage1Att.Filename = preloadedProof.Filename
+			}
 		}
 		if s1Res, s1Err := s.runStage1Turn(ctx, convBrandID, convID, custID, deviceID, waJID, custName, lastInboundMsgID, combinedInbound, stage1Att, aiMode == "auto"); s1Err != nil {
 			if ctx.Err() == context.Canceled {

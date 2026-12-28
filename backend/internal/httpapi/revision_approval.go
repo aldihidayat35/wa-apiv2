@@ -69,7 +69,7 @@ func (s *Server) sendOwnerRevisionApprovalAlert(
 		return "", "", fmt.Errorf("%s", errMsg)
 	}
 
-	ownerMsg := fmt.Sprintf("[Persetujuan Revisi — %s]\nPesanan: %s (%s)\nKlien: %s\n\nRevisi yang Diminta:\n%s\n\nBalas langsung pesan ini dengan:\n• ACC — setujui & catat revisi otomatis\n• TOLAK — tolak permintaan revisi\n• TOLAK-<alasan> — tolak disertai alasan untuk klien",
+	ownerMsg := fmt.Sprintf("✏️ *PERSETUJUAN REVISI*\n\n• Brand: %s\n• Pesanan: %s (%s)\n• Klien: %s\n\n📋 *Poin Revisi Diminta*\n%s\n\n👉 *Reply pesan ini dengan:*\n• ACC — setujui & catat revisi otomatis\n• TOLAK — tolak permintaan revisi\n• TOLAK-<alasan> — tolak disertai alasan untuk klien",
 		brandName, orderCode, title, strings.TrimSpace(clientName), revSummary)
 
 	ownerJID := ownerPhone + "@s.whatsapp.net"
