@@ -393,6 +393,7 @@ func (s *Server) buildPlanLocally(
 		SELECT id, action_intent, proposed_fields, candidate_order_ids
 		FROM conversation_pending_clarifications
 		WHERE brand_id = $1 AND customer_id = $2 AND conversation_id = $3 AND status = 'pending'
+		  AND action_intent <> 'attachment_target'
 		ORDER BY created_at DESC LIMIT 1
 	`, brandID, custID, convID).Scan(&clarID, &clarIntent, &clarPropRaw, &clarCandsRaw); err == nil {
 		var proposed ai.OrderFields

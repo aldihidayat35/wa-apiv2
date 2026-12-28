@@ -132,6 +132,22 @@ func (s *Server) processNativeGowaWebhook(ctx context.Context, event, deviceID s
 		if err := json.Unmarshal(rawPayload, &mp); err != nil || mp.ID == "" {
 			return map[string]any{"status": "ignored"}, http.StatusOK
 		}
+		// Parse both flat fields AND GOWA v10.9.0 nested media objects (document/image/video/audio/sticker).
+		mType, mFilename, mMime, mCaption, mPath, mSize, hasMedia := extractGowaWebhookMedia(rawPayload)
+		if mp.MediaType != "" {
+			mType = strings.ToLower(strings.TrimSpace(mp.MediaType))
+			hasMedia = true
+		}
+		if mp.Filename != "" && mFilename == "" {
+			mFilename = strings.TrimSpace(mp.Filename)
+		}
+		if mp.MimeType != "" && mMime == "" {
+			mMime = strings.TrimSpace(mp.MimeType)
+		}
+		if mp.FileSize > 0 && mSize == 0 {
+			mSize = mp.FileSize
+		}
+
 		msgBody := mp.Body
 		if strings.TrimSpace(msgBody) == "" {
 			if strings.TrimSpace(mp.Message) != "" {
@@ -140,6 +156,8 @@ func (s *Server) processNativeGowaWebhook(ctx context.Context, event, deviceID s
 				msgBody = mp.Text
 			} else if strings.TrimSpace(mp.Caption) != "" {
 				msgBody = mp.Caption
+			} else if strings.TrimSpace(mCaption) != "" {
+				msgBody = mCaption
 			}
 		}
 		quotedID := strings.TrimSpace(mp.RepliedToID)
@@ -150,8 +168,8 @@ func (s *Server) processNativeGowaWebhook(ctx context.Context, event, deviceID s
 			quotedID = strings.TrimSpace(mp.ContextInfo.StanzaID)
 		}
 		contentType := "text"
-		if strings.TrimSpace(mp.MediaType) != "" {
-			contentType = strings.ToLower(strings.TrimSpace(mp.MediaType))
+		if hasMedia && mType != "" {
+			contentType = mType
 		}
 		chatJID := mp.ChatID
 		if chatJID == "" {
@@ -168,7 +186,7 @@ func (s *Server) processNativeGowaWebhook(ctx context.Context, event, deviceID s
 		if chatJID == "status@broadcast" {
 			return map[string]any{"status": "status_ignored"}, http.StatusOK
 		}
-		// Store DM/group event (default ai_mode='manual' in live mode!)
+		// Store DM/group event (default ai_mode='manual' in live mode unless session Auto-AI is ON!)
 		res, _, _ := s.processWhatsAppEvent(ctx, waHookPayload{
 			EventType:           "message",
 			GatewayAccount:      deviceID,
@@ -181,9 +199,9 @@ func (s *Server) processNativeGowaWebhook(ctx context.Context, event, deviceID s
 			Body:                msgBody,
 			QuotedGatewayID:     quotedID,
 			Source:              "whatsapp",
-			AttachmentFilename:  mp.Filename,
-			AttachmentMimeType:  mp.MimeType,
-			AttachmentSizeBytes: mp.FileSize,
+			AttachmentFilename:  mFilename,
+			AttachmentMimeType:  mMime,
+			AttachmentSizeBytes: mSize,
 		})
 		upsertChatLastMessage(ctx, s.pool, chatLastMsgRow{
 			DeviceID:    deviceID,
@@ -191,6 +209,8 @@ func (s *Server) processNativeGowaWebhook(ctx context.Context, event, deviceID s
 			MessageID:   mp.ID,
 			SenderName:  senderName,
 			IsFromMe:    mp.IsFromMe,
+			MediaType:   mType,
+			Filename:    mFilename,
 			Content:     msgBody,
 			MessageTime: time.Now(),
 		})
@@ -200,9 +220,40 @@ func (s *Server) processNativeGowaWebhook(ctx context.Context, event, deviceID s
 		s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
 			"event": event, "device_id": deviceID, "chat_jid": chatJID, "message_id": mp.ID,
 		}}, "owner")
-		if !mp.IsFromMe && !strings.HasSuffix(chatJID, "@g.us") && res != nil && res["status"] == "stored" && strings.TrimSpace(msgBody) != "" {
+		if !mp.IsFromMe && !strings.HasSuffix(chatJID, "@g.us") && res != nil && res["status"] == "stored" {
 			if cid, ok := res["conversation_id"].(uuid.UUID); ok {
-				s.enqueueInboundDebounceWithMeta(ctx, cid, deviceID, chatJID, mp.ID, msgBody, quotedID, mp.Filename)
+				attRef := ""
+				if hasMedia {
+					attRef = strings.TrimSpace(mFilename)
+					if attRef == "" {
+						attRef = contentType
+					}
+					var custID uuid.UUID
+					convBrandID, _ := s.resolveBrandForDevice(ctx, deviceID)
+					if qerr := s.pool.QueryRow(ctx, `SELECT customer_id, brand_id FROM conversations WHERE id=$1`, cid).Scan(&custID, &convBrandID); qerr == nil {
+						var msgPtr *uuid.UUID
+						if mid, ok2 := res["message_id"].(uuid.UUID); ok2 && mid != uuid.Nil {
+							m := mid
+							msgPtr = &m
+						}
+						attID := uuid.New()
+						tag, aerr := s.pool.Exec(ctx, `
+							INSERT INTO chat_attachments
+								(id, brand_id, device_id, conversation_id, customer_id, message_id, gateway_message_id, quoted_gateway_id,
+								 media_type, filename, mime_type, size_bytes, source_path, caption, processing_status, received_at)
+							VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'received',NOW())
+							ON CONFLICT (device_id, gateway_message_id) DO NOTHING
+						`, attID, convBrandID, deviceID, cid, custID, msgPtr, mp.ID, quotedID,
+							contentType, mFilename, mMime, mSize, mPath, msgBody)
+						if aerr == nil && tag.RowsAffected() > 0 {
+							// Asynchronous download & local extraction — intentionally does NOT reset Smart Debounce timer.
+							go s.processInboundChatAttachment(context.Background(), attID, convBrandID, deviceID, cid, custID, chatJID, mp.ID, mPath, mFilename, mMime)
+						}
+					}
+				}
+				if strings.TrimSpace(msgBody) != "" || attRef != "" {
+					s.enqueueInboundDebounceWithMeta(ctx, cid, deviceID, chatJID, mp.ID, msgBody, quotedID, attRef)
+				}
 			}
 		}
 		return map[string]any{"status": "native_message_processed", "event": event}, http.StatusOK
@@ -307,6 +358,56 @@ func (s *Server) processNativeGowaWebhook(ctx context.Context, event, deviceID s
 		}}, "owner")
 		return map[string]any{"status": "event_forwarded", "event": event}, http.StatusOK
 	}
+}
+
+// extractGowaWebhookMedia parses GOWA v10.9.0 nested media objects (document, image, video, audio, sticker).
+func extractGowaWebhookMedia(rawPayload json.RawMessage) (mediaType, filename, mimeType, caption, mediaPath string, fileSize int64, hasMedia bool) {
+	var m map[string]any
+	if json.Unmarshal(rawPayload, &m) != nil {
+		return "", "", "", "", "", 0, false
+	}
+	strOf := func(obj map[string]any, keys ...string) string {
+		for _, k := range keys {
+			if v, ok := obj[k].(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+		return ""
+	}
+	intOf := func(obj map[string]any, keys ...string) int64 {
+		for _, k := range keys {
+			switch v := obj[k].(type) {
+			case float64:
+				if v > 0 {
+					return int64(v)
+				}
+			case int64:
+				if v > 0 {
+					return v
+				}
+			}
+		}
+		return 0
+	}
+	for _, key := range []string{"document", "image", "video", "audio", "sticker"} {
+		rawObj, exists := m[key]
+		if !exists || rawObj == nil {
+			continue
+		}
+		obj, ok := rawObj.(map[string]any)
+		if !ok {
+			continue
+		}
+		mediaType = key
+		filename = strOf(obj, "filename", "file_name", "title", "name")
+		mimeType = strOf(obj, "mime_type", "mimetype")
+		caption = strOf(obj, "caption")
+		mediaPath = strOf(obj, "media_path", "file_path", "url", "path")
+		fileSize = intOf(obj, "file_size", "size", "file_length")
+		hasMedia = true
+		return
+	}
+	return "", "", "", "", "", 0, false
 }
 
 func (s *Server) processWhatsAppEvent(ctx context.Context, p waHookPayload) (map[string]any, int, error) {

@@ -1021,6 +1021,15 @@ func (s *Server) sendOutboundStageText(ctx context.Context, brandID uuid.UUID, c
 		}
 	}
 
+	if origin == "ai" && s.pool != nil && convID != uuid.Nil {
+		// Pre-send takeover guard: if owner switched conversation to manual (e.g. replied from phone),
+		// abort stale AI reply immediately instead of overwriting manual handling.
+		var curMode string
+		if qerr := s.pool.QueryRow(ctx, `SELECT ai_mode FROM conversations WHERE id = $1`, convID).Scan(&curMode); qerr == nil && curMode == "manual" {
+			return "", context.Canceled
+		}
+	}
+
 	dev := strings.TrimSpace(deviceID)
 	live, isLiveGW := s.liveGOWA()
 	if isLiveGW {
@@ -1992,6 +2001,12 @@ func (s *Server) runStage1Turn(
 			if strings.TrimSpace(inboundMsgID) != "" {
 				_, _ = s.pool.Exec(ctx, `DELETE FROM agent_inbound_events WHERE gateway_account=$1 AND gateway_message_id=$2`, deviceID, inboundMsgID)
 			}
+			return res, nil
+		}
+
+		// Never create a phantom draft order for pure consultation / capability / exam-inquiry messages!
+		if isPureConsultationNoOrderIntent(trimmed) {
+			markEvent(uuid.Nil, "stage1_consultation_no_order")
 			return res, nil
 		}
 

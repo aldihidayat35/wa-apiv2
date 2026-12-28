@@ -167,7 +167,8 @@ func (s *Server) enqueueInboundDebounce(ctx context.Context, convID uuid.UUID, d
 // enqueueInboundDebounceWithMeta persists an inbound client message along with quoted message & attachment metadata.
 func (s *Server) enqueueInboundDebounceWithMeta(ctx context.Context, convID uuid.UUID, deviceID, chatJID, gatewayMsgID, body, quotedGWID, attachmentRef string) bool {
 	trimmed := strings.TrimSpace(body)
-	if s.pool == nil || convID == uuid.Nil || strings.HasSuffix(chatJID, "@g.us") || trimmed == "" {
+	attRef := strings.TrimSpace(attachmentRef)
+	if s.pool == nil || convID == uuid.Nil || strings.HasSuffix(chatJID, "@g.us") || (trimmed == "" && attRef == "") {
 		return false
 	}
 	eff := s.loadEffectiveAIConfig(ctx)
@@ -185,7 +186,6 @@ func (s *Server) enqueueInboundDebounceWithMeta(ctx context.Context, convID uuid
 	dev := strings.TrimSpace(deviceID)
 	gwID := strings.TrimSpace(gatewayMsgID)
 	qID := strings.TrimSpace(quotedGWID)
-	attRef := strings.TrimSpace(attachmentRef)
 	bufferKey := makeDebounceKey(dev, convID)
 	now := time.Now().UTC()
 
@@ -268,7 +268,7 @@ func (s *Server) onDebounceTimerFired(bufferKey string, gen uint64) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	eff := s.loadEffectiveAIConfig(ctx)
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, gateway_message_id, body, received_at
+		SELECT id, gateway_message_id, body, COALESCE(attachment_ref, ''), received_at
 		FROM ai_debounce_buffers
 		WHERE buffer_key = $1 AND status = 'pending'
 		ORDER BY received_at ASC, id ASC
@@ -281,7 +281,7 @@ func (s *Server) onDebounceTimerFired(bufferKey string, gen uint64) {
 	pending := make([]debouncedMessage, 0, 4)
 	for rows.Next() {
 		var m debouncedMessage
-		if rows.Scan(&m.ID, &m.GatewayMessageID, &m.Body, &m.ReceivedAt) == nil {
+		if rows.Scan(&m.ID, &m.GatewayMessageID, &m.Body, &m.AttachmentRef, &m.ReceivedAt) == nil {
 			pending = append(pending, m)
 		}
 	}
@@ -297,10 +297,16 @@ func (s *Server) onDebounceTimerFired(bufferKey string, gen uint64) {
 		return
 	}
 
-	// Phase 2: extend wait time once when the last buffered message looks incomplete.
+	// Phase 2: extend wait time once when the last buffered message looks incomplete OR is attachment-only awaiting explanation.
 	if eff.SmartDebounceEnabled && eff.IncompleteDetectEnabled && !baseDone {
-		lastBody := pending[len(pending)-1].Body
-		if inc, reason := isIncompleteClientMessage(lastBody); inc {
+		lastMsg := pending[len(pending)-1]
+		lastBody := lastMsg.Body
+		inc, reason := isIncompleteClientMessage(lastBody)
+		if !inc && strings.TrimSpace(lastBody) == "" && strings.TrimSpace(lastMsg.AttachmentRef) != "" {
+			inc = true
+			reason = "attachment_awaiting_explanation"
+		}
+		if inc {
 			extraSec := eff.IncompleteExtraSec
 			if extraSec < 1 {
 				extraSec = 5
@@ -379,7 +385,9 @@ func (s *Server) onDebounceTimerFired(bufferKey string, gen uint64) {
 				firstRecv = m.ReceivedAt
 			}
 			claimed = append(claimed, m)
-			bodies = append(bodies, strings.TrimSpace(m.Body))
+			if tb := strings.TrimSpace(m.Body); tb != "" {
+				bodies = append(bodies, tb)
+			}
 			if strings.TrimSpace(m.GatewayMessageID) != "" {
 				lastGWID = strings.TrimSpace(m.GatewayMessageID)
 			}

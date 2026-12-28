@@ -43,6 +43,8 @@ type Server struct {
 	aiDebounceTick        time.Duration
 	aiAutoBatchHook       func(ctx context.Context, batch debouncedBatch) error
 	historyLoaderOverride func(ctx context.Context, brandID, custID, convID uuid.UUID) ClientHistoryContext
+	attachmentFetcher     func(ctx context.Context, deviceID, chatJID, gwMsgID, sourcePath string) ([]byte, error)
+	attachmentWaitMax     time.Duration
 }
 
 func NewServer(cfg *config.Config, pool *pgxpool.Pool, authSvc *auth.Service, gw gateway.WhatsAppGateway, hub *ws.Hub) *Server {

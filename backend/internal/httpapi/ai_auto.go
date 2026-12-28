@@ -80,7 +80,7 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 	convID := batch.ConvID
 	deviceID := batch.DeviceID
 	combinedInbound := strings.TrimSpace(batch.CombinedBody)
-	if combinedInbound == "" {
+	if combinedInbound == "" && len(batch.AttachmentRefs) == 0 && len(batch.QuotedGatewayIDs) == 0 {
 		return nil
 	}
 
@@ -266,60 +266,204 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 		}
 	}
 
+	// Stage 4: Resolve pending multi-order attachment target clarification before handling new files.
+	if resolved, clarReply := s.tryResolvePendingAttachmentClarification(ctx, convBrandID, convID, custID, combinedInbound); resolved && clarReply != "" {
+		if isSuperseded() {
+			return context.Canceled
+		}
+		runID := uuid.New()
+		rOut := ai.StructuredResponse{
+			Intent:              "resolve_attachment_target",
+			CandidateOrderCodes: codes,
+			DraftReply:          clarReply,
+			ModelID:             "stage4-clarify-resolved",
+		}
+		rb, _ := json.Marshal(rOut)
+		if aiMode == "auto" {
+			if gwMsgID, serr := s.sendOutboundStageText(ctx, convBrandID, convID, deviceID, waJID, clarReply, "ai"); serr == nil {
+				_, _ = s.pool.Exec(ctx, `
+					INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+					VALUES ($1,$2,$3,$4,'stage4-clarify-resolved','stage4-v1','resolve_attachment_target',$5,$6,'sent')
+				`, runID, convBrandID, convID, chatVersion, clarReply, rb)
+				s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+					"event": "message", "device_id": deviceID, "chat_jid": waJID, "message_id": gwMsgID, "origin": "ai",
+				}}, "owner")
+			}
+		} else {
+			_, _ = s.pool.Exec(ctx, `
+				INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+				VALUES ($1,$2,$3,$4,'stage4-clarify-resolved','stage4-v1','resolve_attachment_target',$5,$6,'drafted')
+			`, runID, convBrandID, convID, chatVersion, clarReply, rb)
+			s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+				"event": "ai.draft", "device_id": deviceID, "chat_jid": waJID, "ai_run_id": runID,
+			}}, "owner")
+		}
+		return nil
+	}
+
+	// Stage 4: Resolve & wait for any chat attachments in this batch / quoted / recent 30m follow-up.
+	rawAtts := s.loadAttachmentsForBatch(ctx, convBrandID, convID, batch, combinedInbound)
+	var fileAnalysis fileAnalysisResult
+	if len(rawAtts) > 0 {
+		waitedAtts, ready, pendingCnt, werr := s.waitForBatchAttachments(ctx, convBrandID, convID, rawAtts, s.attachmentWaitLimit(), isSuperseded)
+		if werr != nil {
+			return werr
+		}
+		if !ready && pendingCnt > 0 {
+			holdingMsg := "File-nya sudah kami terima dan masih sedang dibaca ya, Kak. Sebentar ya 😊"
+			runID := uuid.New()
+			hOut := ai.StructuredResponse{
+				Intent:              "attachment_still_reading",
+				CandidateOrderCodes: codes,
+				DraftReply:          holdingMsg,
+				ModelID:             "stage4-file-pending",
+			}
+			hb, _ := json.Marshal(hOut)
+			if aiMode == "auto" {
+				if gwMsgID, serr := s.sendOutboundStageText(ctx, convBrandID, convID, deviceID, waJID, holdingMsg, "ai"); serr == nil {
+					_, _ = s.pool.Exec(ctx, `
+						INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+						VALUES ($1,$2,$3,$4,'stage4-file-pending','stage4-v1','attachment_still_reading',$5,$6,'sent')
+					`, runID, convBrandID, convID, chatVersion, holdingMsg, hb)
+					s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+						"event": "message", "device_id": deviceID, "chat_jid": waJID, "message_id": gwMsgID, "origin": "ai",
+					}}, "owner")
+				}
+			} else {
+				_, _ = s.pool.Exec(ctx, `
+					INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+					VALUES ($1,$2,$3,$4,'stage4-file-pending','stage4-v1','attachment_still_reading',$5,$6,'drafted')
+				`, runID, convBrandID, convID, chatVersion, holdingMsg, hb)
+			}
+			return nil
+		}
+
+		fileAnalysis = s.analyzeBatchAttachments(ctx, convBrandID, convID, custID, combinedInbound, waitedAtts)
+
+		if fileAnalysis.NeedsOrderClarification && strings.TrimSpace(fileAnalysis.ClarificationReply) != "" {
+			if isSuperseded() {
+				return context.Canceled
+			}
+			runID := uuid.New()
+			cOut := ai.StructuredResponse{
+				Intent:              "clarify_attachment_order",
+				CandidateOrderCodes: codes,
+				ClarificationNeeded: true,
+				DraftReply:          fileAnalysis.ClarificationReply,
+				ModelID:             "stage4-clarify",
+			}
+			cb, _ := json.Marshal(cOut)
+			if aiMode == "auto" {
+				if gwMsgID, serr := s.sendOutboundStageText(ctx, convBrandID, convID, deviceID, waJID, fileAnalysis.ClarificationReply, "ai"); serr == nil {
+					_, _ = s.pool.Exec(ctx, `
+						INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+						VALUES ($1,$2,$3,$4,'stage4-clarify','stage4-v1','clarify_attachment_order',$5,$6,'sent')
+					`, runID, convBrandID, convID, chatVersion, fileAnalysis.ClarificationReply, cb)
+					s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+						"event": "message", "device_id": deviceID, "chat_jid": waJID, "message_id": gwMsgID, "origin": "ai",
+					}}, "owner")
+				}
+			} else {
+				_, _ = s.pool.Exec(ctx, `
+					INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+					VALUES ($1,$2,$3,$4,'stage4-clarify','stage4-v1','clarify_attachment_order',$5,$6,'drafted')
+				`, runID, convBrandID, convID, chatVersion, fileAnalysis.ClarificationReply, cb)
+			}
+			return nil
+		}
+
+		if fileAnalysis.AllUnclearNoText {
+			if isSuperseded() {
+				return context.Canceled
+			}
+			askMsg := "File-nya sudah kami terima ya, Kak. Ini mau dijadikan bahan utama, contoh format, atau dokumen yang mau direvisi?"
+			runID := uuid.New()
+			fOut := ai.StructuredResponse{
+				Intent:              "clarify_file_purpose",
+				CandidateOrderCodes: codes,
+				ClarificationNeeded: true,
+				DraftReply:          askMsg,
+				ModelID:             "stage4-file-purpose",
+			}
+			fb, _ := json.Marshal(fOut)
+			if aiMode == "auto" {
+				if gwMsgID, serr := s.sendOutboundStageText(ctx, convBrandID, convID, deviceID, waJID, askMsg, "ai"); serr == nil {
+					_, _ = s.pool.Exec(ctx, `
+						INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+						VALUES ($1,$2,$3,$4,'stage4-file-purpose','stage4-v1','clarify_file_purpose',$5,$6,'sent')
+					`, runID, convBrandID, convID, chatVersion, askMsg, fb)
+					s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+						"event": "message", "device_id": deviceID, "chat_jid": waJID, "message_id": gwMsgID, "origin": "ai",
+					}}, "owner")
+				}
+			} else {
+				_, _ = s.pool.Exec(ctx, `
+					INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+					VALUES ($1,$2,$3,$4,'stage4-file-purpose','stage4-v1','clarify_file_purpose',$5,$6,'drafted')
+				`, runID, convBrandID, convID, chatVersion, askMsg, fb)
+			}
+			return nil
+		}
+	}
+
 	// Stage 3 Multi-Order Management (many orders in one chat, permanent Orderan XX numbering, groups, multi-intent, clarifications).
-	if s3Res, s3Err := s.tryHandleStage3MultiOrderTurn(ctx, convBrandID, convID, custID, deviceID, waJID, custName, batch, aiMode == "auto"); s3Err != nil {
-		if ctx.Err() == context.Canceled {
+	// Skip Stage 3 & Stage 1 premature draft order creation when client is only consulting/sending files without order intent!
+	skipOrderEngines := len(fileAnalysis.Attachments) > 0 && fileAnalysis.Intent != "new_order" && fileAnalysis.Intent != "complete_order"
+	if !skipOrderEngines && !isPureConsultationNoOrderIntent(combinedInbound) {
+		if s3Res, s3Err := s.tryHandleStage3MultiOrderTurn(ctx, convBrandID, convID, custID, deviceID, waJID, custName, batch, aiMode == "auto"); s3Err != nil {
+			if ctx.Err() == context.Canceled {
+				return context.Canceled
+			}
+			slog.Warn("stage3 multi-order failed", "conv_id", convID, "err", s3Err)
+		} else if s3Res.Handled {
+			if aiMode == "copilot" && strings.TrimSpace(s3Res.ReplyText) != "" {
+				runID := uuid.New()
+				s3Out := ai.StructuredResponse{
+					Intent:     s3Res.Intent,
+					DraftReply: s3Res.ReplyText,
+					ModelID:    "stage3-engine",
+				}
+				sb, _ := json.Marshal(s3Out)
+				_, _ = s.pool.Exec(ctx, `
+					INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+					VALUES ($1,$2,$3,$4,'stage3-engine','stage3-v1',$5,$6,$7,'drafted')
+				`, runID, convBrandID, convID, chatVersion, s3Res.Intent, s3Res.ReplyText, sb)
+				s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+					"event": "ai.draft", "device_id": deviceID, "chat_jid": waJID, "ai_run_id": runID,
+				}}, "owner")
+			}
+			return nil
+		}
+
+		if isSuperseded() {
 			return context.Canceled
 		}
-		slog.Warn("stage3 multi-order failed", "conv_id", convID, "err", s3Err)
-	} else if s3Res.Handled {
-		if aiMode == "copilot" && strings.TrimSpace(s3Res.ReplyText) != "" {
-			runID := uuid.New()
-			s3Out := ai.StructuredResponse{
-				Intent:     s3Res.Intent,
-				DraftReply: s3Res.ReplyText,
-				ModelID:    "stage3-engine",
-			}
-			sb, _ := json.Marshal(s3Out)
-			_, _ = s.pool.Exec(ctx, `
-				INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
-				VALUES ($1,$2,$3,$4,'stage3-engine','stage3-v1',$5,$6,$7,'drafted')
-			`, runID, convBrandID, convID, chatVersion, s3Res.Intent, s3Res.ReplyText, sb)
-			s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
-				"event": "ai.draft", "device_id": deviceID, "chat_jid": waJID, "ai_run_id": runID,
-			}}, "owner")
-		}
-		return nil
-	}
 
-	if isSuperseded() {
-		return context.Canceled
-	}
-
-	// Stage 1 deterministic pipeline (Sapaan -> Form -> Gali Kebutuhan -> DP 20-30% -> QRIS -> Verifikasi Owner).
-	if s1Res, s1Err := s.runStage1Turn(ctx, convBrandID, convID, custID, deviceID, waJID, custName, lastInboundMsgID, combinedInbound, nil, aiMode == "auto"); s1Err != nil {
-		if ctx.Err() == context.Canceled {
-			return context.Canceled
-		}
-		slog.Warn("stage1 pipeline failed", "conv_id", convID, "err", s1Err)
-	} else if s1Res.Handled {
-		if aiMode == "copilot" && strings.TrimSpace(s1Res.ReplyText) != "" {
-			runID := uuid.New()
-			s1Out := ai.StructuredResponse{
-				Intent:     s1Res.Intent,
-				DraftReply: s1Res.ReplyText,
-				ModelID:    "stage1-engine",
+		// Stage 1 deterministic pipeline (Sapaan -> Form -> Gali Kebutuhan -> DP 20-30% -> QRIS -> Verifikasi Owner).
+		if s1Res, s1Err := s.runStage1Turn(ctx, convBrandID, convID, custID, deviceID, waJID, custName, lastInboundMsgID, combinedInbound, nil, aiMode == "auto"); s1Err != nil {
+			if ctx.Err() == context.Canceled {
+				return context.Canceled
 			}
-			sb, _ := json.Marshal(s1Out)
-			_, _ = s.pool.Exec(ctx, `
-				INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
-				VALUES ($1,$2,$3,$4,'stage1-engine','stage1-v1',$5,$6,$7,'drafted')
-			`, runID, convBrandID, convID, chatVersion, s1Res.Intent, s1Res.ReplyText, sb)
-			s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
-				"event": "ai.draft", "device_id": deviceID, "chat_jid": waJID, "ai_run_id": runID,
-			}}, "owner")
+			slog.Warn("stage1 pipeline failed", "conv_id", convID, "err", s1Err)
+		} else if s1Res.Handled {
+			if aiMode == "copilot" && strings.TrimSpace(s1Res.ReplyText) != "" {
+				runID := uuid.New()
+				s1Out := ai.StructuredResponse{
+					Intent:     s1Res.Intent,
+					DraftReply: s1Res.ReplyText,
+					ModelID:    "stage1-engine",
+				}
+				sb, _ := json.Marshal(s1Out)
+				_, _ = s.pool.Exec(ctx, `
+					INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+					VALUES ($1,$2,$3,$4,'stage1-engine','stage1-v1',$5,$6,$7,'drafted')
+				`, runID, convBrandID, convID, chatVersion, s1Res.Intent, s1Res.ReplyText, sb)
+				s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+					"event": "ai.draft", "device_id": deviceID, "chat_jid": waJID, "ai_run_id": runID,
+				}}, "owner")
+			}
+			return nil
 		}
-		return nil
 	}
 
 	if isSuperseded() {
@@ -497,6 +641,16 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 	}
 
 	brandDisplayName, _ := s.loadBrandNameAndColor(ctx, convBrandID)
+	var stage4Ctx map[string]any
+	if len(fileAnalysis.Attachments) > 0 {
+		stage4Ctx = map[string]any{
+			"client_intent":       fileAnalysis.Intent,
+			"conflict_detected":   fileAnalysis.ConflictDetected,
+			"conflict_note":       fileAnalysis.ConflictNote,
+			"pages_extracted":     fileAnalysis.TotalPagesExtracted,
+			"pages_sent_to_model": fileAnalysis.TotalPagesSent,
+		}
+	}
 	out, aiErr := provider.GenerateDraft(ctx, ai.Request{
 		BrandName:           brandDisplayName,
 		CustomerName:        custName,
@@ -505,6 +659,8 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 		ActiveOrderCodes:    codes,
 		ActiveOrderStatuses: statusSnaps,
 		ActiveOrderCount:    len(codes),
+		Attachments:         fileAnalysis.AIContexts,
+		StageContext:        stage4Ctx,
 		SkillSnips:          ret.SkillSnips,
 		KnowledgeSnips:      ret.KnowledgeSnips,
 		CustomerMemories:    ret.CustomerMemories,
@@ -518,6 +674,9 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 		Temperature:         agent.Temperature,
 		MaxTokens:           agent.MaxTokens,
 	})
+	if aiErr == nil && len(fileAnalysis.Attachments) > 0 {
+		s.recordAttachmentModelMetrics(ctx, convBrandID, convID, fileAnalysis.Attachments, fileAnalysis.AIContexts, 1, out.TokensIn, out.TokensOut)
+	}
 	var agentIDPtr *uuid.UUID
 	if agent.ID != uuid.Nil {
 		aid := agent.ID
