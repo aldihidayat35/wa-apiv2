@@ -571,7 +571,7 @@ func (s *Server) tryHandleOwnerEscalationReply(ctx context.Context, p waHookPayl
 	}
 	quotedID := strings.TrimSpace(p.QuotedGatewayID)
 	ownerGuidance := strings.TrimSpace(p.Body)
-	if quotedID == "" || ownerGuidance == "" {
+	if ownerGuidance == "" {
 		return false, nil, 0
 	}
 	gcfg := s.loadGlobalSettings(ctx)
@@ -587,6 +587,9 @@ func (s *Server) tryHandleOwnerEscalationReply(ctx context.Context, p waHookPayl
 		return false, nil, 0
 	}
 
+	ownerJID := ownerPhone + "@s.whatsapp.net"
+	ownerDev := strings.TrimSpace(p.GatewayAccount)
+
 	var (
 		escID        uuid.UUID
 		brandID      uuid.UUID
@@ -601,23 +604,88 @@ func (s *Server) tryHandleOwnerEscalationReply(ctx context.Context, p waHookPayl
 		clientName   string
 		clientPhone  string
 	)
-	err := s.pool.QueryRow(ctx, `
-		SELECT e.id, e.brand_id, e.conversation_id, e.summary, e.question, e.status,
-		       COALESCE(c.gateway_device_id, ''), COALESCE(c.ai_mode, 'auto'), c.customer_id,
-		       COALESCE(cu.wa_jid, ''), COALESCE(cu.name, ''), COALESCE(cu.phone, '')
-		FROM ai_escalations e
-		JOIN conversations c ON c.id = e.conversation_id
-		JOIN customers cu ON cu.id = c.customer_id
-		WHERE e.gateway_message_id = $1
-		ORDER BY e.created_at DESC
-		LIMIT 1
-	`, quotedID).Scan(
-		&escID, &brandID, &convID, &summary, &question, &escStatus,
-		&convDeviceID, &convAIMode, &custID,
-		&clientWAJID, &clientName, &clientPhone,
-	)
-	if err != nil {
-		return false, nil, 0
+	if quotedID != "" {
+		err := s.pool.QueryRow(ctx, `
+			SELECT e.id, e.brand_id, e.conversation_id, e.summary, e.question, e.status,
+			       COALESCE(c.gateway_device_id, ''), COALESCE(c.ai_mode, 'auto'), c.customer_id,
+			       COALESCE(cu.wa_jid, ''), COALESCE(cu.name, ''), COALESCE(cu.phone, '')
+			FROM ai_escalations e
+			JOIN conversations c ON c.id = e.conversation_id
+			JOIN customers cu ON cu.id = c.customer_id
+			WHERE e.gateway_message_id = $1
+			ORDER BY e.created_at DESC
+			LIMIT 1
+		`, quotedID).Scan(
+			&escID, &brandID, &convID, &summary, &question, &escStatus,
+			&convDeviceID, &convAIMode, &custID,
+			&clientWAJID, &clientName, &clientPhone,
+		)
+		if err != nil {
+			return false, nil, 0
+		}
+	} else {
+		// Non-quoted reply fallback: if there is exactly ONE open escalation conversation within 15 minutes,
+		// route Owner's reply straight to that client instead of dropping it.
+		type openEscRow struct {
+			id           uuid.UUID
+			brandID      uuid.UUID
+			convID       uuid.UUID
+			custID       uuid.UUID
+			summary      string
+			question     string
+			status       string
+			convDeviceID string
+			convAIMode   string
+			clientWAJID  string
+			clientName   string
+			clientPhone  string
+		}
+		rows, qerr := s.pool.Query(ctx, `
+			SELECT e.id, e.brand_id, e.conversation_id, e.summary, e.question, e.status,
+			       COALESCE(c.gateway_device_id, ''), COALESCE(c.ai_mode, 'auto'), c.customer_id,
+			       COALESCE(cu.wa_jid, ''), COALESCE(cu.name, ''), COALESCE(cu.phone, '')
+			FROM ai_escalations e
+			JOIN conversations c ON c.id = e.conversation_id
+			JOIN customers cu ON cu.id = c.customer_id
+			WHERE e.status = 'sent' AND e.created_at >= NOW() - interval '15 minutes'
+			ORDER BY e.created_at DESC
+			LIMIT 10
+		`)
+		if qerr != nil {
+			return false, nil, 0
+		}
+		var openRows []openEscRow
+		distinctConvs := make(map[uuid.UUID]bool)
+		for rows.Next() {
+			var r openEscRow
+			if rows.Scan(&r.id, &r.brandID, &r.convID, &r.summary, &r.question, &r.status,
+				&r.convDeviceID, &r.convAIMode, &r.custID, &r.clientWAJID, &r.clientName, &r.clientPhone) == nil {
+				openRows = append(openRows, r)
+				distinctConvs[r.convID] = true
+			}
+		}
+		rows.Close()
+		if len(openRows) == 0 {
+			return false, nil, 0
+		}
+		if len(distinctConvs) > 1 {
+			_ = s.sendOwnerWAQuoteMessage(ctx, ownerDev, ownerJID, p.GatewayMessageID,
+				"Ada lebih dari 1 eskalasi klien yang sedang menunggu. Mohon swipe/reply langsung pesan eskalasi klien yang dimaksud ya.")
+			return true, map[string]any{"status": "owner_escalation_ambiguous"}, http.StatusOK
+		}
+		top := openRows[0]
+		escID = top.id
+		brandID = top.brandID
+		convID = top.convID
+		custID = top.custID
+		summary = top.summary
+		question = top.question
+		escStatus = top.status
+		convDeviceID = top.convDeviceID
+		convAIMode = top.convAIMode
+		clientWAJID = top.clientWAJID
+		clientName = top.clientName
+		clientPhone = top.clientPhone
 	}
 	if escStatus == "resolved" {
 		return true, map[string]any{"status": "owner_escalation_already_resolved", "escalation_id": escID}, http.StatusOK
@@ -631,9 +699,6 @@ func (s *Server) tryHandleOwnerEscalationReply(ctx context.Context, p waHookPayl
 	if uerr != nil || tag.RowsAffected() == 0 {
 		return true, map[string]any{"status": "owner_escalation_duplicate_ignored", "escalation_id": escID}, http.StatusOK
 	}
-
-	ownerJID := ownerPhone + "@s.whatsapp.net"
-	ownerDev := strings.TrimSpace(p.GatewayAccount)
 	if ownerDev == "" {
 		ownerDev = convDeviceID
 	}
@@ -667,6 +732,28 @@ func (s *Server) tryHandleOwnerEscalationReply(ctx context.Context, p waHookPayl
 			"⚠️ Gagal mengirim balasan ke klien. Silakan reply ulang pesan eskalasi tadi atau balas langsung di Dashboard Ping!.")
 		return true, map[string]any{"status": "owner_escalation_send_failed", "escalation_id": escID, "error": serr.Error()}, http.StatusOK
 	}
+	// Resolve any older dangling open escalations for the same conversation cleanly.
+	_, _ = s.pool.Exec(ctx, `
+		UPDATE ai_escalations
+		SET status = 'resolved', resolved_at = NOW(), updated_at = NOW()
+		WHERE conversation_id = $1 AND status = 'sent'
+	`, convID)
+
+	// If Owner's reply sets a custom price & DP, stage the custom order immediately in MENUNGGU_SETUJU_DP
+	// so client approval sends a real Dynamic QRIS card instead of plain text.
+	orderNote := ""
+	if totalAmt, dpAmt, hasPricing := parseCustomPriceAndDP(ownerGuidance, polished); hasPricing && dpAmt > 0 {
+		customTitle := deriveCustomOrderTitle(question, polished, summary)
+		if _, _, cNum, oerr := s.upsertCustomOrderForDPOffer(ctx, brandID, convID, custID, customTitle, totalAmt, dpAmt, question); oerr == nil {
+			ordLabel := formatClientOrderLabel(cNum, customTitle, "")
+			if ordLabel == "" {
+				ordLabel = customTitle
+			}
+			orderNote = fmt.Sprintf("\n📋 Order custom disiapkan (%s • Total %s • DP %s). Jika klien setuju, QRIS DP otomatis terkirim.", ordLabel, formatRupiahID(totalAmt), formatRupiahID(dpAmt))
+		} else {
+			slog.Warn("custom order upsert from owner reply failed", "escalation_id", escID, "conv_id", convID, "err", oerr)
+		}
+	}
 
 	runID := uuid.New()
 	sOut := ai.StructuredResponse{
@@ -693,7 +780,7 @@ func (s *Server) tryHandleOwnerEscalationReply(ctx context.Context, p waHookPayl
 		clientLabel = strings.Split(clientWAJID, "@")[0]
 	}
 	_ = s.sendOwnerWAQuoteMessage(ctx, ownerDev, ownerJID, p.GatewayMessageID,
-		fmt.Sprintf("✅ Sudah dikirim ke klien (%s):\n\n\"%s\"", clientLabel, polished))
+		fmt.Sprintf("✅ Sudah dikirim ke klien (%s):\n\n\"%s\"%s", clientLabel, polished, orderNote))
 
 	if s.hub != nil {
 		s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{

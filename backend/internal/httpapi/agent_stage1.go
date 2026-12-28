@@ -311,10 +311,34 @@ func isOrderIntent(msg string) bool {
 	return false
 }
 
+func isPaymentDestinationRequest(msg string) bool {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	for _, kw := range []string{
+		"kirim ke mana", "kirim kemana",
+		"bayar ke mana", "bayar kemana",
+		"transfer ke mana", "transfer kemana",
+		"tf ke mana", "tf kemana",
+		"no rek", "nomor rekening",
+		"minta qris", "kirim qris", "qris nya", "qrisnya", "scan qris",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 func isDPApprovalAnswer(msg string) bool {
 	low := strings.ToLower(strings.TrimSpace(msg))
-	if strings.Contains(low, "?") || strings.Contains(low, "tunggu") || strings.Contains(low, "nanti") || strings.Contains(low, "nego") || strings.Contains(low, "kurang") || strings.Contains(low, "mahal") {
+	if strings.Contains(low, "tunggu") || strings.Contains(low, "nanti") || strings.Contains(low, "nego") || strings.Contains(low, "kurang") || strings.Contains(low, "mahal") {
 		return false
+	}
+	isPayDest := isPaymentDestinationRequest(low)
+	if strings.Contains(low, "?") && !isPayDest {
+		return false
+	}
+	if isPayDest {
+		return true
 	}
 	low = strings.ReplaceAll(low, ",", " ")
 	low = strings.Trim(low, ".!?, ")
@@ -1796,8 +1820,43 @@ func (s *Server) runStage1Turn(
 		&confirmedVer, &dpOfferedAmt, &dpOfferedAt, &dpQRISSentAt,
 	)
 
+	// Fallback: if no active Stage 1 order exists yet, check recent outbound quote messages (last 2 hours)
+	// when client approves DP / asks payment destination so custom Owner quotes always emit real Dynamic QRIS.
+	customOrderMaterialized := false
+	if err != nil && (isDPApprovalAnswer(trimmed) || isPaymentDestinationRequest(trimmed)) {
+		qRows, qerr := s.pool.Query(ctx, `
+			SELECT COALESCE(body, '') FROM messages
+			WHERE conversation_id = $1 AND direction = 'outbound' AND sent_at >= NOW() - interval '2 hours'
+			ORDER BY sent_at DESC LIMIT 3
+		`, convID)
+		if qerr == nil {
+			var recentOut []string
+			for qRows.Next() {
+				var b string
+				if qRows.Scan(&b) == nil && strings.TrimSpace(b) != "" {
+					recentOut = append(recentOut, b)
+				}
+			}
+			qRows.Close()
+			if totalAmt, dpAmt, okPrice := parseCustomPriceAndDP(recentOut...); okPrice && dpAmt > 0 {
+				title := deriveCustomOrderTitle(recentOut...)
+				if oID, oCode, _, uerr := s.upsertCustomOrderForDPOffer(ctx, brandID, convID, custID, title, totalAmt, dpAmt, strings.Join(recentOut, " ")); uerr == nil {
+					orderID = oID
+					orderCode = oCode
+					orderTitle = title
+					orderStage = StageMenungguSetujuDP
+					netAmt = totalAmt
+					dp := dpAmt
+					dpOfferedAmt = &dp
+					lastQType = "confirm_dp"
+					customOrderMaterialized = true
+				}
+			}
+		}
+	}
+
 	// No active Stage 1 order -> Stage 2 past-order reference check OR Stage 1 greeting
-	if err != nil {
+	if err != nil && !customOrderMaterialized {
 		matchedSvcID, _, svcName, svcPrice, rawSvcFC, ok := s.matchBrandServiceForMessage(ctx, brandID, trimmed)
 
 		// Stage 2: Recognize references to previous orders ("kayak kemarin", "seperti sebelumnya", "order lagi", etc.)
@@ -2427,7 +2486,7 @@ func (s *Server) runStage1Turn(
 			res.ReplyText = reply
 			return res, nil
 		}
-		if strings.Contains(trimmed, "?") {
+		if strings.Contains(trimmed, "?") && !isPaymentDestinationRequest(trimmed) {
 			dpLabel := "sesuai nominal yang disepakati"
 			if dpOfferedAmt != nil && *dpOfferedAmt > 0 {
 				dpLabel = formatRupiahID(*dpOfferedAmt)

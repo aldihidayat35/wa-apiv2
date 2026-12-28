@@ -414,6 +414,19 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 			}
 		}
 	}
+	// Never skip Stage 1 when this conversation already has an active payment-stage order awaiting DP approval / payment / verification.
+	var hasActivePaymentStage bool
+	_ = s.pool.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM orders
+			WHERE brand_id = $1 AND conversation_id = $2
+			  AND status NOT IN ('cancelled', 'closed')
+			  AND agent_stage IN ('MENUNGGU_SETUJU_DP', 'MENUNGGU_BAYAR_DP', 'MENUNGGU_VERIFIKASI_OWNER')
+		)
+	`, convBrandID, convID).Scan(&hasActivePaymentStage)
+	if hasActivePaymentStage {
+		skipOrderEngines = false
+	}
 	if !skipOrderEngines && !isPureConsultationNoOrderIntent(combinedInbound) {
 		if s3Res, s3Err := s.tryHandleStage3MultiOrderTurn(ctx, convBrandID, convID, custID, deviceID, waJID, custName, batch, aiMode == "auto"); s3Err != nil {
 			if ctx.Err() == context.Canceled {
