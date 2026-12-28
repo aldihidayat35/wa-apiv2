@@ -1556,25 +1556,40 @@ func (s *Server) handleSimulateAIAgent(w http.ResponseWriter, r *http.Request) {
 	ret := s.retrieveAgentContext(ctx, agentID, req.CustomerWAJID, req.MessageText, history)
 	personality := strings.TrimSpace(agent.Personality)
 	if personality == "" {
-		personality = eff.SystemPrompt
+		personality = ai.DefaultGreetingSystemPrompt
 	}
 
 	var agentBrandID uuid.UUID
 	_ = s.pool.QueryRow(ctx, `SELECT COALESCE(brand_id, id) FROM ai_agents WHERE id = $1`, agentID).Scan(&agentBrandID)
+	var histCtx ClientHistoryContext
+	if jid := strings.TrimSpace(req.CustomerWAJID); jid != "" {
+		var scustID, sconvID uuid.UUID
+		if s.pool.QueryRow(ctx, `SELECT id FROM customers WHERE brand_id = $1 AND wa_jid = $2 LIMIT 1`, agentBrandID, jid).Scan(&scustID) == nil {
+			_ = s.pool.QueryRow(ctx, `SELECT id FROM conversations WHERE brand_id = $1 AND customer_id = $2 LIMIT 1`, agentBrandID, scustID).Scan(&sconvID)
+			histCtx = s.loadClientHistoryContext(ctx, agentBrandID, scustID, sconvID)
+		}
+	}
 	start := time.Now()
 	out, genErr := provider.GenerateDraft(ctx, ai.Request{
-		CustomerName:     custName,
-		MessageText:      strings.TrimSpace(req.MessageText),
-		SkillSnips:       ret.SkillSnips,
-		KnowledgeSnips:   ret.KnowledgeSnips,
-		CustomerMemories: ret.CustomerMemories,
-		TrainingExamples: ret.TrainingExamples,
-		ServiceCatalog:   s.loadAIServiceCatalog(ctx, agentBrandID),
-		RecentHistory:    history,
-		SystemPrompt:     personality,
-		Temperature:      agent.Temperature,
-		MaxTokens:        agent.MaxTokens,
+		CustomerName:       custName,
+		OmitProfileName:    true,
+		MessageText:        strings.TrimSpace(req.MessageText),
+		SkillSnips:         ret.SkillSnips,
+		KnowledgeSnips:     ret.KnowledgeSnips,
+		CustomerMemories:   ret.CustomerMemories,
+		TrainingExamples:   ret.TrainingExamples,
+		ServiceCatalog:     s.loadAIServiceCatalog(ctx, agentBrandID),
+		RecentHistory:      history,
+		HistoryMessages:    histCtx.Messages,
+		PastOrders:         histCtx.PastOrders,
+		HistoryUnavailable: histCtx.HistoryUnavailable,
+		SystemPrompt:       personality,
+		Temperature:        agent.Temperature,
+		MaxTokens:          agent.MaxTokens,
 	})
+	if genErr == nil {
+		out.DraftReply = sanitizeNoProfileName(sanitizeReplyNoOwnerNumber(ctx, s, out.DraftReply), custName)
+	}
 	latencyMS := time.Since(start).Milliseconds()
 	if genErr != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "ai_failed", "message": genErr.Error(), "latency_ms": latencyMS})

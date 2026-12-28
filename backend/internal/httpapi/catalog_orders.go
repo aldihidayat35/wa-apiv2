@@ -10,6 +10,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/projekgowa/app/internal/auth"
+	"github.com/projekgowa/app/internal/ws"
 )
 
 func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
@@ -27,14 +28,14 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 	var err error
 	if brandFilter != nil {
 		rows, err = s.pool.Query(r.Context(), `
-			SELECT s.id, s.brand_id, b.name, b.color_token, s.code, s.name, s.category, s.skill_required, s.unit, s.base_price, s.duration_days, s.revision_limit, s.is_fixed_price, s.is_active, s.description, s.effective_from, s.updated_at
+			SELECT s.id, s.brand_id, b.name, b.color_token, s.code, s.name, s.category, s.skill_required, s.unit, s.base_price, s.duration_days, s.revision_limit, s.is_fixed_price, s.is_active, s.description, s.form_config, s.effective_from, s.updated_at
 			FROM services s JOIN brands b ON b.id = s.brand_id
 			WHERE s.brand_id = $1
 			ORDER BY s.category ASC, s.created_at ASC, s.name ASC
 		`, *brandFilter)
 	} else {
 		rows, err = s.pool.Query(r.Context(), `
-			SELECT s.id, s.brand_id, b.name, b.color_token, s.code, s.name, s.category, s.skill_required, s.unit, s.base_price, s.duration_days, s.revision_limit, s.is_fixed_price, s.is_active, s.description, s.effective_from, s.updated_at
+			SELECT s.id, s.brand_id, b.name, b.color_token, s.code, s.name, s.category, s.skill_required, s.unit, s.base_price, s.duration_days, s.revision_limit, s.is_fixed_price, s.is_active, s.description, s.form_config, s.effective_from, s.updated_at
 			FROM services s JOIN brands b ON b.id = s.brand_id
 			ORDER BY b.name ASC, s.category ASC, s.created_at ASC, s.name ASC
 		`)
@@ -45,28 +46,29 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 	type svc struct {
-		ID            uuid.UUID `json:"id"`
-		BrandID       uuid.UUID `json:"brand_id"`
-		BrandName     string    `json:"brand_name"`
-		BrandColor    string    `json:"brand_color"`
-		Code          string    `json:"code"`
-		Name          string    `json:"name"`
-		Category      string    `json:"category"`
-		SkillRequired string    `json:"skill_required"`
-		Unit          string    `json:"unit"`
-		BasePrice     int64     `json:"base_price"`
-		DurationDays  int       `json:"duration_days"`
-		RevisionLimit int       `json:"revision_limit"`
-		IsFixedPrice  bool      `json:"is_fixed_price"`
-		IsActive      bool      `json:"is_active"`
-		Description   string    `json:"description"`
-		EffectiveFrom time.Time `json:"effective_from"`
-		UpdatedAt     time.Time `json:"updated_at"`
+		ID            uuid.UUID       `json:"id"`
+		BrandID       uuid.UUID       `json:"brand_id"`
+		BrandName     string          `json:"brand_name"`
+		BrandColor    string          `json:"brand_color"`
+		Code          string          `json:"code"`
+		Name          string          `json:"name"`
+		Category      string          `json:"category"`
+		SkillRequired string          `json:"skill_required"`
+		Unit          string          `json:"unit"`
+		BasePrice     int64           `json:"base_price"`
+		DurationDays  int             `json:"duration_days"`
+		RevisionLimit int             `json:"revision_limit"`
+		IsFixedPrice  bool            `json:"is_fixed_price"`
+		IsActive      bool            `json:"is_active"`
+		Description   string          `json:"description"`
+		FormConfig    json.RawMessage `json:"form_config"`
+		EffectiveFrom time.Time       `json:"effective_from"`
+		UpdatedAt     time.Time       `json:"updated_at"`
 	}
 	out := make([]svc, 0)
 	for rows.Next() {
 		var it svc
-		if err := rows.Scan(&it.ID, &it.BrandID, &it.BrandName, &it.BrandColor, &it.Code, &it.Name, &it.Category, &it.SkillRequired, &it.Unit, &it.BasePrice, &it.DurationDays, &it.RevisionLimit, &it.IsFixedPrice, &it.IsActive, &it.Description, &it.EffectiveFrom, &it.UpdatedAt); err == nil {
+		if err := rows.Scan(&it.ID, &it.BrandID, &it.BrandName, &it.BrandColor, &it.Code, &it.Name, &it.Category, &it.SkillRequired, &it.Unit, &it.BasePrice, &it.DurationDays, &it.RevisionLimit, &it.IsFixedPrice, &it.IsActive, &it.Description, &it.FormConfig, &it.EffectiveFrom, &it.UpdatedAt); err == nil {
 			out = append(out, it)
 		}
 	}
@@ -85,8 +87,9 @@ func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
 		BasePrice     int64      `json:"base_price"`
 		DurationDays  int        `json:"duration_days"`
 		RevisionLimit int        `json:"revision_limit"`
-		IsFixedPrice  *bool      `json:"is_fixed_price"`
-		Description   string     `json:"description"`
+		IsFixedPrice  *bool           `json:"is_fixed_price"`
+		Description   string          `json:"description"`
+		FormConfig    json.RawMessage `json:"form_config"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
@@ -103,6 +106,10 @@ func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
 	cat := strings.TrimSpace(req.Category)
 	unit := strings.TrimSpace(req.Unit)
 	desc := strings.TrimSpace(req.Description)
+	formCfg := req.FormConfig
+	if len(formCfg) == 0 || string(formCfg) == "null" {
+		formCfg = json.RawMessage(`{}`)
+	}
 	if code == "" || name == "" || skill == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_input", "message": "Kode, nama layanan, dan keahlian wajib diisi"})
 		return
@@ -136,9 +143,9 @@ func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
 
 	svcID := uuid.New()
 	_, err = tx.Exec(r.Context(), `
-		INSERT INTO services (id, brand_id, code, name, category, skill_required, unit, base_price, duration_days, revision_limit, is_fixed_price, is_active, description)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,TRUE,$12)
-	`, svcID, brandID, code, name, cat, skill, unit, req.BasePrice, req.DurationDays, req.RevisionLimit, fixed, desc)
+		INSERT INTO services (id, brand_id, code, name, category, skill_required, unit, base_price, duration_days, revision_limit, is_fixed_price, is_active, description, form_config)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,TRUE,$12,$13)
+	`, svcID, brandID, code, name, cat, skill, unit, req.BasePrice, req.DurationDays, req.RevisionLimit, fixed, desc, formCfg)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "service_exists", "message": "Kode layanan sudah ada di brand ini atau data tidak valid"})
 		return
@@ -182,8 +189,9 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 		BasePrice     *int64  `json:"base_price"`
 		DurationDays  *int    `json:"duration_days"`
 		RevisionLimit *int    `json:"revision_limit"`
-		IsFixedPrice  *bool   `json:"is_fixed_price"`
-		IsActive      *bool   `json:"is_active"`
+		IsFixedPrice  *bool           `json:"is_fixed_price"`
+		IsActive      *bool           `json:"is_active"`
+		FormConfig    json.RawMessage `json:"form_config"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
@@ -200,10 +208,11 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 	var price int64
 	var dur, rev int
 	var fixed, active bool
+	var curFormCfg []byte
 	err = tx.QueryRow(r.Context(), `
-		SELECT name, code, category, skill_required, unit, description, base_price, duration_days, revision_limit, is_fixed_price, is_active
+		SELECT name, code, category, skill_required, unit, description, form_config, base_price, duration_days, revision_limit, is_fixed_price, is_active
 		FROM services WHERE id = $1 FOR UPDATE
-	`, id).Scan(&name, &code, &cat, &skill, &unit, &desc, &price, &dur, &rev, &fixed, &active)
+	`, id).Scan(&name, &code, &cat, &skill, &unit, &desc, &curFormCfg, &price, &dur, &rev, &fixed, &active)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
@@ -224,6 +233,9 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 	if req.Description != nil {
 		desc = strings.TrimSpace(*req.Description)
 	}
+	if len(req.FormConfig) > 0 && string(req.FormConfig) != "null" {
+		curFormCfg = req.FormConfig
+	}
 	if req.BasePrice != nil && *req.BasePrice >= 0 {
 		price = *req.BasePrice
 	}
@@ -241,9 +253,9 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_, err = tx.Exec(r.Context(), `
-		UPDATE services SET name=$2, category=$3, skill_required=$4, unit=$5, description=$6, base_price=$7, duration_days=$8, revision_limit=$9, is_fixed_price=$10, is_active=$11, updated_at=NOW()
+		UPDATE services SET name=$2, category=$3, skill_required=$4, unit=$5, description=$6, form_config=$7, base_price=$8, duration_days=$9, revision_limit=$10, is_fixed_price=$11, is_active=$12, updated_at=NOW()
 		WHERE id=$1
-	`, id, name, cat, skill, unit, desc, price, dur, rev, fixed, active)
+	`, id, name, cat, skill, unit, desc, curFormCfg, price, dur, rev, fixed, active)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "db_error"})
 		return
@@ -500,17 +512,25 @@ func (s *Server) handleCreateOrder(w http.ResponseWriter, r *http.Request) {
 		orderBrandID = s.ensureDefaultBrand(ctx)
 	}
 
+	// Allocate permanent atomic client_order_number strictly scoped to (brand_id, customer_id)
+	clientNum, _ := allocateClientOrderNumberTx(ctx, tx, orderBrandID, req.CustomerID)
+	var clientNumPtr *int
+	if clientNum > 0 {
+		cn := clientNum
+		clientNumPtr = &cn
+	}
+
 	_, err = tx.Exec(ctx, `
 		INSERT INTO orders (
 			id, brand_id, order_code, customer_id, service_id, title, status, payment_status,
 			total_amount, discount_amount, net_amount, dp_percent, dp_amount, paid_amount, remaining_amount,
-			deadline_at, referral_code_id, affiliate_id, is_repeat_order, needs_owner_price, latest_source
+			deadline_at, referral_code_id, affiliate_id, is_repeat_order, needs_owner_price, latest_source, client_order_number
 		) VALUES (
 			$1, $18, $2, $3, $4, $5, $17, 'unpaid',
 			$6, $7, $8, $9, $10, 0, $8,
-			$11, $12, $13, $14, $15, $16
+			$11, $12, $13, $14, $15, $16, $19
 		)
-	`, orderID, orderCode, req.CustomerID, req.ServiceID, strings.TrimSpace(req.Title), subtotal, discount, netAmount, dpPct, dpAmt, deadline, refCodeID, refAffID, isRepeat, needsOwnerPrice, latestSource, initialOrderStatus, orderBrandID)
+	`, orderID, orderCode, req.CustomerID, req.ServiceID, strings.TrimSpace(req.Title), subtotal, discount, netAmount, dpPct, dpAmt, deadline, refCodeID, refAffID, isRepeat, needsOwnerPrice, latestSource, initialOrderStatus, orderBrandID, clientNumPtr)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "db_error", "message": err.Error()})
 		return
@@ -656,13 +676,33 @@ func (s *Server) handleGetOrderDetail(w http.ResponseWriter, r *http.Request) {
 	var dpPct int
 	var deadline *time.Time
 	var isRepeat, needsPrice bool
+	var agentStage, summaryText *string
+	var summaryVer int
+	var confirmedVer *int
+	var dpOfferedAmt *int64
+	var dpQRISSentAt, paymentReportedAt *time.Time
+	var rawFormData, rawMissing, rawOpenQs, rawBriefNotes []byte
+	var clientOrderNum int
+	var groupID *uuid.UUID
+	var groupCode, topic, description, specialInstr, sourceMsgRef string
+	var groupPos, version int
+	var pageCount *int
 	err = s.pool.QueryRow(ctx, `
 		SELECT o.order_code, o.customer_id, c.name, c.phone, c.wa_jid, o.title, o.status, o.payment_status,
 		       o.total_amount, o.discount_amount, o.net_amount, o.dp_percent, o.dp_amount, o.paid_amount, o.remaining_amount,
 		       o.deadline_at, o.active_quote_version_id, o.approved_submission_id, o.affiliate_id,
-		       o.is_repeat_order, o.needs_owner_price, o.latest_source
-		FROM orders o JOIN customers c ON c.id = o.customer_id WHERE o.id = $1
-	`, id).Scan(&code, &custID, &custName, &custPhone, &custWAJID, &title, &status, &payStatus, &total, &disc, &net, &dpPct, &dpAmt, &paid, &rem, &deadline, &activeQuoteID, &approvedSubID, &affID, &isRepeat, &needsPrice, &latestSrc)
+		       o.is_repeat_order, o.needs_owner_price, o.latest_source,
+		       o.agent_stage, o.summary_text, o.summary_version, o.client_confirmed_summary_version,
+		       o.dp_offered_amount, o.dp_qris_sent_at, o.payment_reported_at,
+		       o.form_data, o.missing_fields, o.open_questions, o.brief_notes,
+		       COALESCE(o.client_order_number, 0), o.group_id, COALESCE(og.group_code, ''), COALESCE(o.group_position, 1),
+		       COALESCE(o.topic, ''), COALESCE(o.description, ''), o.page_count,
+		       COALESCE(o.special_instructions, ''), COALESCE(o.source_message_ref, ''), COALESCE(o.version, 1)
+		FROM orders o
+		JOIN customers c ON c.id = o.customer_id
+		LEFT JOIN order_groups og ON og.id = o.group_id
+		WHERE o.id = $1
+	`, id).Scan(&code, &custID, &custName, &custPhone, &custWAJID, &title, &status, &payStatus, &total, &disc, &net, &dpPct, &dpAmt, &paid, &rem, &deadline, &activeQuoteID, &approvedSubID, &affID, &isRepeat, &needsPrice, &latestSrc, &agentStage, &summaryText, &summaryVer, &confirmedVer, &dpOfferedAmt, &dpQRISSentAt, &paymentReportedAt, &rawFormData, &rawMissing, &rawOpenQs, &rawBriefNotes, &clientOrderNum, &groupID, &groupCode, &groupPos, &topic, &description, &pageCount, &specialInstr, &sourceMsgRef, &version)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
@@ -876,27 +916,106 @@ func (s *Server) handleGetOrderDetail(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var dpVerify map[string]any
+	var dvID uuid.UUID
+	var dvStatus, dvErr string
+	var dvAmt int64
+	var dvVerifiedAt *time.Time
+	if s.pool.QueryRow(ctx, `
+		SELECT id, status, expected_amount, last_error, verified_at
+		FROM dp_verification_requests WHERE order_id=$1 ORDER BY created_at DESC LIMIT 1
+	`, id).Scan(&dvID, &dvStatus, &dvAmt, &dvErr, &dvVerifiedAt) == nil {
+		dpVerify = map[string]any{
+			"id": dvID, "status": dvStatus, "expected_amount": dvAmt,
+			"last_error": dvErr, "verified_at": dvVerifiedAt,
+		}
+	}
+
+	type revApprovalRow struct {
+		ID              uuid.UUID  `json:"id"`
+		Status          string     `json:"status"`
+		RevisionSummary string     `json:"revision_summary"`
+		RejectReason    string     `json:"reject_reason"`
+		DecidedAt       *time.Time `json:"decided_at"`
+		CreatedAt       time.Time  `json:"created_at"`
+	}
+	revApprovals := make([]revApprovalRow, 0)
+	if rar, err := s.pool.Query(ctx, `
+		SELECT id, status, revision_summary, COALESCE(reject_reason, ''), decided_at, created_at
+		FROM revision_approval_requests
+		WHERE order_id = $1
+		ORDER BY created_at DESC
+		LIMIT 10
+	`, id); err == nil {
+		defer rar.Close()
+		for rar.Next() {
+			var ra revApprovalRow
+			if rar.Scan(&ra.ID, &ra.Status, &ra.RevisionSummary, &ra.RejectReason, &ra.DecidedAt, &ra.CreatedAt) == nil {
+				revApprovals = append(revApprovals, ra)
+			}
+		}
+	}
+
+	type changeHistRow struct {
+		ID               uuid.UUID       `json:"id"`
+		ActionType       string          `json:"action_type"`
+		SourceMessageRef string          `json:"source_message_ref"`
+		BeforeSnapshot   json.RawMessage `json:"before_snapshot"`
+		AfterSnapshot    json.RawMessage `json:"after_snapshot"`
+		Note             string          `json:"note"`
+		CreatedAt        time.Time       `json:"created_at"`
+	}
+	changeHistory := make([]changeHistRow, 0)
+	if chr, cerr := s.pool.Query(ctx, `
+		SELECT id, action_type, source_message_ref, before_snapshot, after_snapshot, note, created_at
+		FROM order_change_history
+		WHERE order_id = $1
+		ORDER BY created_at DESC
+		LIMIT 30
+	`, id); cerr == nil {
+		defer chr.Close()
+		for chr.Next() {
+			var ch changeHistRow
+			if chr.Scan(&ch.ID, &ch.ActionType, &ch.SourceMessageRef, &ch.BeforeSnapshot, &ch.AfterSnapshot, &ch.Note, &ch.CreatedAt) == nil {
+				changeHistory = append(changeHistory, ch)
+			}
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"order": map[string]any{
-			"id": id, "order_code": code, "customer_id": custID, "customer_name": custName, "customer_phone": custPhone, "customer_wa_jid": custWAJID,
+			"id": id, "order_code": code, "client_order_number": clientOrderNum, "client_order_label": formatClientOrderNumber(clientOrderNum),
+			"group_id": groupID, "group_code": groupCode, "group_position": groupPos,
+			"topic": topic, "description": description, "page_count": pageCount,
+			"special_instructions": specialInstr, "source_message_ref": sourceMsgRef, "version": version,
+			"customer_id": custID, "customer_name": custName, "customer_phone": custPhone, "customer_wa_jid": custWAJID,
 			"title": title, "status": status, "payment_status": payStatus,
 			"total_amount": total, "discount_amount": disc, "net_amount": net,
 			"dp_percent": dpPct, "dp_amount": dpAmt, "paid_amount": paid, "remaining_amount": rem,
 			"deadline_at": deadline, "active_quote_version_id": activeQuoteID, "approved_submission_id": approvedSubID,
 			"affiliate_id": affID, "is_repeat_order": isRepeat, "needs_owner_price": needsPrice, "latest_source": latestSrc,
+			"agent_stage": agentStage, "summary_text": summaryText, "summary_version": summaryVer,
+			"client_confirmed_summary_version": confirmedVer, "dp_offered_amount": dpOfferedAmt,
+			"dp_qris_sent_at": dpQRISSentAt, "payment_reported_at": paymentReportedAt,
+			"form_data": json.RawMessage(rawFormData), "missing_fields": json.RawMessage(rawMissing),
+			"open_questions": json.RawMessage(rawOpenQs), "brief_notes": json.RawMessage(rawBriefNotes),
 		},
-		"quotes":      quotes,
-		"invoices":    invoices,
-		"assignment":  jobInfo,
-		"brief":       brief,
-		"assets":      assets,
-		"submissions": submissions,
-		"deliveries":  deliveries,
-		"payments":    payments,
+		"change_history":     changeHistory,
+		"dp_verification":    dpVerify,
+		"revision_approvals": revApprovals,
+		"quotes":             quotes,
+		"invoices":           invoices,
+		"assignment":         jobInfo,
+		"brief":              brief,
+		"assets":             assets,
+		"submissions":        submissions,
+		"deliveries":         deliveries,
+		"payments":           payments,
 	})
 }
 
-func (s *Server) handleCancelOrder(w http.ResponseWriter, r *http.Request) {
+// handlePatchOrderDetails updates structured Stage 3 order details with optimistic version locking and audit history.
+func (s *Server) handlePatchOrderDetails(w http.ResponseWriter, r *http.Request) {
 	actor, _ := auth.PrincipalFromContext(r.Context())
 	orderID, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
@@ -904,19 +1023,155 @@ func (s *Server) handleCancelOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Reason string `json:"reason"`
+		ExpectedVersion     *int       `json:"expected_version"`
+		Title               *string    `json:"title"`
+		Topic               *string    `json:"topic"`
+		Description         *string    `json:"description"`
+		PageCount           *int       `json:"page_count"`
+		DeadlineAt          *time.Time `json:"deadline_at"`
+		SpecialInstructions *string    `json:"special_instructions"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
+		return
+	}
+	tx, err := s.pool.Begin(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "db_error"})
+		return
+	}
+	defer tx.Rollback(r.Context())
+
+	var brandID uuid.UUID
+	var convIDPtr *uuid.UUID
+	var curVer int
+	var curTitle, curTopic, curDesc, curSpec string
+	var curPages *int
+	var curDL *time.Time
+	err = tx.QueryRow(r.Context(), `
+		SELECT brand_id, conversation_id, COALESCE(version, 1), title, COALESCE(topic,''), COALESCE(description,''),
+		       page_count, deadline_at, COALESCE(special_instructions,'')
+		FROM orders WHERE id = $1 FOR UPDATE
+	`, orderID).Scan(&brandID, &convIDPtr, &curVer, &curTitle, &curTopic, &curDesc, &curPages, &curDL, &curSpec)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
+		return
+	}
+	if req.ExpectedVersion != nil && *req.ExpectedVersion != curVer {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "version_conflict", "message": "Data pesanan sudah berubah, silakan muat ulang."})
+		return
+	}
+	before := map[string]any{"title": curTitle, "topic": curTopic, "description": curDesc, "page_count": curPages, "deadline_at": curDL, "special_instructions": curSpec}
+	if req.Title != nil && strings.TrimSpace(*req.Title) != "" {
+		curTitle = strings.TrimSpace(*req.Title)
+	}
+	if req.Topic != nil {
+		curTopic = strings.TrimSpace(*req.Topic)
+	}
+	if req.Description != nil {
+		curDesc = strings.TrimSpace(*req.Description)
+	}
+	if req.PageCount != nil {
+		if *req.PageCount > 0 {
+			p := *req.PageCount
+			curPages = &p
+		} else {
+			curPages = nil
+		}
+	}
+	if req.DeadlineAt != nil {
+		du := req.DeadlineAt.UTC()
+		curDL = &du
+	}
+	if req.SpecialInstructions != nil {
+		curSpec = strings.TrimSpace(*req.SpecialInstructions)
+	}
+	miss := s.computeOrderMissingFields(curTopic, curPages, curDL)
+	missB, _ := json.Marshal(miss)
+	if _, err := tx.Exec(r.Context(), `
+		UPDATE orders
+		SET title=$2, topic=$3, description=$4, page_count=$5, deadline_at=$6, special_instructions=$7,
+		    missing_fields=$8, version=version+1, updated_at=NOW()
+		WHERE id=$1
+	`, orderID, curTitle, curTopic, curDesc, curPages, curDL, curSpec, missB); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "db_error"})
+		return
+	}
+	after := map[string]any{"title": curTitle, "topic": curTopic, "description": curDesc, "page_count": curPages, "deadline_at": curDL, "special_instructions": curSpec}
+	recordOrderChangeHistoryTx(r.Context(), tx, brandID, orderID, convIDPtr, "ADMIN_EDIT", "", before, after, "Diubah oleh "+actor.FullName)
+	if err := tx.Commit(r.Context()); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "commit_error"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id": orderID, "version": curVer + 1, "title": curTitle, "topic": curTopic,
+		"description": curDesc, "page_count": curPages, "deadline_at": curDL,
+		"special_instructions": curSpec, "missing_fields": miss,
+	})
+}
+
+func (s *Server) handleCancelOrder(w http.ResponseWriter, r *http.Request) {
+	actor, _ := auth.PrincipalFromContext(r.Context())
+	orderID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_id", "message": "ID pesanan tidak valid"})
+		return
+	}
+	var req struct {
+		Reason         string `json:"reason"`
+		DeviceID       string `json:"device_id"`
+		NotifyCustomer *bool  `json:"notify_customer"`
+		CustomMessage  string `json:"custom_message"`
 	}
 	_ = readJSON(r, &req)
+	notifyCustomer := true
+	if req.NotifyCustomer != nil {
+		notifyCustomer = *req.NotifyCustomer
+	}
 	reason := strings.TrimSpace(req.Reason)
+	defaultReason := false
 	if reason == "" {
 		reason = "Dibatalkan oleh owner"
+		defaultReason = true
 	}
+
+	var brandID, customerID, convID uuid.UUID
+	var orderCode, title, topic, curStatus, custName, waJID, convDeviceID string
+	var clientOrderNum int
+	err = s.pool.QueryRow(r.Context(), `
+		SELECT o.brand_id, o.customer_id, o.order_code, o.title, COALESCE(o.topic, ''),
+		       COALESCE(o.client_order_number, 0), o.status,
+		       c.name, c.wa_jid,
+		       COALESCE(cv.id, '00000000-0000-0000-0000-000000000000'::uuid),
+		       COALESCE(cv.gateway_device_id, '')
+		FROM orders o
+		JOIN customers c ON c.id = o.customer_id
+		LEFT JOIN conversations cv ON cv.customer_id = c.id
+		WHERE o.id = $1
+		LIMIT 1
+	`, orderID).Scan(
+		&brandID, &customerID, &orderCode, &title, &topic,
+		&clientOrderNum, &curStatus, &custName, &waJID, &convID, &convDeviceID,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found", "message": "Pesanan tidak ditemukan"})
+		return
+	}
+	if actor != nil && actor.Role == "worker" && !s.userHasBrandAccess(r.Context(), actor, brandID, true) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "cs_forbidden", "message": "Anda tidak memiliki akses CS untuk membatalkan pesanan brand ini"})
+		return
+	}
+	if curStatus == "closed" || curStatus == "cancelled" {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "cannot_cancel", "message": "Pesanan sudah selesai atau sudah dibatalkan"})
+		return
+	}
+
 	tag, err := s.pool.Exec(r.Context(), `
-		UPDATE orders SET status='cancelled', updated_at=NOW()
+		UPDATE orders SET status='cancelled', agent_stage=NULL, updated_at=NOW()
 		WHERE id=$1 AND status NOT IN ('closed','cancelled')
 	`, orderID)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "db_error"})
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "db_error", "message": "Gagal membatalkan pesanan"})
 		return
 	}
 	if tag.RowsAffected() == 0 {
@@ -927,8 +1182,98 @@ func (s *Server) handleCancelOrder(w http.ResponseWriter, r *http.Request) {
 		UPDATE schedules SET status='cancelled', cancel_reason=$2, updated_at=NOW()
 		WHERE order_id=$1 AND status='scheduled'
 	`, orderID, reason)
-	s.audit(r.Context(), actor, "order.cancelled", "order", orderID.String(), map[string]any{"reason": reason})
-	writeJSON(w, http.StatusOK, map[string]any{"status": "cancelled", "reason": reason})
+	_, _ = s.pool.Exec(r.Context(), `
+		UPDATE invoices SET status='cancelled', updated_at=NOW()
+		WHERE order_id=$1 AND status IN ('created','pending')
+	`, orderID)
+	_, _ = s.pool.Exec(r.Context(), `
+		UPDATE payment_verifications SET status='cancelled', updated_at=NOW()
+		WHERE order_id=$1 AND status='pending'
+	`, orderID)
+
+	beforeSnap, _ := json.Marshal(map[string]any{"status": curStatus})
+	afterSnap, _ := json.Marshal(map[string]any{"status": "cancelled"})
+	var convPtr *uuid.UUID
+	if convID != uuid.Nil {
+		cid := convID
+		convPtr = &cid
+	}
+	_, _ = s.pool.Exec(r.Context(), `
+		INSERT INTO order_change_history (id, brand_id, order_id, conversation_id, action_type, before_snapshot, after_snapshot, note)
+		VALUES ($1, $2, $3, $4, 'cancel', $5, $6, $7)
+	`, uuid.New(), brandID, orderID, convPtr, beforeSnap, afterSnap, reason)
+
+	notified := false
+	notifyErr := ""
+	notifyMsg := ""
+	gwMsgID := ""
+
+	cleanJID := strings.TrimSpace(waJID)
+	if notifyCustomer && cleanJID != "" && !strings.HasSuffix(strings.ToLower(cleanJID), "@g.us") {
+		orderLabel := strings.TrimSpace(formatClientOrderLabel(clientOrderNum, title, topic))
+		if orderLabel == "" {
+			orderLabel = strings.TrimSpace(title)
+		}
+		if orderLabel == "" {
+			orderLabel = "pesanan Anda"
+		}
+		if strings.TrimSpace(req.CustomMessage) != "" {
+			notifyMsg = formatClientSafeReply(r.Context(), s, strings.TrimSpace(req.CustomMessage), "")
+		}
+		if notifyMsg == "" {
+			if !defaultReason && !strings.EqualFold(reason, "Dibatalkan oleh owner") {
+				notifyMsg = fmt.Sprintf(
+					"Halo Kak, kami informasikan bahwa pesanan %s telah dibatalkan.\n\nAlasan: %s\n\nJika Kakak ingin memesan kembali atau ada yang ingin ditanyakan, silakan hubungi kami kapan saja ya 😊",
+					orderLabel, reason,
+				)
+			} else {
+				notifyMsg = fmt.Sprintf(
+					"Halo Kak, kami informasikan bahwa pesanan %s telah dibatalkan.\n\nJika Kakak ingin memesan kembali atau ada yang ingin ditanyakan, silakan hubungi kami kapan saja ya 😊",
+					orderLabel,
+				)
+			}
+		}
+
+		sendDeviceID := strings.TrimSpace(req.DeviceID)
+		if sendDeviceID == "" {
+			sendDeviceID = strings.TrimSpace(convDeviceID)
+		}
+		if sendDeviceID == "" {
+			_ = s.pool.QueryRow(r.Context(), `SELECT device_id FROM brand_devices WHERE brand_id = $1 LIMIT 1`, brandID).Scan(&sendDeviceID)
+		}
+		if sendDeviceID == "" {
+			sendDeviceID = s.cfg.GowaDeviceID
+		}
+		if convID == uuid.Nil {
+			_, convID, _, _ = s.ensureCustomerForJIDWithDevice(r.Context(), sendDeviceID, cleanJID, custName)
+		}
+		var sendErr error
+		gwMsgID, sendErr = s.sendOutboundStageText(r.Context(), brandID, convID, sendDeviceID, cleanJID, notifyMsg, "owner_ui")
+		if sendErr != nil {
+			notifyErr = sendErr.Error()
+		} else {
+			notified = true
+			s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+				"event": "message", "device_id": sendDeviceID, "chat_jid": cleanJID, "message_id": gwMsgID,
+			}}, "owner")
+		}
+	}
+
+	s.audit(r.Context(), actor, "order.cancelled", "order", orderID.String(), map[string]any{
+		"order_code":         orderCode,
+		"reason":             reason,
+		"notified":           notified,
+		"notify_error":       notifyErr,
+		"gateway_message_id": gwMsgID,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":             "cancelled",
+		"reason":             reason,
+		"notified":           notified,
+		"notify_error":       notifyErr,
+		"notify_message":     notifyMsg,
+		"gateway_message_id": gwMsgID,
+	})
 }
 
 func (s *Server) handleApproveOrderPrice(w http.ResponseWriter, r *http.Request) {

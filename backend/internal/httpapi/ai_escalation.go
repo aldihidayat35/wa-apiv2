@@ -52,20 +52,24 @@ type escalationDTO struct {
 }
 
 func shouldEscalateAIOutput(out ai.StructuredResponse, msgText string, triggers []string) (bool, string, string) {
+	allow := make(map[string]bool, len(triggers))
+	for _, t := range triggers {
+		allow[strings.ToLower(strings.TrimSpace(t))] = true
+	}
 	if out.NeedsEscalation {
 		cat := strings.TrimSpace(strings.ToLower(out.EscalationReason))
 		if cat == "" {
 			cat = "out_of_policy"
+		}
+		// Respect disabled "nego" trigger even if the LLM attempts to flag it.
+		if cat == "nego" && !allow["nego"] {
+			return false, "", ""
 		}
 		q := strings.TrimSpace(out.EscalationQuestion)
 		if q == "" {
 			q = "Apakah permintaan pelanggan ini dapat disetujui?"
 		}
 		return true, cat, q
-	}
-	allow := make(map[string]bool, len(triggers))
-	for _, t := range triggers {
-		allow[strings.ToLower(strings.TrimSpace(t))] = true
 	}
 	intent := strings.ToLower(strings.TrimSpace(out.Intent))
 	lower := strings.ToLower(msgText)
@@ -212,11 +216,15 @@ func (s *Server) triggerAIEscalation(ctx context.Context, p escalationParams) (e
 	if strings.TrimSpace(p.OrderCode) != "" {
 		refLabel = "Pesanan " + strings.TrimSpace(p.OrderCode)
 	}
-	internalLink := fmt.Sprintf("http://127.0.0.1:%d/inbox", s.cfg.Port)
+	baseURL := strings.TrimRight(strings.TrimSpace(s.cfg.PublicURL), "/")
+	if baseURL == "" {
+		baseURL = fmt.Sprintf("http://127.0.0.1:%d", s.cfg.Port)
+	}
+	internalLink := baseURL + "/inbox"
 	if p.OrderID != nil {
-		internalLink = fmt.Sprintf("http://127.0.0.1:%d/orders/%s", s.cfg.Port, p.OrderID.String())
+		internalLink = fmt.Sprintf("%s/orders/%s", baseURL, p.OrderID.String())
 	} else if p.ConversationID != nil {
-		internalLink = fmt.Sprintf("http://127.0.0.1:%d/inbox?conv=%s", s.cfg.Port, p.ConversationID.String())
+		internalLink = fmt.Sprintf("%s/inbox?conv=%s", baseURL, p.ConversationID.String())
 	}
 	msgText := fmt.Sprintf("%s • %s. %s %s Buka percakapan di Ping! untuk meninjau (perlu login): %s",
 		brandName, refLabel, strings.TrimSpace(p.Summary), strings.TrimSpace(p.Question), internalLink)

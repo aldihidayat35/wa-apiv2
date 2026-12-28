@@ -1,0 +1,3274 @@
+package httpapi
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"math"
+	"mime/multipart"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/projekgowa/app/internal/ai"
+	"github.com/projekgowa/app/internal/gateway"
+	"github.com/projekgowa/app/internal/ws"
+)
+
+const (
+	StageSapaanAwal              = "SAPAAN_AWAL"
+	StageMenungguForm            = "MENUNGGU_FORM"
+	StageValidasiForm            = "VALIDASI_FORM"
+	StageGaliKebutuhan           = "GALI_KEBUTUHAN"
+	StageMenungguSetujuDP        = "MENUNGGU_SETUJU_DP"
+	StageMenungguBayarDP         = "MENUNGGU_BAYAR_DP"
+	StageMenungguVerifikasiOwner = "MENUNGGU_VERIFIKASI_OWNER"
+	StageDiproses                = "DIPROSES"
+)
+
+type ServiceFormField struct {
+	Key      string   `json:"key"`
+	Label    string   `json:"label"`
+	Aliases  []string `json:"aliases,omitempty"`
+	Required bool     `json:"required"`
+}
+
+type ServiceFormConfig struct {
+	TemplateCode    string             `json:"template_code,omitempty"`
+	FormText        string             `json:"form_text,omitempty"`
+	MediaStorageKey string             `json:"-"`
+	MediaFilename   string             `json:"-"`
+	RequiredFields  []ServiceFormField `json:"required_fields,omitempty"`
+	OptionalFields  []string           `json:"optional_fields,omitempty"`
+}
+
+type StageOpenQuestion struct {
+	Key      string `json:"key"`
+	Topic    string `json:"topic"`
+	Question string `json:"question"`
+	Reason   string `json:"reason"` // vague_reference | conflict | missing_scope | clarification
+}
+
+type StageBriefNote struct {
+	Text           string `json:"text"`
+	SourceMsgID    string `json:"source_msg_id,omitempty"`
+	AttachmentID   string `json:"attachment_id,omitempty"`
+	AttachmentName string `json:"attachment_name,omitempty"`
+	Scope          string `json:"scope,omitempty"`
+	CreatedAt      string `json:"created_at"`
+}
+
+type BrandDPRule struct {
+	MinPercent       int   `json:"dp_min_percent"`
+	MaxPercent       int   `json:"dp_max_percent"`
+	RoundingStrategy string `json:"dp_rounding_strategy"`
+	RoundingStep     int64 `json:"dp_rounding_step"`
+	RuleConfigured   *bool `json:"dp_rule_configured"`
+}
+
+type stageInboundAttachment struct {
+	Filename   string
+	MimeType   string
+	SizeBytes  int64
+	BodyBase64 string
+	StorageKey string
+}
+
+type stageTurnResult struct {
+	Handled      bool
+	OrderID      uuid.UUID
+	OrderCode    string
+	Stage        string
+	ReplyText    string
+	Intent       string
+	QRISSent     bool
+	QRISAmount   int64
+	QRISMsgID    string
+	OwnerNotified bool
+	OwnerMsgID   string
+	NeedsEscalation bool
+	EscalationReason string
+	EscalationQuestion string
+}
+
+var (
+	stageEmailRe    = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	stagePageNumRe  = regexp.MustCompile(`(?i)(\d+)\s*(halaman|hlm|hal|pages?|kata|words?|slide|menit)`)
+	stageLineKVRe   = regexp.MustCompile(`^\s*(?:[-*•]|\d+[.)])?\s*([^:\n]{2,55}?)\s*:\s*(.*)$`)
+	stageSpaceMulti     = regexp.MustCompile(`[ \t]{2,}`)
+	stageBlankLineMulti = regexp.MustCompile(`\n{3,}`)
+)
+
+// canOfferDP enforces the strict Stage 1 application gate before any DP offer.
+func canOfferDP(
+	stage string,
+	missingFields []string,
+	openQuestions []StageOpenQuestion,
+	summaryVersion int,
+	clientConfirmedVersion *int,
+	dpOfferedAt *time.Time,
+) bool {
+	return stage == StageGaliKebutuhan &&
+		len(missingFields) == 0 &&
+		len(openQuestions) == 0 &&
+		summaryVersion > 0 &&
+		clientConfirmedVersion != nil &&
+		*clientConfirmedVersion == summaryVersion &&
+		dpOfferedAt == nil
+}
+
+// selectDPAmountInRange picks a rounded DP amount strictly inside [20%, 30%] of total (or brand's configured sub-range within [20%, 30%]).
+// It never uses a hardcoded single percentage from examples.
+func selectDPAmountInRange(total int64, paymentSettings json.RawMessage) (amount int64, pct int, needsOwnerDecision bool, reason string) {
+	if total <= 0 {
+		return 0, 0, true, "Total pesanan belum ditetapkan atau Rp0."
+	}
+	rule := BrandDPRule{
+		MinPercent:       20,
+		MaxPercent:       30,
+		RoundingStrategy: "auto_round_in_range",
+		RoundingStep:     0,
+	}
+	if len(paymentSettings) > 0 && string(paymentSettings) != "null" && string(paymentSettings) != "{}" {
+		_ = json.Unmarshal(paymentSettings, &rule)
+		if rule.RuleConfigured != nil && !*rule.RuleConfigured {
+			return 0, 0, true, "Aturan pemilihan nominal DP belum dikonfigurasi untuk brand ini."
+		}
+	}
+	if rule.MinPercent == 0 && rule.MaxPercent == 0 {
+		rule.MinPercent = 20
+		rule.MaxPercent = 30
+	}
+	if rule.MinPercent < 20 || rule.MaxPercent > 30 || rule.MinPercent > rule.MaxPercent {
+		return 0, 0, true, fmt.Sprintf("Rentang DP (%d%%–%d%%) berada di luar batas Tahap 1 (20%%–30%%). Mohon konfirmasi owner.", rule.MinPercent, rule.MaxPercent)
+	}
+
+	minAmt := int64(math.Ceil(float64(total) * float64(rule.MinPercent) / 100.0))
+	maxAmt := int64(math.Floor(float64(total) * float64(rule.MaxPercent) / 100.0))
+	if minAmt < 1 {
+		minAmt = 1
+	}
+	if maxAmt < minAmt {
+		return 0, 0, true, "Rentang nominal DP terlalu kecil untuk menghasilkan nominal bulat. Mohon konfirmasi owner."
+	}
+	mid := float64(minAmt+maxAmt) / 2.0
+
+	pickClosestMultiple := func(step int64) (int64, bool) {
+		if step <= 0 {
+			return 0, false
+		}
+		first := ((minAmt + step - 1) / step) * step
+		if first > maxAmt {
+			return 0, false
+		}
+		best := first
+		bestDist := math.Abs(float64(first) - mid)
+		for cand := first + step; cand <= maxAmt; cand += step {
+			d := math.Abs(float64(cand) - mid)
+			if d < bestDist || (d == bestDist && cand < best) {
+				best = cand
+				bestDist = d
+			}
+		}
+		return best, true
+	}
+
+	if rule.RoundingStep > 0 {
+		if val, ok := pickClosestMultiple(rule.RoundingStep); ok {
+			p := int(math.Round(float64(val) * 100.0 / float64(total)))
+			return val, p, false, ""
+		}
+	}
+
+	// Auto choose the coarsest clean round step that lands inside [minAmt, maxAmt].
+	for _, step := range []int64{100000, 50000, 25000, 10000, 5000, 1000, 500, 100} {
+		if val, ok := pickClosestMultiple(step); ok {
+			p := int(math.Round(float64(val) * 100.0 / float64(total)))
+			return val, p, false, ""
+		}
+	}
+
+	// Fallback exact integer midpoint (always strictly inside [minAmt, maxAmt]).
+	val := int64(math.Round(mid))
+	if val < minAmt {
+		val = minAmt
+	}
+	if val > maxAmt {
+		val = maxAmt
+	}
+	p := int(math.Round(float64(val) * 100.0 / float64(total)))
+	return val, p, false, ""
+}
+
+// sanitizeNoProfileName strips GOWA profile names after "Kak" / "Kakak" so greetings always say just "Kak".
+func sanitizeNoProfileName(reply, profileName string) string {
+	out := strings.TrimSpace(reply)
+	if out == "" {
+		return out
+	}
+	full := strings.TrimSpace(profileName)
+	if full == "" {
+		return out
+	}
+	candidates := []string{full}
+	if parts := strings.Fields(full); len(parts) > 0 && parts[0] != "" {
+		candidates = append(candidates, parts[0])
+	}
+	for _, c := range candidates {
+		c = strings.TrimSpace(c)
+		if len([]rune(c)) < 2 {
+			continue
+		}
+		escaped := regexp.QuoteMeta(c)
+		re := regexp.MustCompile(`(?i)\b(kak(?:ak)?)\s+` + escaped + `\b`)
+		out = re.ReplaceAllString(out, "$1")
+		// Also strip plain leading/comma greeting if model wrote "Halo <name>,"
+		reLead := regexp.MustCompile(`(?i)\b(halo|hai)\s+` + escaped + `\b`)
+		out = reLead.ReplaceAllString(out, "$1 Kak")
+	}
+	out = strings.ReplaceAll(out, "\r\n", "\n")
+	out = stageSpaceMulti.ReplaceAllString(out, " ")
+	out = stageBlankLineMulti.ReplaceAllString(out, "\n\n")
+	out = strings.ReplaceAll(out, "Kak ,", "Kak,")
+	out = strings.ReplaceAll(out, "Kak .", "Kak.")
+	out = strings.ReplaceAll(out, "Kak !", "Kak!")
+	out = strings.ReplaceAll(out, "Kak ?", "Kak?")
+	return strings.TrimSpace(out)
+}
+
+func normalizeFieldToken(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	s = strings.ReplaceAll(s, "&", " ")
+	s = strings.ReplaceAll(s, "/", " ")
+	s = strings.ReplaceAll(s, "-", " ")
+	s = strings.ReplaceAll(s, "_", " ")
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func isNegativeOnlyAnswer(msg string) bool {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	low = strings.Trim(low, ".!?, ")
+	exact := map[string]bool{
+		"tidak": true, "tidak ada": true, "nggak": true, "nggak ada": true,
+		"ngga": true, "ngga ada": true, "gak": true, "gak ada": true,
+		"ga": true, "ga ada": true, "enggak": true, "enggak ada": true,
+		"belum": true, "belum ada": true, "tdk": true, "tdk ada": true,
+		"no": true, "none": true, "kosong": true,
+	}
+	return exact[low]
+}
+
+func isSummaryClosureAnswer(msg string) bool {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	low = strings.ReplaceAll(low, ",", " ")
+	low = strings.Trim(low, ".!?, ")
+	low = strings.Join(strings.Fields(low), " ")
+	if isNegativeOnlyAnswer(low) {
+		return true
+	}
+	phrases := []string{
+		"cukup", "sudah cukup", "udah cukup", "oke cukup", "ok cukup",
+		"itu aja", "itu saja", "nggak itu aja", "gak itu aja", "tidak itu aja",
+		"ga ada tambahan", "gak ada tambahan", "nggak ada tambahan", "tidak ada tambahan",
+		"sudah pas", "udah pas", "sudah lengkap", "udah lengkap", "sip cukup", "oke itu aja", "ok itu aja",
+		"sudah sesuai", "udah sesuai",
+	}
+	for _, ph := range phrases {
+		if low == ph || strings.HasPrefix(low, ph+" ") || strings.HasSuffix(low, " "+ph) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAmbiguousAnswer(msg string) bool {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	low = strings.Trim(low, ".! ")
+	if low == "" || low == "?" || low == "hmm" || low == "hm" || low == "terserah" || low == "bebas" || low == "nanti" || low == "nanti dulu" || low == "gatau" || low == "gak tau" || low == "belum tahu" || low == "kurang tahu" || low == "apa ya" {
+		return true
+	}
+	return false
+}
+
+func isOrderIntent(msg string) bool {
+	low := strings.ToLower(msg)
+	for _, kw := range []string{"mau pesan", "mau order", "lanjut pesan", "lanjut order", "boleh pesan", "oke pesan", "ok pesan", "siap pesan", "oke, saya mau pesan", "saya mau pesan", "iya mau", "mau lanjut", "gas pesan", "lanjut isi form", "mau isi form", "kirim form"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDPApprovalAnswer(msg string) bool {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	if strings.Contains(low, "?") || strings.Contains(low, "tunggu") || strings.Contains(low, "nanti") || strings.Contains(low, "nego") || strings.Contains(low, "kurang") || strings.Contains(low, "mahal") {
+		return false
+	}
+	low = strings.ReplaceAll(low, ",", " ")
+	low = strings.Trim(low, ".!?, ")
+	low = strings.Join(strings.Fields(low), " ")
+	for _, kw := range []string{"oke", "ok", "siap", "setuju", "deal", "boleh", "gas", "iya", "ya", "baik", "lanjut", "transfer sekarang", "kirim qris"} {
+		if low == kw || strings.HasPrefix(low, kw+" ") || strings.Contains(low, "setuju") || strings.Contains(low, "kirim qris") || strings.Contains(low, "deal") {
+			return true
+		}
+	}
+	return false
+}
+
+func isPaymentReportMessage(msg string, hasAttachment bool) bool {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	clean := strings.Trim(low, ".!?,😊🙏 ")
+	clean = strings.Join(strings.Fields(clean), " ")
+	for _, kw := range []string{
+		"sudah bayar", "udah bayar", "sudah dibayar", "udah dibayar", "sudah di bayar", "udah di bayar",
+		"sudah transfer", "udah transfer", "sudah ditransfer", "udah ditransfer", "sudah di transfer", "udah di transfer",
+		"sudah tf", "udah tf", "sudah ditf", "udah ditf", "sudah di tf", "udah di tf",
+		"done bayar", "done tf", "telah bayar", "bukti bayar", "bukti transfer",
+		"baru bayar", "baru transfer", "baru tf", "sdh bayar", "sdh tf", "sdh di tf", "sdh transfer",
+		"sudah masuk", "udah masuk", "ini bukti", "nih bukti", "kirim bukti", "terbayar",
+		"sudah dikirim", "udah dikirim",
+	} {
+		if strings.Contains(clean, kw) {
+			return true
+		}
+	}
+	// Short casual confirmations right after receiving QRIS (e.g. "done ya kak", "done", "sudah kak", "beres")
+	if clean == "done" || clean == "sudah" || clean == "udah" || clean == "sdh" || clean == "beres" || clean == "paid" || clean == "sent" || clean == "sukses" || clean == "lunas" ||
+		strings.HasPrefix(clean, "done ") || strings.HasPrefix(clean, "sudah kak") || strings.HasPrefix(clean, "udah kak") ||
+		strings.HasPrefix(clean, "sudah ya") || strings.HasPrefix(clean, "udah ya") || strings.HasPrefix(clean, "sudah min") ||
+		strings.HasPrefix(clean, "udah min") || strings.HasPrefix(clean, "beres ") || strings.HasPrefix(clean, "terkirim") {
+		return true
+	}
+	if hasAttachment && (clean == "" || strings.Contains(clean, "bukti") || strings.Contains(clean, "bayar") || strings.Contains(clean, "tf") || strings.Contains(clean, "transfer") || strings.Contains(clean, "done") || strings.Contains(clean, "sudah") || strings.Contains(clean, "udah")) {
+		return true
+	}
+	return false
+}
+
+var (
+	negatedParenRe     = regexp.MustCompile(`(?i)\([^)]*(?:batal|cancel|gak\s+jadi|ga\s+jadi|nggak\s+jadi|tidak\s+jadi|enggak\s+jadi)[^)]*\)`)
+	negatedAfterSvcRe  = regexp.MustCompile(`(?i)\b(?:yang\s+)?[a-z0-9/]{2,20}(?:\s+(?:yang|yg|tadi|tdi|kemarin|sebelumnya|itu|nya)){0,2}\s+(?:batal|cancel|di\s*cancel|dibatalkan|gak\s+jadi|ga\s+jadi|nggak\s+jadi|tidak\s+jadi|enggak\s+jadi)\b`)
+	negatedBeforeSvcRe = regexp.MustCompile(`(?i)\b(?:bukan|batal|cancel|gak\s+jadi|ga\s+jadi|nggak\s+jadi|tidak\s+jadi|enggak\s+jadi)\s+(?:(?:order|pesan|joki|yang|yg)\s+)?[a-z0-9/]{2,20}\b`)
+	summaryServiceRe   = regexp.MustCompile(`(?im)^\s*(?:\d+[.)]\s*|[•\-*]\s*)?layanan\s*:\s*([^\n—–-]+)`)
+)
+
+// stripNegatedServiceMentions removes negated or cancelled service phrases so messages like
+// "Iya kak artikel tdi batal kak" never match "Artikel" as a newly chosen or switched service.
+func stripNegatedServiceMentions(msg string) string {
+	s := negatedParenRe.ReplaceAllString(msg, " ")
+	s = negatedAfterSvcRe.ReplaceAllString(s, " ")
+	s = negatedBeforeSvcRe.ReplaceAllString(s, " ")
+	return strings.TrimSpace(s)
+}
+
+// isNonOrderConfusionOrComplaint detects bewildered questions or corrections about an existing order
+// (e.g. "Kok artikel kak?", "Kenapa jadi artikel?") so they never spawn phantom draft orders.
+func isNonOrderConfusionOrComplaint(msg string) bool {
+	l := strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(msg)), " "))
+	for _, pfx := range []string{"kak ", "min ", "admin "} {
+		l = strings.TrimPrefix(l, pfx)
+	}
+	for _, kw := range []string{
+		"kok ", "kenapa ", "knp ", "loh ", "lah ", "masa ", "bukan ", "salah ",
+		"tadi kan ", "tdi kan ", "kan saya ", "kan aku ", "padahal ",
+	} {
+		if strings.HasPrefix(l, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.UUID, msg string) (uuid.UUID, string, string, int64, ServiceFormConfig, bool) {
+	cleaned := stripNegatedServiceMentions(msg)
+	if cleaned == "" {
+		return uuid.Nil, "", "", 0, ServiceFormConfig{}, false
+	}
+	low := strings.ToLower(cleaned)
+	type svcCand struct {
+		id    uuid.UUID
+		code  string
+		name  string
+		skill string
+		price int64
+		fc    ServiceFormConfig
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, code, name, skill_required, base_price, form_config
+		FROM services
+		WHERE brand_id = $1 AND is_active = TRUE
+		ORDER BY length(name) DESC, created_at ASC
+	`, brandID)
+	if err != nil {
+		return uuid.Nil, "", "", 0, ServiceFormConfig{}, false
+	}
+	defer rows.Close()
+	cands := make([]svcCand, 0)
+	for rows.Next() {
+		var c svcCand
+		var rawFC []byte
+		if rows.Scan(&c.id, &c.code, &c.name, &c.skill, &c.price, &rawFC) == nil {
+			if len(rawFC) > 0 {
+				_ = json.Unmarshal(rawFC, &c.fc)
+			}
+			cands = append(cands, c)
+		}
+	}
+
+	// Generic name/code substring match first (handles brand-specific names like "Artikel Brand B")
+	for _, c := range cands {
+		if strings.Contains(low, strings.ToLower(c.name)) || (len(c.code) >= 3 && strings.Contains(low, strings.ToLower(c.code))) {
+			return c.id, c.code, c.name, c.price, c.fc, true
+		}
+	}
+
+	// Priority keyword matches for common Akademik terms (by code first, then skill_required/name)
+	keywordToCode := [][2]string{
+		{"artikel", "TKT-ARTIKEL"},
+		{"makalah", "TKT-MAKALAH"},
+		{"presentasi", "TKT-PPT"},
+		{"ppt", "TKT-PPT"},
+		{"review jurnal", "TKT-CJR"},
+		{"cjr", "TKT-CJR"},
+		{"review buku", "TKT-CBR"},
+		{"cbr", "TKT-CBR"},
+		{"gptzero", "CEK-AI-GPTZERO"},
+		{"cek ai", "CEK-AI-GPTZERO"},
+		{"turnitin", "CEK-TURNITIN"},
+		{"parafrase", "PRF-20"},
+		{"video animasi", "VID-ANIM-S"},
+		{"animasi", "VID-ANIM-S"},
+		{"video editing", "VID-EDIT"},
+		{"editing video", "VID-EDIT"},
+		{"desain grafis", "DES-GRAFIS"},
+		{"3d modeling", "DES-3D"},
+		{"bab 4", "SKR-BAB4"},
+		{"proposal", "PROP-FULL-1X"},
+	}
+	for _, pair := range keywordToCode {
+		if strings.Contains(low, pair[0]) {
+			for _, c := range cands {
+				if strings.EqualFold(c.code, pair[1]) {
+					return c.id, c.code, c.name, c.price, c.fc, true
+				}
+			}
+			for _, c := range cands {
+				if strings.Contains(strings.ToLower(c.name), pair[0]) || strings.Contains(strings.ToLower(c.skill), strings.ReplaceAll(pair[0], " ", "_")) {
+					return c.id, c.code, c.name, c.price, c.fc, true
+				}
+			}
+		}
+	}
+	return uuid.Nil, "", "", 0, ServiceFormConfig{}, false
+}
+
+func (s *Server) resolveServiceFormConfig(ctx context.Context, brandID, svcID uuid.UUID, rawFC json.RawMessage) ServiceFormConfig {
+	var fc ServiceFormConfig
+	if len(rawFC) > 0 && string(rawFC) != "null" && string(rawFC) != "{}" {
+		_ = json.Unmarshal(rawFC, &fc)
+	}
+	if strings.TrimSpace(fc.TemplateCode) != "" {
+		var body, mediaKey, mediaFile string
+		if s.pool.QueryRow(ctx, `
+			SELECT body, COALESCE(media_storage_key, ''), COALESCE(media_filename, '') FROM templates
+			WHERE brand_id = $1 AND upper(code) = upper($2) AND is_active = TRUE
+			LIMIT 1
+		`, brandID, strings.TrimSpace(fc.TemplateCode)).Scan(&body, &mediaKey, &mediaFile) == nil {
+			if strings.TrimSpace(fc.FormText) == "" {
+				fc.FormText = strings.TrimSpace(body)
+			}
+			fc.MediaStorageKey = strings.TrimSpace(mediaKey)
+			fc.MediaFilename = strings.TrimSpace(mediaFile)
+		}
+	}
+	if len(fc.RequiredFields) == 0 {
+		fc.RequiredFields = []ServiceFormField{
+			{Key: "detail", Label: "Detail Kebutuhan", Aliases: []string{"detail", "deskripsi", "judul", "kebutuhan"}, Required: true},
+		}
+	}
+	if strings.TrimSpace(fc.FormText) == "" {
+		var sb strings.Builder
+		sb.WriteString("FORMAT ORDER\n")
+		for i, f := range fc.RequiredFields {
+			sb.WriteString(fmt.Sprintf("%d. %s:\n", i+1, f.Label))
+		}
+		fc.FormText = strings.TrimSpace(sb.String())
+	}
+	_ = svcID
+	return fc
+}
+
+func parseFormSubmission(msg string, existing map[string]string, fc ServiceFormConfig, hasAttachment bool, attFilename string) (merged map[string]string, parsedAny bool) {
+	merged = make(map[string]string, len(existing)+4)
+	for k, v := range existing {
+		if strings.TrimSpace(v) != "" {
+			merged[k] = strings.TrimSpace(v)
+		}
+	}
+
+	matchFieldKey := func(rawLabel string) (string, bool) {
+		norm := normalizeFieldToken(rawLabel)
+		for _, f := range fc.RequiredFields {
+			if norm == normalizeFieldToken(f.Key) || norm == normalizeFieldToken(f.Label) {
+				return f.Key, true
+			}
+			for _, a := range f.Aliases {
+				na := normalizeFieldToken(a)
+				if norm == na || (len(na) >= 4 && strings.Contains(norm, na)) {
+					return f.Key, true
+				}
+			}
+		}
+		return "", false
+	}
+
+	for _, line := range strings.Split(msg, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		m := stageLineKVRe.FindStringSubmatch(line)
+		if len(m) == 3 {
+			label := strings.TrimSpace(m[1])
+			val := strings.TrimSpace(m[2])
+			if val == "" || strings.HasPrefix(val, "(") && strings.HasSuffix(val, ")") {
+				continue
+			}
+			// Handle combined "Nama Penulis & Email: Budi - budi@example.com"
+			normLbl := normalizeFieldToken(label)
+			if strings.Contains(normLbl, "penulis") && strings.Contains(normLbl, "email") {
+				if em := stageEmailRe.FindString(val); em != "" {
+					merged["email"] = em
+					namePart := strings.Trim(strings.ReplaceAll(val, em, ""), " -–—,;/|()")
+					if namePart != "" {
+						merged["nama_penulis"] = namePart
+					}
+					parsedAny = true
+					continue
+				}
+			}
+			if key, ok := matchFieldKey(label); ok {
+				merged[key] = val
+				parsedAny = true
+			}
+		}
+	}
+
+	// Opportunistic inline extraction for natural follow-up answers (e.g., "nama penulisnya Budi, email budi@x.com")
+	if em := stageEmailRe.FindString(msg); em != "" {
+		for _, f := range fc.RequiredFields {
+			if f.Key == "email" && merged["email"] == "" {
+				merged["email"] = em
+				parsedAny = true
+			}
+		}
+	}
+	if hasAttachment {
+		for _, f := range fc.RequiredFields {
+			if f.Key == "file_dokumen" && merged["file_dokumen"] == "" {
+				if attFilename != "" {
+					merged["file_dokumen"] = attFilename
+				} else {
+					merged["file_dokumen"] = "lampiran"
+				}
+				parsedAny = true
+			}
+		}
+	}
+	// If single missing required field and client replies with a concise value without key:value label
+	return merged, parsedAny
+}
+
+func validateRequiredFields(formData map[string]string, fc ServiceFormConfig) []string {
+	missing := make([]string, 0)
+	for _, f := range fc.RequiredFields {
+		if !f.Required {
+			continue
+		}
+		if strings.TrimSpace(formData[f.Key]) == "" {
+			missing = append(missing, f.Label)
+		}
+	}
+	return missing
+}
+
+func missingLabelsToKeys(missing []string, fc ServiceFormConfig) []string {
+	out := make([]string, 0, len(missing))
+	for _, lbl := range missing {
+		found := ""
+		for _, f := range fc.RequiredFields {
+			if f.Label == lbl {
+				found = f.Key
+				break
+			}
+		}
+		if found == "" {
+			found = normalizeFieldToken(lbl)
+		}
+		out = append(out, found)
+	}
+	return out
+}
+
+func formatMissingFieldsPrompt(formData map[string]string, missing []string, fc ServiceFormConfig) string {
+	present := make([]string, 0)
+	for _, f := range fc.RequiredFields {
+		if strings.TrimSpace(formData[f.Key]) != "" {
+			present = append(present, f.Label)
+		}
+	}
+	var sb strings.Builder
+	if len(present) > 0 {
+		sb.WriteString(strings.Join(present, ", "))
+		sb.WriteString(" sudah ada, Kak. ")
+	}
+	if len(missing) == 1 {
+		sb.WriteString("Boleh kirim ")
+		sb.WriteString(strings.ToLower(missing[0]))
+		sb.WriteString("nya juga, Kak?")
+	} else if len(missing) == 2 {
+		sb.WriteString("Boleh kirim ")
+		sb.WriteString(strings.ToLower(missing[0]))
+		sb.WriteString(" dan ")
+		sb.WriteString(strings.ToLower(missing[1]))
+		sb.WriteString("nya juga, Kak?")
+	} else if len(missing) > 2 {
+		last := strings.ToLower(missing[len(missing)-1])
+		rest := make([]string, 0, len(missing)-1)
+		for _, m := range missing[:len(missing)-1] {
+			rest = append(rest, strings.ToLower(m))
+		}
+		sb.WriteString("Boleh lengkapi ")
+		sb.WriteString(strings.Join(rest, ", "))
+		sb.WriteString(", dan ")
+		sb.WriteString(last)
+		sb.WriteString("nya juga, Kak?")
+	}
+	return sb.String()
+}
+
+func detectCitationStyle(text string) string {
+	low := strings.ToLower(text)
+	switch {
+	case strings.Contains(low, "ieee"):
+		return "IEEE"
+	case strings.Contains(low, "chicago"):
+		return "Chicago"
+	case strings.Contains(low, "mla"):
+		return "MLA"
+	case strings.Contains(low, "vancouver"):
+		return "Vancouver"
+	case strings.Contains(low, "harvard"):
+		return "Harvard"
+	case strings.Contains(low, "apa"):
+		return "APA"
+	default:
+		return ""
+	}
+}
+
+func detectLanguageChoice(text string) string {
+	low := strings.ToLower(text)
+	hasID := strings.Contains(low, "bahasa indonesia") || strings.Contains(low, "b. indonesia")
+	hasEN := strings.Contains(low, "bahasa inggris") || strings.Contains(low, "b. inggris") || strings.Contains(low, "english")
+	if hasID && !hasEN {
+		return "Indonesia"
+	}
+	if hasEN && !hasID {
+		return "Inggris"
+	}
+	return ""
+}
+
+func buildStageSummary(serviceName string, formData map[string]string, notes []StageBriefNote, fc ServiceFormConfig) string {
+	var parts []string
+	if strings.TrimSpace(serviceName) != "" {
+		parts = append(parts, "Layanan: "+strings.TrimSpace(serviceName))
+	}
+	for _, f := range fc.RequiredFields {
+		if v := strings.TrimSpace(formData[f.Key]); v != "" {
+			parts = append(parts, fmt.Sprintf("%s: %s", f.Label, v))
+		}
+	}
+	// Include any extra keys saved in formData
+	known := make(map[string]bool)
+	for _, f := range fc.RequiredFields {
+		known[f.Key] = true
+	}
+	for k, v := range formData {
+		if !known[k] && strings.TrimSpace(v) != "" {
+			parts = append(parts, fmt.Sprintf("%s: %s", k, strings.TrimSpace(v)))
+		}
+	}
+	for _, n := range notes {
+		line := strings.TrimSpace(n.Text)
+		if n.AttachmentName != "" && n.Scope != "" {
+			line = fmt.Sprintf("Lampiran %s (%s)", n.AttachmentName, n.Scope)
+		} else if n.AttachmentName != "" && line == "" {
+			line = fmt.Sprintf("Lampiran %s", n.AttachmentName)
+		}
+		if line != "" {
+			parts = append(parts, line)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func removeOpenQuestion(list []StageOpenQuestion, key string) []StageOpenQuestion {
+	out := make([]StageOpenQuestion, 0, len(list))
+	for _, q := range list {
+		if q.Key != key {
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+func hasOpenQuestion(list []StageOpenQuestion, key string) bool {
+	for _, q := range list {
+		if q.Key == key {
+			return true
+		}
+	}
+	return false
+}
+
+func noteAlreadyCoversKey(notes []StageBriefNote, key string) bool {
+	lowKey := strings.ToLower(key)
+	for _, n := range notes {
+		t := strings.ToLower(n.Text + " " + n.Scope)
+		if lowKey == "contoh_dosen" && (strings.Contains(t, "daftar pustaka") || strings.Contains(t, "lampiran") || strings.Contains(t, "contoh dosen")) {
+			return true
+		}
+		if lowKey == "panduan_dosen" && (strings.Contains(t, "panduan dosen") || strings.Contains(t, "tidak ada panduan")) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSubstantiveNewRequirement(msg string) bool {
+	if isNegativeOnlyAnswer(msg) || isSummaryClosureAnswer(msg) || isAmbiguousAnswer(msg) {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(msg))
+	if len([]rune(low)) < 4 {
+		return false
+	}
+	return true
+}
+
+func (s *Server) persistInboundAsset(ctx context.Context, orderID uuid.UUID, att *stageInboundAttachment, isWorkerVisible bool, kind string) (uuid.UUID, string, error) {
+	if att == nil || strings.TrimSpace(att.Filename) == "" {
+		return uuid.Nil, "", nil
+	}
+	if kind == "" {
+		kind = "customer_input"
+	}
+	fname := filepath.Base(strings.TrimSpace(att.Filename))
+	mime := strings.TrimSpace(att.MimeType)
+	if mime == "" {
+		mime = "application/octet-stream"
+	}
+	raw := []byte{}
+	if strings.TrimSpace(att.BodyBase64) != "" {
+		if decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(att.BodyBase64)); err == nil {
+			raw = decoded
+		}
+	}
+	if len(raw) == 0 && att.StorageKey == "" {
+		raw = []byte("metadata-only:" + fname)
+	}
+	sum := sha256.Sum256(raw)
+	shaHex := hex.EncodeToString(sum[:])
+	size := att.SizeBytes
+	if size <= 0 {
+		size = int64(len(raw))
+	}
+	storageKey := strings.TrimSpace(att.StorageKey)
+	if storageKey == "" {
+		storageKey = fmt.Sprintf("stage1/%s/%s-%s", orderID.String(), uuid.NewString()[:8], fname)
+		dst := filepath.Join(s.cfg.UploadDir, filepath.FromSlash(storageKey))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err == nil {
+			_ = writeFileAtomic(dst, raw)
+		}
+	}
+	assetID := uuid.New()
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO assets (id, order_id, kind, filename, mime_type, size_bytes, sha256, storage_key, is_worker_visible, retention_hold)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,FALSE)
+	`, assetID, orderID, kind, fname, mime, size, shaHex, storageKey, isWorkerVisible)
+	if err != nil {
+		return uuid.Nil, "", err
+	}
+	return assetID, fname, nil
+}
+
+func (s *Server) syncOrderBriefTx(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, title string, formData map[string]string, notes []StageBriefNote, openQs []StageOpenQuestion, summary string, sourceMsgID string) error {
+	var nextVer int
+	_ = tx.QueryRow(ctx, `SELECT COALESCE(MAX(version), 0) + 1 FROM order_briefs WHERE order_id = $1`, orderID).Scan(&nextVer)
+
+	instList := make([]string, 0, len(notes))
+	sourceRefs := make([]string, 0, len(notes)+1)
+	if sourceMsgID != "" {
+		sourceRefs = append(sourceRefs, sourceMsgID)
+	}
+	for _, n := range notes {
+		label := strings.TrimSpace(n.Text)
+		if n.AttachmentName != "" && n.Scope != "" {
+			label = fmt.Sprintf("Lampiran %s: %s", n.AttachmentName, n.Scope)
+		}
+		if label != "" {
+			instList = append(instList, label)
+		}
+		if n.SourceMsgID != "" {
+			sourceRefs = append(sourceRefs, n.SourceMsgID)
+		}
+	}
+	openQTexts := make([]string, 0, len(openQs))
+	for _, q := range openQs {
+		openQTexts = append(openQTexts, q.Question)
+	}
+
+	specBytes, _ := json.Marshal(formData)
+	instBytes, _ := json.Marshal(instList)
+	oqBytes, _ := json.Marshal(openQTexts)
+	srcBytes, _ := json.Marshal(sourceRefs)
+
+	_, err := tx.Exec(ctx, `
+		INSERT INTO order_briefs (
+			id, order_id, version, deliverables, specs, confirmed_instructions,
+			open_questions, source_refs, owner_notes, worker_visible_summary
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'',$9)
+	`, uuid.New(), orderID, nextVer, title, string(specBytes), instBytes, oqBytes, srcBytes, summary)
+	if err != nil {
+		return err
+	}
+
+	// Keep existing assignment's public_summary synced so assigned worker always sees the confirmed needs & constraints.
+	_, _ = tx.Exec(ctx, `
+		UPDATE assignments SET public_summary = $2, updated_at = NOW()
+		WHERE order_id = $1
+	`, orderID, summary)
+	return nil
+}
+
+var (
+	listItemLineRe       = regexp.MustCompile(`^\s*(?:[•\-\*]|\d+[.)])\s+`)
+	listInlineIntroRe    = regexp.MustCompile(`([^\n:]{10,}:)[ \t]+((?:[•\-\*]|\d+[.)])\s+)`)
+	listInlineCloseRe    = regexp.MustCompile(`(?i)\s+(Permintaan revisinya|Permintaan revisi|Mohon ditunggu|Kalau sudah sesuai|Kalau masih ada|Kalau ada tambahan|Kalau semuanya|Kalau sudah|Kalau sekalian|Kalau tidak ada|Kalau ada|Kalau nama|Sekalian konfirmasi|Ada yang mau|Ada tambahan|Tinggal beberapa|Boleh dilengkapi|Boleh kirim|Oh iya|Jika |Apakah |Nanti |Biar |Silakan |Begitu ada kabar|Begitu selesai|Terima kasih|Makasih|Alasan:)`)
+	listInlinePunctEndRe = regexp.MustCompile(`([?!])[ \t]+([A-Z])`)
+)
+
+// formatListSpacing ensures outbound WhatsApp messages never glue a list onto the intro line
+// or glue a closing sentence onto the last list item.
+func formatListSpacing(text string) string {
+	raw := strings.ReplaceAll(text, "\r\n", "\n")
+	// Break intro sentence ending with ':' before the first inline list marker (skip timestamps like 07:00).
+	raw = listInlineIntroRe.ReplaceAllStringFunc(raw, func(m string) string {
+		idx := strings.IndexByte(m, ':')
+		if idx <= 0 {
+			return m
+		}
+		prev := m[idx-1]
+		if prev >= '0' && prev <= '9' {
+			return m
+		}
+		rest := strings.TrimLeft(m[idx+1:], " \t")
+		return m[:idx+1] + "\n\n" + rest
+	})
+	lines := strings.Split(raw, "\n")
+	expanded := make([]string, 0, len(lines)+4)
+	for _, ln := range lines {
+		if listItemLineRe.MatchString(ln) {
+			if loc := listInlineCloseRe.FindStringIndex(ln); loc != nil && loc[0] > 4 {
+				expanded = append(expanded, strings.TrimRight(ln[:loc[0]], " "), "", strings.TrimLeft(ln[loc[0]:], " "))
+				continue
+			}
+			if loc := listInlinePunctEndRe.FindStringSubmatchIndex(ln); loc != nil && loc[0] > 4 {
+				// Keep the punctuation mark (group 1) on the list line and move the next capitalized sentence down.
+				splitAt := loc[3]
+				expanded = append(expanded, strings.TrimRight(ln[:splitAt], " "), "", strings.TrimLeft(ln[loc[4]:], " "))
+				continue
+			}
+		}
+		expanded = append(expanded, ln)
+	}
+	out := make([]string, 0, len(expanded)+4)
+	for i, ln := range expanded {
+		trimmed := strings.TrimSpace(ln)
+		if i > 0 && trimmed != "" && !listItemLineRe.MatchString(ln) {
+			prev := strings.TrimSpace(out[len(out)-1])
+			if prev != "" && listItemLineRe.MatchString(prev) {
+				out = append(out, "")
+			}
+		}
+		out = append(out, ln)
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+var proseSentenceSplitRe = regexp.MustCompile(`([.!?😊🙏])\s+`)
+
+// splitLongWAProse splits long non-list AI replies (> 300 chars) into 2 natural WhatsApp bubbles
+// (3 only when > 520 chars) at paragraph or sentence boundaries so messages feel human and concise.
+// Replies that contain bullet or numbered lists are always kept intact as a single bubble.
+func splitLongWAProse(text string) []string {
+	formatted := formatListSpacing(text)
+	if formatted == "" {
+		return nil
+	}
+	lines := strings.Split(formatted, "\n")
+	for _, ln := range lines {
+		if listItemLineRe.MatchString(ln) {
+			return []string{formatted}
+		}
+	}
+	runeLen := len([]rune(formatted))
+	if runeLen <= 300 {
+		return []string{formatted}
+	}
+
+	// 1. Prefer paragraph splits first.
+	rawParas := strings.Split(formatted, "\n\n")
+	chunks := make([]string, 0, len(rawParas))
+	for _, p := range rawParas {
+		if t := strings.TrimSpace(p); t != "" {
+			chunks = append(chunks, t)
+		}
+	}
+	// 2. If still a single long paragraph, split at sentence boundaries.
+	if len(chunks) == 1 {
+		marked := proseSentenceSplitRe.ReplaceAllString(chunks[0], "$1\x00")
+		parts := strings.Split(marked, "\x00")
+		sents := make([]string, 0, len(parts))
+		for _, pt := range parts {
+			if t := strings.TrimSpace(pt); t != "" {
+				sents = append(sents, t)
+			}
+		}
+		if len(sents) < 2 {
+			return []string{formatted}
+		}
+		chunks = sents
+	}
+	if len(chunks) < 2 {
+		return []string{formatted}
+	}
+
+	// Pack greedily into at most 2 balanced bubbles (3 only if > 520 runes).
+	maxBubbles := 2
+	if runeLen > 520 {
+		maxBubbles = 3
+	}
+	target := runeLen / maxBubbles
+	if target < 80 {
+		target = 80
+	}
+
+	bubbles := make([]string, 0, maxBubbles)
+	cur := chunks[0]
+	for i := 1; i < len(chunks); i++ {
+		next := chunks[i]
+		if len(bubbles) < maxBubbles-1 && len([]rune(cur)) >= 60 && len([]rune(cur))+1+len([]rune(next)) > target+40 {
+			bubbles = append(bubbles, strings.TrimSpace(cur))
+			cur = next
+		} else {
+			cur = cur + " " + next
+		}
+	}
+	cur = strings.TrimSpace(cur)
+	if len(bubbles) > 0 && len([]rune(cur)) < 25 {
+		bubbles[len(bubbles)-1] = bubbles[len(bubbles)-1] + " " + cur
+	} else if cur != "" {
+		bubbles = append(bubbles, cur)
+	}
+	if len(bubbles) == 0 {
+		return []string{formatted}
+	}
+	return bubbles
+}
+
+func (s *Server) sendOutboundStageText(ctx context.Context, brandID uuid.UUID, convID uuid.UUID, deviceID, waJID, text, origin string) (string, error) {
+	if strings.TrimSpace(text) == "" {
+		return "", nil
+	}
+	if origin == "" {
+		origin = "ai"
+	}
+	cleanText := formatListSpacing(text)
+	if origin == "ai" {
+		cleanText = formatClientSafeReply(ctx, s, text, "")
+		if cleanText == "" {
+			return "", nil
+		}
+	}
+	bubbles := []string{cleanText}
+	if origin == "ai" {
+		if split := splitLongWAProse(cleanText); len(split) > 0 {
+			bubbles = split
+		}
+	}
+
+	dev := strings.TrimSpace(deviceID)
+	live, isLiveGW := s.liveGOWA()
+	if isLiveGW {
+		dev = s.resolveLiveSendDevice(ctx, live, dev)
+	} else if dev == "" {
+		dev = s.cfg.GowaDeviceID
+	}
+
+	var lastGWMsgID string
+	for idx, bubble := range bubbles {
+		if idx > 0 && isLiveGW {
+			time.Sleep(800 * time.Millisecond)
+		}
+		var gwMsgID string
+		if isLiveGW {
+			code, raw, err := live.ProxyJSON(ctx, http.MethodPost, "/send/message", dev, map[string]any{
+				"phone":   waJID,
+				"message": bubble,
+			})
+			if err != nil {
+				return lastGWMsgID, err
+			}
+			if code < 200 || code >= 300 {
+				return lastGWMsgID, errString(string(raw))
+			}
+			var parsed struct {
+				Results struct {
+					MessageID string `json:"message_id"`
+				} `json:"results"`
+			}
+			_ = json.Unmarshal(raw, &parsed)
+			gwMsgID = parsed.Results.MessageID
+		} else {
+			resp, err := s.gw.SendText(ctx, gateway.SendTextRequest{To: waJID, Body: bubble})
+			if err != nil {
+				return lastGWMsgID, err
+			}
+			gwMsgID = resp.GatewayMessageID
+		}
+		lastGWMsgID = gwMsgID
+
+		now := time.Now().UTC()
+		msgID := uuid.New()
+		var gwPtr *string
+		if gwMsgID != "" {
+			g := gwMsgID
+			gwPtr = &g
+		}
+		if convID != uuid.Nil {
+			_, _ = s.pool.Exec(ctx, `
+				INSERT INTO messages (id, conversation_id, gateway_account, gateway_message_id, direction, origin, content_type, body, delivery_status, sent_at)
+				VALUES ($1,$2,$3,$4,'outbound',$5,'text',$6,'sent',$7)
+				ON CONFLICT (gateway_account, gateway_message_id) WHERE gateway_message_id IS NOT NULL DO NOTHING
+			`, msgID, convID, dev, gwPtr, origin, bubble, now)
+			preview := bubble
+			if len(preview) > 120 {
+				preview = preview[:120] + "…"
+			}
+			_, _ = s.pool.Exec(ctx, `
+				UPDATE conversations SET last_message_at=$2, last_message_preview=$3, chat_version=chat_version+1, updated_at=NOW() WHERE id=$1
+			`, convID, now, preview)
+			upsertChatLastMessage(ctx, s.pool, chatLastMsgRow{
+				DeviceID: dev, ChatJID: waJID, MessageID: gwMsgID, SenderName: "Anda",
+				IsFromMe: true, Content: bubble, MessageTime: now,
+			})
+		}
+		_ = brandID
+		s.hub.BroadcastToRoles(ws.Event{Type: "inbox.message", Payload: map[string]any{
+			"conversation_id": convID, "message_id": msgID, "origin": origin, "body": bubble,
+		}}, "owner")
+	}
+	return lastGWMsgID, nil
+}
+
+// sendOutboundStageForm sends the exact service order form template directly (never rewritten by LLM!),
+// attaching the template's banner image when configured in template_media/.
+func (s *Server) sendOutboundStageForm(ctx context.Context, brandID, convID uuid.UUID, deviceID, waJID string, fc ServiceFormConfig, autoSend bool) (string, string, error) {
+	caption := "Siap, Kak 😊 Silakan isi form pemesanan berikut ya:\n\n" + strings.TrimSpace(fc.FormText)
+	if !autoSend {
+		return "", caption, nil
+	}
+	if strings.TrimSpace(fc.MediaStorageKey) != "" {
+		if live, ok := s.liveGOWA(); ok {
+			mediaPath := filepath.Join(s.templateMediaDir(), filepath.Base(fc.MediaStorageKey))
+			if rawBytes, rerr := os.ReadFile(mediaPath); rerr == nil && len(rawBytes) > 0 {
+				fname := strings.TrimSpace(fc.MediaFilename)
+				if fname == "" {
+					fname = filepath.Base(fc.MediaStorageKey)
+				}
+				if sendBytes, sendName, sendMIME, cerr := ensureGowaSendableImage(ctx, rawBytes, fname); cerr == nil {
+					var buf bytes.Buffer
+					mw := multipart.NewWriter(&buf)
+					_ = mw.WriteField("phone", waJID)
+					_ = mw.WriteField("caption", caption)
+					if part, perr := createMultipartFileWithMIME(mw, "image", sendName, sendMIME); perr == nil {
+						if _, werr := part.Write(sendBytes); werr == nil {
+							_ = mw.Close()
+							dev := s.resolveLiveSendDevice(ctx, live, strings.TrimSpace(deviceID))
+							code, raw, err := live.ProxyMultipart(ctx, "/send/image", dev, mw.FormDataContentType(), &buf)
+							if err == nil && code >= 200 && code < 300 {
+								var parsed struct {
+									Results struct {
+										MessageID string `json:"message_id"`
+									} `json:"results"`
+								}
+								_ = json.Unmarshal(raw, &parsed)
+								gwMsgID := parsed.Results.MessageID
+								now := time.Now().UTC()
+								msgID := uuid.New()
+								var gwPtr *string
+								if gwMsgID != "" {
+									g := gwMsgID
+									gwPtr = &g
+								}
+								if convID != uuid.Nil {
+									_, _ = s.pool.Exec(ctx, `
+										INSERT INTO messages (id, conversation_id, gateway_account, gateway_message_id, direction, origin, content_type, body, delivery_status, sent_at)
+										VALUES ($1,$2,$3,$4,'outbound','ai','image',$5,'sent',$6)
+										ON CONFLICT (gateway_account, gateway_message_id) WHERE gateway_message_id IS NOT NULL DO NOTHING
+									`, msgID, convID, dev, gwPtr, caption, now)
+									preview := caption
+									if len([]rune(preview)) > 120 {
+										preview = string([]rune(preview)[:120]) + "…"
+									}
+									_, _ = s.pool.Exec(ctx, `
+										UPDATE conversations SET last_message_at=$2, last_message_preview=$3, chat_version=chat_version+1, updated_at=NOW() WHERE id=$1
+									`, convID, now, preview)
+									upsertChatLastMessage(ctx, s.pool, chatLastMsgRow{
+										DeviceID: dev, ChatJID: waJID, MessageID: gwMsgID, SenderName: "Anda",
+										IsFromMe: true, Content: caption, MediaType: "image", Filename: sendName, MessageTime: now,
+									})
+								}
+								s.hub.BroadcastToRoles(ws.Event{Type: "inbox.message", Payload: map[string]any{
+									"conversation_id": convID, "message_id": msgID, "origin": "ai", "body": caption,
+								}}, "owner")
+								return gwMsgID, caption, nil
+							}
+							slog.Warn("template form image send failed, falling back to text", "code", code, "err", err)
+						}
+					}
+				}
+			}
+		}
+	}
+	gwID, err := s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, caption, "ai")
+	return gwID, caption, err
+}
+
+func (s *Server) sendOutboundStageQRIS(ctx context.Context, convID uuid.UUID, deviceID, waJID string, orderID uuid.UUID, orderCode, invCode string, brandID uuid.UUID, amount int64) (string, error) {
+	label := fmt.Sprintf("%s • %s", invCode, orderCode)
+	pngBytes, _, _, err := s.generateDynamicQRISCard(ctx, amount, label, brandID)
+	if err != nil {
+		return "", err
+	}
+	caption := fmt.Sprintf("Ini QRIS untuk DP %s, Kak. Kalau sudah bayar, kabari kami, ya.", formatRupiahID(amount))
+	filename := fmt.Sprintf("QRIS-%s.png", invCode)
+	dev := strings.TrimSpace(deviceID)
+	var gwMsgID string
+
+	if live, ok := s.liveGOWA(); ok {
+		dev = s.resolveLiveSendDevice(ctx, live, dev)
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		_ = mw.WriteField("phone", waJID)
+		_ = mw.WriteField("caption", caption)
+		part, perr := createMultipartFileWithMIME(mw, "image", filename, "image/png")
+		if perr != nil {
+			return "", perr
+		}
+		if _, perr := part.Write(pngBytes); perr != nil {
+			return "", perr
+		}
+		_ = mw.Close()
+		code, raw, gwErr := live.ProxyMultipart(ctx, "/send/image", dev, mw.FormDataContentType(), &buf)
+		if gwErr != nil {
+			return "", gwErr
+		}
+		if code < 200 || code >= 300 {
+			return "", fmt.Errorf("GOWA HTTP %d: %s", code, string(raw))
+		}
+		var parsed struct {
+			Results struct {
+				MessageID string `json:"message_id"`
+			} `json:"results"`
+		}
+		_ = json.Unmarshal(raw, &parsed)
+		gwMsgID = parsed.Results.MessageID
+	} else {
+		if dev == "" {
+			dev = s.cfg.GowaDeviceID
+		}
+		tmpPath := filepath.Join(os.TempDir(), fmt.Sprintf("ping-s1-%s-%d.png", invCode, time.Now().UnixNano()))
+		if werr := os.WriteFile(tmpPath, pngBytes, 0o600); werr != nil {
+			return "", werr
+		}
+		defer os.Remove(tmpPath)
+		resp, gwErr := s.gw.SendFile(ctx, gateway.SendFileRequest{
+			To: waJID, FilePath: tmpPath, Filename: filename, Caption: caption, SendAs: "media",
+		})
+		if gwErr != nil {
+			return "", gwErr
+		}
+		gwMsgID = resp.GatewayMessageID
+	}
+
+	now := time.Now().UTC()
+	var gwPtr *string
+	if gwMsgID != "" {
+		g := gwMsgID
+		gwPtr = &g
+	}
+	_, _ = s.pool.Exec(ctx, `
+		INSERT INTO messages (id, conversation_id, gateway_account, gateway_message_id, direction, origin, content_type, body, delivery_status, sent_at)
+		VALUES ($1,$2,$3,$4,'outbound','ai','image',$5,'sent',$6)
+		ON CONFLICT (gateway_account, gateway_message_id) WHERE gateway_message_id IS NOT NULL DO NOTHING
+	`, uuid.New(), convID, dev, gwPtr, caption, now)
+	_, _ = s.pool.Exec(ctx, `
+		UPDATE conversations SET last_message_at=$2, last_message_preview=$3, chat_version=chat_version+1, updated_at=NOW() WHERE id=$1
+	`, convID, now, caption)
+	upsertChatLastMessage(ctx, s.pool, chatLastMsgRow{
+		DeviceID: dev, ChatJID: waJID, MessageID: gwMsgID, SenderName: "Anda",
+		IsFromMe: true, MediaType: "image", Filename: filename, Content: caption, MessageTime: now,
+	})
+	_ = orderID
+	s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+		"event": "message", "device_id": dev, "chat_jid": waJID, "message_id": gwMsgID, "origin": "ai",
+	}}, "owner")
+	return gwMsgID, nil
+}
+
+func (s *Server) sendOwnerDPVerificationAlert(ctx context.Context, brandID, orderID, convID, invID uuid.UUID, orderCode, invCode, deviceID string, amount int64, paymentRef string) (string, string, error) {
+	brandName, _ := s.loadBrandNameAndColor(ctx, brandID)
+	var invType string
+	_ = s.pool.QueryRow(ctx, `SELECT COALESCE(invoice_type, 'dp') FROM invoices WHERE id = $1`, invID).Scan(&invType)
+	payLabel := "DP"
+	if invType == "settlement" || invType == "addon" || strings.HasPrefix(strings.ToUpper(invCode), "INV-SET") || strings.HasPrefix(strings.ToUpper(invCode), "INV-REV") {
+		payLabel = "Pelunasan"
+	}
+	gcfg := s.loadGlobalSettings(ctx)
+	ownerPhone := normalizeOwnerWAPhone(gcfg.OwnerWANumber)
+	if ownerPhone == "" {
+		errMsg := "Nomor WhatsApp Owner belum diatur di Pengaturan Global."
+		s.notifyOwnersEscalation(ctx, brandID, "Verifikasi "+payLabel+" Tertunda • "+brandName,
+			fmt.Sprintf("%s • Pesanan %s • %s %s. %s", brandName, orderCode, payLabel, formatRupiahID(amount), errMsg), orderID.String())
+		return "", "", fmt.Errorf("%s", errMsg)
+	}
+
+	refPart := ""
+	if strings.TrimSpace(paymentRef) != "" {
+		refPart = " Ref: " + strings.TrimSpace(paymentRef) + "."
+	}
+	ownerMsg := fmt.Sprintf("%s • Pesanan %s • %s %s (Invoice %s).%s Klien mengabarkan sudah bayar. Mohon cek dana masuk. Jika sudah sesuai, balas langsung pesan ini dengan ACC.",
+		brandName, orderCode, payLabel, formatRupiahID(amount), invCode, refPart)
+
+	ownerJID := ownerPhone + "@s.whatsapp.net"
+	dev := strings.TrimSpace(deviceID)
+	if dev == "" {
+		if devs := s.listDeviceIDsForBrand(ctx, brandID); len(devs) > 0 {
+			dev = devs[0]
+		}
+	}
+
+	var gwMsgID string
+	var sendErr error
+	if live, ok := s.liveGOWA(); ok {
+		dev = s.resolveLiveSendDevice(ctx, live, dev)
+		code, raw, err := live.ProxyJSON(ctx, http.MethodPost, "/send/message", dev, map[string]any{
+			"phone":   ownerJID,
+			"message": ownerMsg,
+		})
+		if err != nil {
+			sendErr = err
+		} else if code < 200 || code >= 300 {
+			sendErr = errString(string(raw))
+		} else {
+			var parsed struct {
+				Results struct {
+					MessageID string `json:"message_id"`
+				} `json:"results"`
+			}
+			_ = json.Unmarshal(raw, &parsed)
+			gwMsgID = parsed.Results.MessageID
+		}
+	} else {
+		if dev == "" {
+			dev = s.cfg.GowaDeviceID
+		}
+		resp, err := s.gw.SendText(ctx, gateway.SendTextRequest{To: ownerJID, Body: ownerMsg})
+		if err != nil {
+			sendErr = err
+		} else {
+			gwMsgID = resp.GatewayMessageID
+		}
+	}
+
+	if sendErr != nil {
+		s.notifyOwnersEscalation(ctx, brandID, "Gagal Kirim Notifikasi Verifikasi "+payLabel+" • "+brandName,
+			fmt.Sprintf("Pesanan %s • %s %s: %s", orderCode, payLabel, formatRupiahID(amount), sendErr.Error()), orderID.String())
+		return dev, "", sendErr
+	}
+	_ = convID
+	s.notifyOwnersEscalation(ctx, brandID, "Menunggu Verifikasi "+payLabel+" • "+brandName,
+		fmt.Sprintf("Pesanan %s • %s %s. Balas langsung pesan WA dengan ACC.", orderCode, payLabel, formatRupiahID(amount)), orderID.String())
+	return dev, gwMsgID, nil
+}
+
+// tryHandleClientSettlementPaymentReport catches payment reports ("sudah tf", "done ya kak", etc.)
+// when a client has an active order with a pending settlement/addon invoice, creates a
+// dp_verification_requests row, and alerts the owner on WA so Reply ACC can verify & auto-deliver locked files.
+func (s *Server) tryHandleClientSettlementPaymentReport(
+	ctx context.Context,
+	brandID, convID, custID uuid.UUID,
+	deviceID, waJID, custName, text string,
+	autoSend bool,
+) (stageTurnResult, bool) {
+	var res stageTurnResult
+	if s.pool == nil || brandID == uuid.Nil || convID == uuid.Nil {
+		return res, false
+	}
+	trimmed := strings.TrimSpace(text)
+	if !isPaymentReportMessage(trimmed, false) {
+		return res, false
+	}
+	var orderID, invID uuid.UUID
+	var orderCode, invCode, invType string
+	var expectedAmt int64
+	err := s.pool.QueryRow(ctx, `
+		SELECT o.id, o.order_code, i.id, i.invoice_code, i.invoice_type, i.amount
+		FROM orders o
+		JOIN invoices i ON i.order_id = o.id
+		WHERE o.brand_id = $1 AND o.conversation_id = $2
+		  AND o.status NOT IN ('cancelled', 'closed')
+		  AND i.invoice_type IN ('settlement', 'addon')
+		  AND i.status IN ('created', 'pending')
+		ORDER BY i.created_at DESC
+		LIMIT 1
+	`, brandID, convID).Scan(&orderID, &orderCode, &invID, &invCode, &invType, &expectedAmt)
+	if err != nil {
+		return res, false
+	}
+	_ = custID
+	_ = invType
+
+	var alreadyPending bool
+	_ = s.pool.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM dp_verification_requests WHERE invoice_id = $1 AND status = 'pending')
+	`, invID).Scan(&alreadyPending)
+	if alreadyPending {
+		reply := "Pembayaran pelunasannya masih dicek tim kami ya, Kak. Begitu terkonfirmasi, file hasilnya otomatis terkirim 😊"
+		reply = sanitizeNoProfileName(sanitizeReplyNoOwnerNumber(ctx, s, reply), custName)
+		if autoSend {
+			_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+		}
+		res.Handled = true
+		res.OrderID = orderID
+		res.Intent = "settlement_payment_already_pending"
+		res.ReplyText = reply
+		return res, true
+	}
+
+	gcfg := s.loadGlobalSettings(ctx)
+	ownerPhone := normalizeOwnerWAPhone(gcfg.OwnerWANumber)
+	verID := uuid.New()
+	_, _ = s.pool.Exec(ctx, `
+		INSERT INTO dp_verification_requests (
+			id, brand_id, order_id, conversation_id, invoice_id, expected_amount, payment_ref, owner_phone_snapshot, status
+		) VALUES ($1,$2,$3,$4,$5,$6,'',$7,'pending')
+		ON CONFLICT (invoice_id) WHERE status = 'pending' DO NOTHING
+	`, verID, brandID, orderID, convID, invID, expectedAmt, ownerPhone)
+
+	reply := "Terima kasih, Kak! Pembayaran pelunasannya kami cek dulu ya 😊 Begitu terkonfirmasi, file hasilnya akan otomatis terkirim."
+	reply = sanitizeNoProfileName(sanitizeReplyNoOwnerNumber(ctx, s, reply), custName)
+	if autoSend {
+		_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+	}
+	notifyDev, notifyMsgID, nerr := s.sendOwnerDPVerificationAlert(ctx, brandID, orderID, convID, invID, orderCode, invCode, deviceID, expectedAmt, "")
+	if nerr != nil {
+		_, _ = s.pool.Exec(ctx, `
+			UPDATE dp_verification_requests SET status='failed', notify_device_id=$2, last_error=$3, updated_at=NOW()
+			WHERE invoice_id=$1 AND status='pending'
+		`, invID, notifyDev, nerr.Error())
+	} else {
+		_, _ = s.pool.Exec(ctx, `
+			UPDATE dp_verification_requests SET notify_device_id=$2, notify_gateway_message_id=$3, updated_at=NOW()
+			WHERE invoice_id=$1 AND status='pending'
+		`, invID, notifyDev, notifyMsgID)
+		res.OwnerNotified = true
+		res.OwnerMsgID = notifyMsgID
+	}
+	res.Handled = true
+	res.OrderID = orderID
+	res.Intent = "settlement_payment_reported"
+	res.ReplyText = reply
+	return res, true
+}
+
+// tryHandleOwnerDPVerificationReply enforces strict Stage 1 §6 verification rules:
+// 1. Sender must match registered global owner_wa_number (normalized digits).
+// 2. Message body (trimmed, case-insensitive) must equal "ACC".
+// 3. Must have a direct Reply (QuotedGatewayID != "").
+// 4. QuotedGatewayID must match a specific dp_verification_requests row (never guessed by amount or order recency).
+// Returns (handled=true, responseMap, statusCode) when the message is from the owner attempting ACC verification.
+func (s *Server) tryHandleOwnerDPVerificationReply(ctx context.Context, p waHookPayload) (bool, map[string]any, int) {
+	if p.FromMe || strings.HasSuffix(p.WAJID, "@g.us") {
+		return false, nil, 0
+	}
+	gcfg := s.loadGlobalSettings(ctx)
+	ownerPhone := normalizeOwnerWAPhone(gcfg.OwnerWANumber)
+	if ownerPhone == "" {
+		return false, nil, 0
+	}
+	senderDigits := normalizeOwnerWAPhone(p.Phone)
+	if senderDigits == "" {
+		senderDigits = normalizeOwnerWAPhone(strings.Split(p.WAJID, "@")[0])
+	}
+	if senderDigits != ownerPhone {
+		return false, nil, 0
+	}
+	if !strings.EqualFold(strings.TrimSpace(p.Body), "ACC") {
+		return false, nil, 0
+	}
+	quotedID := strings.TrimSpace(p.QuotedGatewayID)
+	if quotedID == "" {
+		// Owner sent standalone "ACC" without replying directly -> keep ALL pending orders waiting!
+		return true, map[string]any{
+			"status":  "owner_acc_missing_reply_ref",
+			"changed": false,
+		}, http.StatusOK
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return true, map[string]any{"status": "db_error", "changed": false}, http.StatusInternalServerError
+	}
+	defer tx.Rollback(ctx)
+
+	var reqID, brandID, orderID, convID, invID uuid.UUID
+	var expectedAmt int64
+	var reqStatus, notifyDev string
+	err = tx.QueryRow(ctx, `
+		SELECT id, brand_id, order_id, conversation_id, invoice_id, expected_amount, status, notify_device_id
+		FROM dp_verification_requests
+		WHERE notify_gateway_message_id = $1
+		FOR UPDATE
+	`, quotedID).Scan(&reqID, &brandID, &orderID, &convID, &invID, &expectedAmt, &reqStatus, &notifyDev)
+	if err != nil {
+		// Reply points to some unrelated message -> leave all orders untouched.
+		return true, map[string]any{"status": "owner_acc_no_matching_request", "changed": false}, http.StatusOK
+	}
+	if reqStatus == "verified" {
+		_ = tx.Commit(ctx)
+		return true, map[string]any{
+			"status":   "owner_acc_duplicate_ignored",
+			"order_id": orderID,
+			"changed":  false,
+		}, http.StatusOK
+	}
+	if reqStatus != "pending" {
+		_ = tx.Commit(ctx)
+		return true, map[string]any{
+			"status":   "owner_acc_not_pending",
+			"order_id": orderID,
+			"changed":  false,
+		}, http.StatusOK
+	}
+
+	var invCode, invType, orderCode, waJID string
+	if err := tx.QueryRow(ctx, `
+		SELECT i.invoice_code, COALESCE(i.invoice_type, 'dp'), o.order_code, c.wa_jid
+		FROM invoices i
+		JOIN orders o ON o.id = i.order_id
+		JOIN customers c ON c.id = o.customer_id
+		WHERE i.id = $1
+	`, invID).Scan(&invCode, &invType, &orderCode, &waJID); err != nil {
+		return true, map[string]any{"status": "invoice_lookup_failed", "changed": false}, http.StatusInternalServerError
+	}
+
+	// Atomically transition verification request from pending -> verified before calling payment callback.
+	tag, err := tx.Exec(ctx, `
+		UPDATE dp_verification_requests
+		SET status = 'verified', verified_by_reply_message_id = $2, verified_at = NOW(), updated_at = NOW()
+		WHERE id = $1 AND status = 'pending'
+	`, reqID, p.GatewayMessageID)
+	if err != nil || tag.RowsAffected() == 0 {
+		_ = tx.Commit(ctx)
+		return true, map[string]any{"status": "owner_acc_duplicate_ignored", "order_id": orderID, "changed": false}, http.StatusOK
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return true, map[string]any{"status": "commit_error", "changed": false}, http.StatusInternalServerError
+	}
+
+	raw, _ := json.Marshal(map[string]any{
+		"provider":            "owner_wa_acc",
+		"provider_event_id":   "OWNER-ACC-" + reqID.String(),
+		"provider_tx_ref":     "OWNER-ACC-" + p.GatewayMessageID,
+		"invoice_code":        invCode,
+		"amount":              expectedAmt,
+		"currency":            "IDR",
+		"status":              "paid",
+		"quoted_gateway_id":   quotedID,
+		"owner_phone":         ownerPhone,
+		"verification_req_id": reqID,
+	})
+	payRes, payCode, payErr := s.processPaymentCallback(ctx, paymentHookPayload{
+		Provider:        "owner_wa_acc",
+		ProviderEventID: "OWNER-ACC-" + reqID.String(),
+		ProviderTxRef:   "OWNER-ACC-" + p.GatewayMessageID,
+		InvoiceCode:     invCode,
+		Amount:          expectedAmt,
+		Currency:        "IDR",
+		Status:          "paid",
+	}, raw)
+	if payErr != nil || payCode >= 400 {
+		slog.Warn("owner ACC payment callback failed", "order_id", orderID, "err", payErr, "code", payCode)
+		return true, map[string]any{"status": "payment_callback_failed", "order_id": orderID, "changed": false}, http.StatusInternalServerError
+	}
+	if payStatusStr, _ := payRes["status"].(string); payStatusStr != "verified" {
+		slog.Warn("owner ACC payment callback did not verify", "order_id", orderID, "pay_status", payStatusStr)
+		return true, map[string]any{"status": "payment_not_verified", "payment_result": payRes, "order_id": orderID, "changed": false}, http.StatusOK
+	}
+
+	sendDev := strings.TrimSpace(notifyDev)
+	if sendDev == "" {
+		sendDev = p.GatewayAccount
+	}
+	isSettlement := invType == "settlement" || invType == "addon" ||
+		strings.HasPrefix(strings.ToUpper(invCode), "INV-SET") ||
+		strings.HasPrefix(strings.ToUpper(invCode), "INV-REV")
+	if isSettlement {
+		confirmText := "Terima kasih, Kak! Pelunasannya sudah terkonfirmasi 😊 File hasilnya langsung kami kirimkan ya."
+		clientMsgID, sendErr := s.sendOutboundStageText(ctx, brandID, convID, sendDev, waJID, confirmText, "ai")
+		if sendErr == nil && clientMsgID != "" {
+			_, _ = s.pool.Exec(ctx, `
+				UPDATE dp_verification_requests SET client_confirmed_message_id = $2, updated_at = NOW() WHERE id = $1
+			`, reqID, clientMsgID)
+		}
+		dlvRes, dlvErr := s.queueAndAttemptDelivery(ctx, orderID)
+		sentCnt := 0
+		orderClosed := false
+		if dlvRes != nil {
+			if c, ok := dlvRes["sent_count"].(int); ok {
+				sentCnt = c
+			}
+			if oc, ok := dlvRes["order_closed"].(bool); ok {
+				orderClosed = oc
+			}
+		}
+		if live, ok := s.liveGOWA(); ok {
+			d := s.resolveLiveSendDevice(ctx, live, sendDev)
+			ownerConfirm := fmt.Sprintf("✅ Pelunasan %s diverifikasi & file hasil otomatis terkirim ke klien.", orderCode)
+			if dlvErr != nil || sentCnt == 0 {
+				reason := "belum ada file terkunci siap kirim"
+				if dlvErr != nil {
+					reason = dlvErr.Error()
+				}
+				ownerConfirm = fmt.Sprintf("✅ Pelunasan %s diverifikasi. Pengiriman file otomatis tertunda (%s) — cek panel pesanan.", orderCode, reason)
+			}
+			_, _, _ = live.ProxyJSON(ctx, http.MethodPost, "/send/message", d, map[string]any{
+				"phone":   ownerPhone + "@s.whatsapp.net",
+				"message": ownerConfirm,
+			})
+		}
+		newStatus := "active"
+		if orderClosed {
+			newStatus = "closed"
+		}
+		s.hub.BroadcastToRoles(ws.Event{Type: "order.updated", Payload: map[string]any{
+			"order_id": orderID, "brand_id": brandID, "status": newStatus, "payment_status": "paid_full",
+		}}, "owner")
+		return true, map[string]any{
+			"status":                   "owner_acc_verified",
+			"invoice_type":             invType,
+			"changed":                  true,
+			"order_id":                 orderID,
+			"order_code":               orderCode,
+			"brand_id":                 brandID,
+			"payment_result":           payRes,
+			"auto_delivery_result":     dlvRes,
+			"client_confirmation_sent": sendErr == nil,
+			"client_confirmed_msg_id":  clientMsgID,
+		}, http.StatusOK
+	}
+
+	// Set Stage 1 terminal state = DIPROSES and sync latest brief summary into assignment.
+	_, _ = s.pool.Exec(ctx, `
+		UPDATE orders SET agent_stage = $2, updated_at = NOW() WHERE id = $1
+	`, orderID, StageDiproses)
+	if _, liveGW := s.liveGOWA(); liveGW {
+		s.triggerOrderSummaryIfEmptyAsync(orderID)
+	}
+	_, _ = s.pool.Exec(ctx, `
+		UPDATE assignments a
+		SET public_summary = COALESCE(
+			NULLIF((SELECT ob.worker_visible_summary FROM order_briefs ob WHERE ob.order_id = a.order_id ORDER BY ob.version DESC LIMIT 1), ''),
+			a.public_summary
+		),
+		updated_at = NOW()
+		WHERE a.order_id = $1
+	`, orderID)
+
+	confirmText := "Oke, Kak. Pembayaran DP-nya sudah berhasil. Pesanannya kami proses, ya."
+	clientMsgID, sendErr := s.sendOutboundStageText(ctx, brandID, convID, sendDev, waJID, confirmText, "ai")
+	if sendErr == nil && clientMsgID != "" {
+		_, _ = s.pool.Exec(ctx, `
+			UPDATE dp_verification_requests SET client_confirmed_message_id = $2, updated_at = NOW() WHERE id = $1
+		`, reqID, clientMsgID)
+	}
+	if live, ok := s.liveGOWA(); ok {
+		d := s.resolveLiveSendDevice(ctx, live, sendDev)
+		_, _, _ = live.ProxyJSON(ctx, http.MethodPost, "/send/message", d, map[string]any{
+			"phone":   ownerPhone + "@s.whatsapp.net",
+			"message": fmt.Sprintf("✅ DP %s diverifikasi & pesanan diproses.", orderCode),
+		})
+	}
+	s.hub.BroadcastToRoles(ws.Event{Type: "order.updated", Payload: map[string]any{
+		"order_id": orderID, "brand_id": brandID, "agent_stage": StageDiproses, "status": "active", "payment_status": "dp_paid",
+	}}, "owner")
+
+	return true, map[string]any{
+		"status":                    "owner_acc_verified",
+		"changed":                   true,
+		"order_id":                  orderID,
+		"order_code":                orderCode,
+		"brand_id":                  brandID,
+		"agent_stage":               StageDiproses,
+		"payment_result":            payRes,
+		"client_confirmation_sent":  sendErr == nil,
+		"client_confirmed_msg_id":   clientMsgID,
+	}, http.StatusOK
+}
+
+// runStage1Turn handles deterministic Stage 1 transitions for a conversation inside its Brand.
+// Returns handled=true if Stage 1 generated/executed the response (so generic AI reply must NOT duplicate it).
+func (s *Server) runStage1Turn(
+	ctx context.Context,
+	brandID uuid.UUID,
+	convID uuid.UUID,
+	custID uuid.UUID,
+	deviceID string,
+	waJID string,
+	custName string,
+	inboundMsgID string,
+	msgText string,
+	att *stageInboundAttachment,
+	autoSend bool,
+) (stageTurnResult, error) {
+	res := stageTurnResult{}
+	trimmed := strings.TrimSpace(msgText)
+	if trimmed == "" && att == nil {
+		return res, nil
+	}
+
+	// Handle client reply using /ai-training LLM in live mode while enforcing hard backend invariants.
+	s1Reply := func(stageCtx map[string]any, fallback string) string {
+		return s.composeStageReplyWithAI(ctx, brandID, convID, custID, deviceID, waJID, custName, trimmed, stageCtx, fallback)
+	}
+
+	// Stage 2 §7 / Security guard: treat manipulative payment/status instructions strictly as untrusted data.
+	if isPromptInjectionAttempt(trimmed) {
+		reply := "Halo Kak, permintaan terkait perubahan status pembayaran, penghapusan DP, atau pengiriman file hanya dapat diproses melalui alur resmi dan verifikasi tim kami ya, Kak."
+		reply = sanitizeNoProfileName(sanitizeReplyNoOwnerNumber(ctx, s, reply), custName)
+		if autoSend {
+			_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+		}
+		res.Handled = true
+		res.ReplyText = reply
+		res.Intent = "prompt_injection_blocked"
+		return res, nil
+	}
+
+	// Inbound message event idempotency (prevent duplicate stage processing or duplicate DP offer on webhook retries).
+	if strings.TrimSpace(inboundMsgID) != "" {
+		tag, err := s.pool.Exec(ctx, `
+			INSERT INTO agent_inbound_events (gateway_account, gateway_message_id, brand_id, conversation_id, action_taken)
+			VALUES ($1,$2,$3,$4,'processing')
+			ON CONFLICT (gateway_account, gateway_message_id) DO NOTHING
+		`, deviceID, inboundMsgID, brandID, convID)
+		if err == nil && tag.RowsAffected() == 0 {
+			res.Handled = true
+			res.Intent = "duplicate_event_ignored"
+			return res, nil
+		}
+	}
+	markEvent := func(orderID uuid.UUID, action string) {
+		if strings.TrimSpace(inboundMsgID) == "" {
+			return
+		}
+		var oid *uuid.UUID
+		if orderID != uuid.Nil {
+			o := orderID
+			oid = &o
+		}
+		_, _ = s.pool.Exec(ctx, `
+			UPDATE agent_inbound_events SET order_id = $3, action_taken = $4
+			WHERE gateway_account = $1 AND gateway_message_id = $2
+		`, deviceID, inboundMsgID, oid, action)
+	}
+
+	// Check if conversation has an active Stage 1 order strictly within this brand & conversation.
+	var (
+		orderID        uuid.UUID
+		svcID          *uuid.UUID
+		orderCode      string
+		orderTitle     string
+		orderStage     string
+		netAmt         int64
+		rawFormData    []byte
+		rawMissing     []byte
+		rawOpenQs      []byte
+		rawNotes       []byte
+		lastQType      string
+		lastQKey       string
+		summaryText    string
+		summaryVer     int
+		confirmedVer   *int
+		dpOfferedAmt   *int64
+		dpOfferedAt    *time.Time
+		dpQRISSentAt   *time.Time
+	)
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, service_id, order_code, title, agent_stage, net_amount,
+		       form_data, missing_fields, open_questions, brief_notes,
+		       last_question_type, last_question_key, summary_text, summary_version,
+		       client_confirmed_summary_version, dp_offered_amount, dp_offered_at, dp_qris_sent_at
+		FROM orders
+		WHERE brand_id = $1 AND conversation_id = $2 AND agent_stage IS NOT NULL AND agent_stage <> $3
+		ORDER BY updated_at DESC
+		LIMIT 1
+	`, brandID, convID, StageDiproses).Scan(
+		&orderID, &svcID, &orderCode, &orderTitle, &orderStage, &netAmt,
+		&rawFormData, &rawMissing, &rawOpenQs, &rawNotes,
+		&lastQType, &lastQKey, &summaryText, &summaryVer,
+		&confirmedVer, &dpOfferedAmt, &dpOfferedAt, &dpQRISSentAt,
+	)
+
+	// No active Stage 1 order -> Stage 2 past-order reference check OR Stage 1 greeting
+	if err != nil {
+		matchedSvcID, _, svcName, svcPrice, rawSvcFC, ok := s.matchBrandServiceForMessage(ctx, brandID, trimmed)
+
+		// Stage 2: Recognize references to previous orders ("kayak kemarin", "seperti sebelumnya", "order lagi", etc.)
+		if isPastOrderReference(trimmed) {
+			hist := s.loadClientHistoryContext(ctx, brandID, custID, convID)
+			relevant := make([]ai.PastOrderSummary, 0)
+			if !hist.HistoryUnavailable {
+				relevant = findRelevantPastOrders(hist.PastOrders, trimmed, matchedSvcID, svcName)
+			}
+
+			// Case 1: History unavailable OR no matching past order -> ask naturally without fabricating!
+			if hist.HistoryUnavailable || len(relevant) == 0 {
+				fallback := "Boleh, Kak. Detail order sebelumnya belum ketemu. Boleh info topik dan ketentuannya lagi, Kak?"
+				reply := s1Reply(map[string]any{
+					"stage":               StageSapaanAwal,
+					"action":              "history_empty_or_unavailable",
+					"service_name":        svcName,
+					"forbid_dp_or_qris":   true,
+					"history_unavailable": hist.HistoryUnavailable,
+					"instruction":         "Riwayat order sebelumnya tidak ditemukan/tidak tersedia. Minta topik dan ketentuannya lagi secara natural tanpa mengarang ingatan.",
+				}, fallback)
+				if ok {
+					newOrderID := uuid.New()
+					var seq int64
+					_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) + 1 FROM orders WHERE brand_id = $1`, brandID).Scan(&seq)
+					newCode := fmt.Sprintf("ORD-%d-%03d-%s", time.Now().Year(), seq, strings.ToUpper(newOrderID.String()[:3]))
+					_, _ = s.pool.Exec(ctx, `
+						INSERT INTO orders (
+							id, brand_id, conversation_id, order_code, customer_id, service_id, title, status, payment_status,
+							total_amount, discount_amount, net_amount, dp_percent, dp_amount, paid_amount, remaining_amount,
+							latest_source, agent_stage, is_repeat_order
+						) VALUES (
+							$1,$2,$3,$4,$5,$6,$7,'draft','unpaid',
+							$8,0,$8,0,0,0,$8,
+							'whatsapp',$9,FALSE
+						)
+					`, newOrderID, brandID, convID, newCode, custID, matchedSvcID, svcName, svcPrice, StageSapaanAwal)
+					_, _ = s.pool.Exec(ctx, `UPDATE conversations SET active_order_id = $2, updated_at = NOW() WHERE id = $1`, convID, newOrderID)
+					res.OrderID = newOrderID
+					res.OrderCode = newCode
+					res.Stage = StageSapaanAwal
+					markEvent(newOrderID, "stage2_past_order_not_found")
+				} else {
+					markEvent(uuid.Nil, "stage2_past_order_not_found")
+				}
+				if autoSend {
+					_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+				}
+				res.Handled = true
+				res.ReplyText = reply
+				res.Intent = "stage2_history_empty"
+				return res, nil
+			}
+
+			// Case 2: Multiple relevant past orders -> ask short disambiguation (stored in DB for restart durability!)
+			if len(relevant) > 1 {
+				newOrderID := uuid.New()
+				var seq int64
+				_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) + 1 FROM orders WHERE brand_id = $1`, brandID).Scan(&seq)
+				newCode := fmt.Sprintf("ORD-%d-%03d-%s", time.Now().Year(), seq, strings.ToUpper(newOrderID.String()[:3]))
+				candJSON, _ := json.Marshal(relevant)
+				fdMap := map[string]string{"_past_candidates": string(candJSON)}
+				fdBytes, _ := json.Marshal(fdMap)
+				oqList := []StageOpenQuestion{{
+					Key:      "select_past_order",
+					Topic:    "Pilih order sebelumnya",
+					Question: "Yang dimaksud order yang mana, Kak?",
+					Reason:   "clarification",
+				}}
+				oqBytes, _ := json.Marshal(oqList)
+				title := "Repeat Order"
+				var svcPtr *uuid.UUID
+				var initPrice int64
+				if ok {
+					sID := matchedSvcID
+					svcPtr = &sID
+					title = svcName
+					initPrice = svcPrice
+				}
+				cNum, _ := allocateClientOrderNumberPool(ctx, s.pool, brandID, custID)
+				var cNumPtr *int
+				if cNum > 0 {
+					cn := cNum
+					cNumPtr = &cn
+				}
+				_, _ = s.pool.Exec(ctx, `
+					INSERT INTO orders (
+						id, brand_id, conversation_id, order_code, customer_id, service_id, title, status, payment_status,
+						total_amount, discount_amount, net_amount, dp_percent, dp_amount, paid_amount, remaining_amount,
+						latest_source, agent_stage, is_repeat_order, form_data, open_questions, last_question_type, last_question_key, client_order_number
+					) VALUES (
+						$1,$2,$3,$4,$5,$6,$7,'draft','unpaid',
+						$8,0,$8,0,0,0,$8,
+						'whatsapp',$9,TRUE,$10,$11,'clarify_past_order','select_past_order',$12
+					)
+				`, newOrderID, brandID, convID, newCode, custID, svcPtr, title, initPrice, StageGaliKebutuhan, fdBytes, oqBytes, cNumPtr)
+				_, _ = s.pool.Exec(ctx, `UPDATE conversations SET active_order_id = $2, updated_at = NOW() WHERE id = $1`, convID, newOrderID)
+
+				var sb strings.Builder
+				sb.WriteString("Boleh, Kak. Saya temukan beberapa order sebelumnya:\n\n")
+				for i, o := range relevant {
+					label := fmt.Sprintf("Orderan %02d — %s", i+1, o.Title)
+					if oid, perr := uuid.Parse(o.OrderID); perr == nil {
+						var pn int
+						if s.pool.QueryRow(ctx, `SELECT COALESCE(client_order_number, 0) FROM orders WHERE id=$1`, oid).Scan(&pn) == nil && pn > 0 {
+							label = formatClientOrderLabel(pn, o.ServiceName, o.Title)
+						}
+					}
+					line := fmt.Sprintf("%d. %s", i+1, label)
+					if f := extractReusableOrderFormat(o); f != "" && !strings.Contains(f, o.OrderCode) {
+						shortF, _ := truncateRunes(f, 80)
+						line += " (" + shortF + ")"
+					}
+					sb.WriteString(line + "\n")
+				}
+				sb.WriteString("\nYang dimaksud order yang mana, Kak?")
+				reply := s1Reply(map[string]any{
+					"stage":             StageGaliKebutuhan,
+					"action":            "clarify_past_order",
+					"forbid_dp_or_qris": true,
+					"past_candidates":   relevant,
+					"instruction":       "Tanyakan singkat order mana yang dimaksud menggunakan nomor Orderan 01/02 dan judulnya. DILARANG menulis kode internal ORD-.",
+				}, sb.String())
+				if autoSend {
+					_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+				}
+				markEvent(newOrderID, "stage2_clarify_past_order")
+				res.Handled = true
+				res.OrderID = newOrderID
+				res.OrderCode = newCode
+				res.Stage = StageGaliKebutuhan
+				res.ReplyText = reply
+				res.Intent = "stage2_clarify_past_order"
+				return res, nil
+			}
+
+			// Case 3: Exactly ONE relevant past order -> confirm real stored details & create FRESH unpaid draft order!
+			past := relevant[0]
+			reusable := extractReusableOrderFormat(past)
+			var resolvedSvcID *uuid.UUID
+			resolvedSvcName := past.ServiceName
+			if resolvedSvcName == "" {
+				resolvedSvcName = svcName
+			}
+			var currentPrice int64
+			if past.ServiceID != "" {
+				if parsedID, perr := uuid.Parse(past.ServiceID); perr == nil {
+					var pName string
+					var pBase int64
+					if s.pool.QueryRow(ctx, `SELECT name, base_price FROM services WHERE id=$1 AND brand_id=$2 AND is_active=TRUE`, parsedID, brandID).Scan(&pName, &pBase) == nil {
+						sid := parsedID
+						resolvedSvcID = &sid
+						resolvedSvcName = pName
+						currentPrice = pBase
+					}
+				}
+			}
+			if resolvedSvcID == nil && ok {
+				sid := matchedSvcID
+				resolvedSvcID = &sid
+				resolvedSvcName = svcName
+				currentPrice = svcPrice
+			}
+			if resolvedSvcName == "" {
+				resolvedSvcName = past.Title
+			}
+
+			newOrderID := uuid.New()
+			var seq int64
+			_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) + 1 FROM orders WHERE brand_id = $1`, brandID).Scan(&seq)
+			newCode := fmt.Sprintf("ORD-%d-%03d-%s", time.Now().Year(), seq, strings.ToUpper(newOrderID.String()[:3]))
+			notes := []StageBriefNote{{
+				Text:        fmt.Sprintf("Referensi order sebelumnya (%s): %s", past.OrderCode, reusable),
+				SourceMsgID: inboundMsgID,
+				Scope:       "referensi_order_lama",
+				CreatedAt:   time.Now().UTC().Format(time.RFC3339),
+			}}
+			oqs := []StageOpenQuestion{{
+				Key:      "repeat_topic_and_changes",
+				Topic:    "Topik & ketentuan order baru",
+				Question: "Untuk kali ini topiknya apa, Kak? Ada perubahan ketentuan atau deadline?",
+				Reason:   "clarification",
+			}}
+			notesB, _ := json.Marshal(notes)
+			oqsB, _ := json.Marshal(oqs)
+			initSum := fmt.Sprintf("Layanan: %s; Referensi order %s: %s", resolvedSvcName, past.OrderCode, reusable)
+
+			tx, terr := s.pool.Begin(ctx)
+			if terr == nil {
+				_, _ = tx.Exec(ctx, `
+					INSERT INTO orders (
+						id, brand_id, conversation_id, order_code, customer_id, service_id, title, status, payment_status,
+						total_amount, discount_amount, net_amount, dp_percent, dp_amount, paid_amount, remaining_amount,
+						latest_source, agent_stage, is_repeat_order, brief_notes, open_questions,
+						last_question_type, last_question_key, summary_text, summary_version
+					) VALUES (
+						$1,$2,$3,$4,$5,$6,$7,'draft','unpaid',
+						$8,0,$8,0,0,0,$8,
+						'whatsapp',$9,TRUE,$10,$11,
+						'specific','repeat_topic_and_changes',$12,1
+					)
+				`, newOrderID, brandID, convID, newCode, custID, resolvedSvcID, resolvedSvcName, currentPrice, StageGaliKebutuhan, notesB, oqsB, initSum)
+				_ = s.syncOrderBriefTx(ctx, tx, newOrderID, resolvedSvcName, map[string]string{}, notes, oqs, initSum, inboundMsgID)
+				_ = tx.Commit(ctx)
+			}
+			_, _ = s.pool.Exec(ctx, `UPDATE conversations SET active_order_id = $2, updated_at = NOW() WHERE id = $1`, convID, newOrderID)
+
+			fallback := fmt.Sprintf("Boleh, Kak. Yang kemarin formatnya %s, ya? Untuk kali ini topiknya apa, Kak? Ada perubahan ketentuan atau deadline?", reusable)
+			reply := s1Reply(map[string]any{
+				"stage":                StageGaliKebutuhan,
+				"action":               "repeat_single_matched",
+				"service_name":         resolvedSvcName,
+				"past_order_code":      past.OrderCode,
+				"reusable_past_format": reusable,
+				"forbid_dp_or_qris":    true,
+				"instruction":          "Konfirmasi detail format order lama secara faktual (reusable_past_format) lalu tanyakan topik baru, perubahan ketentuan, atau deadline. Order baru belum dibayar.",
+			}, fallback)
+			if autoSend {
+				_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+			}
+			markEvent(newOrderID, "stage2_repeat_single_matched")
+			res.Handled = true
+			res.OrderID = newOrderID
+			res.OrderCode = newCode
+			res.Stage = StageGaliKebutuhan
+			res.ReplyText = reply
+			res.Intent = "stage2_repeat_single_matched"
+			return res, nil
+		}
+
+		if !ok || isNonOrderConfusionOrComplaint(trimmed) {
+			if strings.TrimSpace(inboundMsgID) != "" {
+				_, _ = s.pool.Exec(ctx, `DELETE FROM agent_inbound_events WHERE gateway_account=$1 AND gateway_message_id=$2`, deviceID, inboundMsgID)
+			}
+			return res, nil
+		}
+
+		// Create Stage 1 draft order bound strictly to brand_id + conversation_id + customer_id
+		newOrderID := uuid.New()
+		var seq int64
+		_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) + 1 FROM orders WHERE brand_id = $1`, brandID).Scan(&seq)
+		newCode := fmt.Sprintf("ORD-%d-%03d-%s", time.Now().Year(), seq, strings.ToUpper(newOrderID.String()[:3]))
+		rawFCBytes, _ := json.Marshal(rawSvcFC)
+		fc := s.resolveServiceFormConfig(ctx, brandID, matchedSvcID, rawFCBytes)
+
+		initialStage := StageSapaanAwal
+		fallback := fmt.Sprintf("Boleh, Kak. Kami bisa bantu untuk %s. Ada detail tugasnya, Kak?", strings.ToLower(svcName))
+		stageCtx := map[string]any{
+			"stage":             initialStage,
+			"action":            "greeting_service_detected",
+			"service_name":      svcName,
+			"forbid_dp_or_qris": true,
+			"instruction":       "Tanggapi jenis layanan dan tanyakan detail tugas yang belum disampaikan. Jangan mengirim formulir pada sapaan pertama.",
+		}
+		initialQType := "offer_form"
+		var reply string
+		if isOrderIntent(trimmed) {
+			initialStage = StageMenungguForm
+			initialQType = "await_form"
+			reply = "Siap, Kak 😊 Silakan isi form pemesanan berikut ya:\n\n" + strings.TrimSpace(fc.FormText)
+		} else {
+			if strings.Contains(strings.ToLower(trimmed), "assalamualaikum") {
+				fallback = fmt.Sprintf("Waalaikumsalam, Kak. Kami bisa bantu untuk %s. Mau langsung kami kirim form pemesanannya, Kak?", strings.ToLower(svcName))
+			}
+			reply = s1Reply(stageCtx, fallback)
+		}
+
+		cNum, _ := allocateClientOrderNumberPool(ctx, s.pool, brandID, custID)
+		var cNumPtr *int
+		if cNum > 0 {
+			cn := cNum
+			cNumPtr = &cn
+		}
+		_, insErr := s.pool.Exec(ctx, `
+			INSERT INTO orders (
+				id, brand_id, conversation_id, order_code, customer_id, service_id, title, status, payment_status,
+				total_amount, discount_amount, net_amount, dp_percent, dp_amount, paid_amount, remaining_amount,
+				latest_source, agent_stage, last_question_type, client_order_number
+			) VALUES (
+				$1,$2,$3,$4,$5,$6,$7,'draft','unpaid',
+				$8,0,$8,0,0,0,$8,
+				'whatsapp',$9,$10,$11
+			)
+		`, newOrderID, brandID, convID, newCode, custID, matchedSvcID, svcName, svcPrice, initialStage, initialQType, cNumPtr)
+		if insErr != nil {
+			return res, insErr
+		}
+		_, _ = s.pool.Exec(ctx, `UPDATE conversations SET active_order_id = $2, updated_at = NOW() WHERE id = $1`, convID, newOrderID)
+		if initialStage == StageMenungguForm {
+			_, reply, _ = s.sendOutboundStageForm(ctx, brandID, convID, deviceID, waJID, fc, autoSend)
+		} else if autoSend {
+			_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+		}
+		markEvent(newOrderID, "stage1_created_"+initialStage)
+		res.Handled = true
+		res.OrderID = newOrderID
+		res.OrderCode = newCode
+		res.Stage = initialStage
+		res.ReplyText = reply
+		res.Intent = "stage1_" + strings.ToLower(initialStage)
+		return res, nil
+	}
+
+	// Load service form config & brand payment_settings
+	var rawFC []byte
+	var svcName = orderTitle
+	if svcID != nil {
+		_ = s.pool.QueryRow(ctx, `SELECT name, form_config FROM services WHERE id = $1`, *svcID).Scan(&svcName, &rawFC)
+	}
+	var resolvedSvcID uuid.UUID
+	if svcID != nil {
+		resolvedSvcID = *svcID
+	}
+	fc := s.resolveServiceFormConfig(ctx, brandID, resolvedSvcID, rawFC)
+	var brandPaySettings json.RawMessage
+	_ = s.pool.QueryRow(ctx, `SELECT payment_settings FROM brands WHERE id = $1`, brandID).Scan(&brandPaySettings)
+
+	formData := make(map[string]string)
+	_ = json.Unmarshal(rawFormData, &formData)
+	missing := make([]string, 0)
+	_ = json.Unmarshal(rawMissing, &missing)
+	openQs := make([]StageOpenQuestion, 0)
+	_ = json.Unmarshal(rawOpenQs, &openQs)
+	notes := make([]StageBriefNote, 0)
+	_ = json.Unmarshal(rawNotes, &notes)
+
+	res.Handled = true
+	res.OrderID = orderID
+	res.OrderCode = orderCode
+
+	// Helper to update order inside transaction + sync brief
+	saveState := func(nextStage, nextQType, nextQKey, nextSummary string, nextSumVer int, nextConfirmed *int, syncBrief bool) error {
+		tx, terr := s.pool.Begin(ctx)
+		if terr != nil {
+			return terr
+		}
+		defer tx.Rollback(ctx)
+		fdB, _ := json.Marshal(formData)
+		msB, _ := json.Marshal(missing)
+		oqB, _ := json.Marshal(openQs)
+		ntB, _ := json.Marshal(notes)
+		_, uerr := tx.Exec(ctx, `
+			UPDATE orders
+			SET agent_stage = $2, form_data = $3, missing_fields = $4, open_questions = $5, brief_notes = $6,
+			    last_question_type = $7, last_question_key = $8, summary_text = $9, summary_version = $10,
+			    client_confirmed_summary_version = $11, updated_at = NOW()
+			WHERE id = $1
+		`, orderID, nextStage, fdB, msB, oqB, ntB, nextQType, nextQKey, nextSummary, nextSumVer, nextConfirmed)
+		if uerr != nil {
+			return uerr
+		}
+		if syncBrief {
+			if berr := s.syncOrderBriefTx(ctx, tx, orderID, svcName, formData, notes, openQs, nextSummary, inboundMsgID); berr != nil {
+				return berr
+			}
+		}
+		return tx.Commit(ctx)
+	}
+
+	// Store attachment (if present) linked strictly to this order
+	var savedAssetID uuid.UUID
+	var savedAssetName string
+	if att != nil {
+		kind := "customer_input"
+		workerVisible := true
+		if orderStage == StageMenungguBayarDP || orderStage == StageMenungguVerifikasiOwner {
+			kind = "payment_proof"
+			workerVisible = false
+		}
+		if aid, fname, aerr := s.persistInboundAsset(ctx, orderID, att, workerVisible, kind); aerr == nil {
+			savedAssetID = aid
+			savedAssetName = fname
+		}
+	}
+
+	// Flexible Service Switching before DP stage: if client explicitly changes service (e.g. "jadinya joki makalah aja kak")
+	if (orderStage == StageSapaanAwal || orderStage == StageMenungguForm || orderStage == StageValidasiForm) && isExplicitServiceSwitch(trimmed) {
+		if newSvcID, _, newSvcName, newSvcPrice, newRawFC, matched := s.matchBrandServiceForMessage(ctx, brandID, trimmed); matched && newSvcID != resolvedSvcID {
+			resolvedSvcID = newSvcID
+			svcName = newSvcName
+			netAmt = newSvcPrice
+			fc = newRawFC
+			formData = map[string]string{}
+			missing = []string{}
+			openQs = []StageOpenQuestion{}
+			notes = []StageBriefNote{}
+			summaryText = ""
+			summaryVer = 0
+			confirmedVer = nil
+			_, _ = s.pool.Exec(ctx, `
+				UPDATE orders
+				SET service_id = $2, title = $3, total_amount = $4, net_amount = $4, remaining_amount = $4,
+				    agent_stage = $5, form_data = '{}'::jsonb, missing_fields = '[]'::jsonb, open_questions = '[]'::jsonb,
+				    brief_notes = '[]'::jsonb, summary_text = '', summary_version = 0, client_confirmed_summary_version = NULL,
+				    last_question_type = 'offer_form', last_question_key = '', updated_at = NOW()
+				WHERE id = $1
+			`, orderID, newSvcID, newSvcName, newSvcPrice, StageSapaanAwal)
+			fallback := fmt.Sprintf("Siap, Kak! Kita ganti ke %s ya (mulai %s). Mau langsung aku kirim form ordernya atau mau diskusi detailnya dulu, Kak?", newSvcName, formatRupiahID(newSvcPrice))
+			reply := s1Reply(map[string]any{
+				"stage":             StageSapaanAwal,
+				"action":            "service_switched",
+				"service_name":      newSvcName,
+				"base_price_str":    formatRupiahID(newSvcPrice),
+				"forbid_dp_or_qris": true,
+				"instruction":       "Klien mengganti layanan ke service_name. Sambut perubahan dengan luwes, sebutkan harga mulai layanan baru, dan tawarkan mau kirim form atau bahas detail dulu. Jangan membahas layanan lama lagi.",
+			}, fallback)
+			if autoSend {
+				_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+			}
+			markEvent(orderID, "stage1_service_switched")
+			res.Stage = StageSapaanAwal
+			res.ReplyText = reply
+			res.Intent = "stage1_service_switched"
+			return res, nil
+		}
+	}
+
+	// Live conversational DP sync: if the previous outbound AI message already offered DP
+	// (even while DB agent_stage lagged in VALIDASI_FORM/MENUNGGU_FORM/GALI_KEBUTUHAN because client answered conversationally),
+	// and client replies affirmatively ("boleh kak", "oke", "ya", "lanjut", etc.),
+	// validate a rounded 20–30% DP amount via backend rules and transition cleanly into StageMenungguSetujuDP so QRIS is sent immediately!
+	if (orderStage == StageSapaanAwal || orderStage == StageMenungguForm || orderStage == StageValidasiForm || orderStage == StageGaliKebutuhan) &&
+		(isDPApprovalAnswer(trimmed) || isShortAffirmative(trimmed)) &&
+		!strings.Contains(trimmed, "?") {
+		var prevOutbound string
+		_ = s.pool.QueryRow(ctx, `
+			SELECT COALESCE(body, '') FROM messages
+			WHERE conversation_id = $1 AND direction = 'outbound'
+			ORDER BY sent_at DESC LIMIT 1
+		`, convID).Scan(&prevOutbound)
+		prevLower := strings.ToLower(prevOutbound)
+		prevOfferedDP := lastQType == "confirm_dp" || (strings.Contains(prevLower, "dp") && (strings.Contains(prevLower, "lanjut dp") || strings.Contains(prevLower, "mau dp") || strings.Contains(prevLower, "ok dp") || strings.Contains(prevLower, "rp")))
+		if prevOfferedDP && dpQRISSentAt == nil {
+			// Guard against stale DB service/price: if the AI's preceding summary explicitly names
+			// a different active catalog service, synchronize the order before calculating DP!
+			if sm := summaryServiceRe.FindStringSubmatch(prevOutbound); len(sm) >= 2 {
+				extractedSvc := strings.TrimSpace(sm[1])
+				if sumSvcID, _, sumSvcName, sumSvcPrice, _, matched := s.matchBrandServiceForMessage(ctx, brandID, extractedSvc); matched && sumSvcID != resolvedSvcID {
+					resolvedSvcID = sumSvcID
+					svcName = sumSvcName
+					netAmt = sumSvcPrice
+					_, _ = s.pool.Exec(ctx, `
+						UPDATE orders
+						SET service_id = $2, title = $3, total_amount = $4, net_amount = $4,
+						    remaining_amount = GREATEST($4 - paid_amount, 0), updated_at = NOW()
+						WHERE id = $1
+					`, orderID, sumSvcID, sumSvcName, sumSvcPrice)
+				}
+			}
+			dpAmt, dpPct, needsOwner, _ := selectDPAmountInRange(netAmt, brandPaySettings)
+			if !needsOwner && dpAmt > 0 {
+				if _, uerr := s.pool.Exec(ctx, `
+					UPDATE orders
+					SET agent_stage = $2, status = 'awaiting_initial_payment',
+					    dp_percent = $3, dp_amount = $4, dp_offered_amount = $4,
+					    dp_offered_at = COALESCE(dp_offered_at, NOW()),
+					    last_question_type = 'confirm_dp', updated_at = NOW()
+					WHERE id = $1
+				`, orderID, StageMenungguSetujuDP, dpPct, dpAmt); uerr == nil {
+					orderStage = StageMenungguSetujuDP
+					dpOfferedAmt = &dpAmt
+					lastQType = "confirm_dp"
+				}
+			}
+		}
+	}
+
+	// --- STAGE MACHINE ---
+	switch orderStage {
+	case StageSapaanAwal:
+		// If client sent form content directly or explicitly wants to order
+		merged, parsedAny := parseFormSubmission(trimmed, formData, fc, att != nil, savedAssetName)
+		if parsedAny {
+			formData = merged
+			missing = validateRequiredFields(formData, fc)
+			if len(missing) > 0 {
+				fallback := formatMissingFieldsPrompt(formData, missing, fc)
+				reply := s1Reply(map[string]any{
+					"stage":             StageValidasiForm,
+					"action":            "ask_missing_fields",
+					"service_name":      svcName,
+					"present_data":      formData,
+					"missing_fields":    missing,
+					"forbid_dp_or_qris": true,
+					"instruction":       "Sebutkan data yang sudah ada secara singkat dan minta HANYA missing_fields secara natural & ramah. Jangan tawarkan DP.",
+				}, fallback)
+				_ = saveState(StageValidasiForm, "form_missing", strings.Join(missingLabelsToKeys(missing, fc), ","), summaryText, summaryVer, nil, false)
+				if autoSend {
+					_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+				}
+				markEvent(orderID, "stage1_form_missing")
+				res.Stage = StageValidasiForm
+				res.ReplyText = reply
+				return res, nil
+			}
+			// Form complete immediately -> enter GALI_KEBUTUHAN (do NOT offer DP!)
+			orderStage = StageGaliKebutuhan
+			goto galiKebutuhan
+		}
+		prevOfferedForm := false
+		if lastQType == "" && isShortAffirmative(trimmed) {
+			var prevOut string
+			_ = s.pool.QueryRow(ctx, `
+				SELECT COALESCE(body, '') FROM messages
+				WHERE conversation_id = $1 AND direction = 'outbound'
+				ORDER BY sent_at DESC LIMIT 1
+			`, convID).Scan(&prevOut)
+			if strings.Contains(strings.ToLower(prevOut), "form") {
+				prevOfferedForm = true
+			}
+		}
+		if isOrderIntent(trimmed) || (isShortAffirmative(trimmed) && (lastQType == "offer_form" || prevOfferedForm)) {
+			_, caption, _ := s.sendOutboundStageForm(ctx, brandID, convID, deviceID, waJID, fc, autoSend)
+			_ = saveState(StageMenungguForm, "await_form", "", summaryText, summaryVer, nil, false)
+			markEvent(orderID, "stage1_form_sent")
+			res.Stage = StageMenungguForm
+			res.ReplyText = caption
+			res.Intent = "stage1_form_sent"
+			return res, nil
+		}
+		// Still asking questions -> answer briefly & ask if ready to fill form
+		fallback := fmt.Sprintf("Boleh, Kak. Untuk %s, harganya mulai %s. Kalau cocok, mau lanjut isi formnya, Kak?", strings.ToLower(svcName), formatRupiahID(netAmt))
+		reply := s1Reply(map[string]any{
+			"stage":             StageSapaanAwal,
+			"action":            "answer_info_offer_form",
+			"service_name":      svcName,
+			"base_price_str":    formatRupiahID(netAmt),
+			"forbid_dp_or_qris": true,
+			"instruction":       "Jawab pertanyaan klien secara luwes sesuai katalog, riwayat chat, & KB brand ini (jangan mengulang balasan sebelumnya). Kalau klien tampak minat, tawarkan apakah mau lanjut isi form.",
+		}, fallback)
+		_ = saveState(StageSapaanAwal, "offer_form", "", summaryText, summaryVer, nil, false)
+		if autoSend {
+			_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+		}
+		markEvent(orderID, "stage1_info_reply")
+		res.Stage = StageSapaanAwal
+		res.ReplyText = reply
+		return res, nil
+
+	case StageMenungguForm, StageValidasiForm:
+		// If client sends just a greeting/ping ("Hallo kak", "Kak", "P"), reply warmly & flexibly instead of robotically dumping missing fields.
+		if isSimpleGreetingOrPing(trimmed) {
+			fallback := fmt.Sprintf("Halo, Kak! Ada yang mau ditanyakan dulu atau butuh bantuan untuk order %s-nya, Kak?", svcName)
+			reply := s1Reply(map[string]any{
+				"stage":             orderStage,
+				"action":            "flexible_greeting_checkin",
+				"service_name":      svcName,
+				"present_data":      formData,
+				"missing_fields":    missing,
+				"forbid_dp_or_qris": true,
+				"instruction":       "Klien hanya menyapa/memanggil ('halo kak', 'kak', dll.). Balas dengan sapaan hangat & santai, tanyakan ada yang bisa dibantu — jangan langsung menodong daftar field form yang kurang kecuali sangat halus.",
+			}, fallback)
+			if autoSend {
+				_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+			}
+			markEvent(orderID, "stage1_greeting_checkin")
+			res.Stage = orderStage
+			res.ReplyText = reply
+			res.Intent = "stage1_greeting_checkin"
+			return res, nil
+		}
+		merged, _ := parseFormSubmission(trimmed, formData, fc, att != nil, savedAssetName)
+		formData = merged
+		missing = validateRequiredFields(formData, fc)
+		if len(missing) > 0 {
+			fallback := formatMissingFieldsPrompt(formData, missing, fc)
+			reply := s1Reply(map[string]any{
+				"stage":             StageValidasiForm,
+				"action":            "ask_missing_fields",
+				"service_name":      svcName,
+				"present_data":      formData,
+				"missing_fields":    missing,
+				"forbid_dp_or_qris": true,
+				"instruction":       "Tanggapi pesan klien secara natural sesuai riwayat chat. Sebutkan data yang sudah ada secara singkat dan minta HANYA missing_fields bila relevan. Jangan kaku dan jangan tawarkan DP.",
+			}, fallback)
+			_ = saveState(StageValidasiForm, "form_missing", strings.Join(missingLabelsToKeys(missing, fc), ","), summaryText, summaryVer, nil, false)
+			if autoSend {
+				_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+			}
+			markEvent(orderID, "stage1_form_missing")
+			res.Stage = StageValidasiForm
+			res.ReplyText = reply
+			return res, nil
+		}
+		// All required fields complete -> MUST enter GALI_KEBUTUHAN (NEVER offer DP here!)
+		orderStage = StageGaliKebutuhan
+		goto galiKebutuhan
+
+	case StageGaliKebutuhan:
+		goto galiKebutuhan
+
+	case StageMenungguSetujuDP:
+		// If client adds a new requirement/change before agreeing to DP -> invalidate confirmation & go back to GALI_KEBUTUHAN!
+		if !isDPApprovalAnswer(trimmed) && isSubstantiveNewRequirement(trimmed) && !strings.Contains(trimmed, "?") {
+			notes = append(notes, StageBriefNote{
+				Text:           trimmed,
+				SourceMsgID:    inboundMsgID,
+				AttachmentID:   uuidOrEmpty(savedAssetID),
+				AttachmentName: savedAssetName,
+				Scope:          trimmed,
+				CreatedAt:      time.Now().UTC().Format(time.RFC3339),
+			})
+			newVer := summaryVer + 1
+			newSum := buildStageSummary(svcName, formData, notes, fc)
+			fallback := fmt.Sprintf("Siap, Kak. Perubahan/tambahannya sudah kami catat ya. Jadi ringkasan terbaru: %s. Ada tambahan lain, Kak?", newSum)
+			reply := s1Reply(map[string]any{
+				"stage":             StageGaliKebutuhan,
+				"action":            "requirement_changed_resummarize",
+				"summary_text":      newSum,
+				"forbid_dp_or_qris": true,
+				"instruction":       "Konfirmasi perubahan/tambahan baru, rangkum summary_text terbaru, dan tanyakan apakah ada tambahan lain. Jangan tawarkan DP dulu.",
+			}, fallback)
+			// Reset DP offer metadata so updated brief must be re-confirmed before any new DP offer!
+			_, _ = s.pool.Exec(ctx, `UPDATE orders SET dp_offered_at=NULL, dp_offered_amount=NULL, dp_offer_event_id='', status='draft' WHERE id=$1`, orderID)
+			_ = saveState(StageGaliKebutuhan, "confirm_summary", "summary", newSum, newVer, nil, true)
+			if autoSend {
+				_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+			}
+			markEvent(orderID, "stage1_requirement_changed_reset_dp")
+			res.Stage = StageGaliKebutuhan
+			res.ReplyText = reply
+			return res, nil
+		}
+		if strings.Contains(trimmed, "?") {
+			dpLabel := "sesuai nominal yang disepakati"
+			if dpOfferedAmt != nil && *dpOfferedAmt > 0 {
+				dpLabel = formatRupiahID(*dpOfferedAmt)
+			}
+			fallback := fmt.Sprintf("Benar, Kak. Untuk pesanan ini DP-nya %s, dan sisanya dibayar setelah tugasnya selesai. Kalau oke, kami kirimkan QRIS-nya ya, Kak?", dpLabel)
+			reply := s1Reply(map[string]any{
+				"stage":               StageMenungguSetujuDP,
+				"action":              "answer_dp_question",
+				"exact_dp_amount_str": dpLabel,
+				"instruction":         "Jawab pertanyaan klien terkait DP dengan exact_dp_amount_str dan jelaskan sisa dibayar setelah selesai. Jangan kirim QRIS dulu.",
+			}, fallback)
+			if autoSend {
+				_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+			}
+			markEvent(orderID, "stage1_dp_question")
+			res.Stage = StageMenungguSetujuDP
+			res.ReplyText = reply
+			return res, nil
+		}
+		if !isDPApprovalAnswer(trimmed) {
+			reply := "Oke, Kak. Kalau nominal DP-nya sudah cocok, kabari kami ya biar langsung kami kirimkan QRIS-nya."
+			if autoSend {
+				_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+			}
+			markEvent(orderID, "stage1_dp_wait_approval")
+			res.Stage = StageMenungguSetujuDP
+			res.ReplyText = reply
+			return res, nil
+		}
+
+		// Client APPROVED DP -> lock order atomically, create/reuse DP invoice, verify nominal, send Dynamic QRIS once!
+		tx, terr := s.pool.Begin(ctx)
+		if terr != nil {
+			return res, terr
+		}
+		var lockedStage string
+		var lockedDPAmt *int64
+		var lockedQRISSentAt *time.Time
+		if qerr := tx.QueryRow(ctx, `
+			SELECT agent_stage, dp_offered_amount, dp_qris_sent_at
+			FROM orders WHERE id = $1 FOR UPDATE
+		`, orderID).Scan(&lockedStage, &lockedDPAmt, &lockedQRISSentAt); qerr != nil {
+			_ = tx.Rollback(ctx)
+			return res, qerr
+		}
+		if lockedStage != StageMenungguSetujuDP || lockedDPAmt == nil || *lockedDPAmt <= 0 || lockedQRISSentAt != nil {
+			_ = tx.Rollback(ctx)
+			res.Stage = lockedStage
+			markEvent(orderID, "stage1_qris_already_sent_or_invalid")
+			return res, nil
+		}
+		dpAmt := *lockedDPAmt
+		var invID uuid.UUID
+		var invCode string
+		if ierr := tx.QueryRow(ctx, `
+			SELECT id, invoice_code FROM invoices
+			WHERE order_id = $1 AND invoice_type = 'dp' AND amount = $2 AND status IN ('created','pending')
+			LIMIT 1
+		`, orderID, dpAmt).Scan(&invID, &invCode); ierr != nil {
+			invID = uuid.New()
+			invCode = fmt.Sprintf("INV-DP-%s", strings.ToUpper(invID.String()[:6]))
+			payURL := fmt.Sprintf("http://127.0.0.1:%d/pay-sim/%s", s.cfg.Port, invCode)
+			exp := time.Now().UTC().Add(24 * time.Hour)
+			if _, perr := tx.Exec(ctx, `
+				INSERT INTO invoices (id, brand_id, order_id, invoice_code, invoice_type, amount, currency, status, provider, payment_url, expires_at)
+				VALUES ($1,$2,$3,$4,'dp',$5,'IDR','pending',$6,$7,$8)
+			`, invID, brandID, orderID, invCode, dpAmt, "qris_manual_acc", payURL, exp); perr != nil {
+				_ = tx.Rollback(ctx)
+				return res, perr
+			}
+		}
+		// Mark QRIS sending atomically so duplicate events cannot emit 2 QRIS cards.
+		now := time.Now().UTC()
+		_, _ = tx.Exec(ctx, `
+			UPDATE orders SET agent_stage = $2, dp_qris_sent_at = $3, updated_at = NOW() WHERE id = $1
+		`, orderID, StageMenungguBayarDP, now)
+		if cerr := tx.Commit(ctx); cerr != nil {
+			return res, cerr
+		}
+
+		qrisMsgID, qerr := s.sendOutboundStageQRIS(ctx, convID, deviceID, waJID, orderID, orderCode, invCode, brandID, dpAmt)
+		if qerr != nil {
+			// Roll back stage so owner/retry can re-send cleanly
+			_, _ = s.pool.Exec(ctx, `UPDATE orders SET agent_stage=$2, dp_qris_sent_at=NULL WHERE id=$1`, orderID, StageMenungguSetujuDP)
+			return res, qerr
+		}
+		_, _ = s.pool.Exec(ctx, `UPDATE orders SET dp_qris_message_id=$2 WHERE id=$1`, orderID, qrisMsgID)
+		markEvent(orderID, "stage1_qris_sent")
+		res.Stage = StageMenungguBayarDP
+		res.QRISSent = true
+		res.QRISAmount = dpAmt
+		res.QRISMsgID = qrisMsgID
+		res.ReplyText = fmt.Sprintf("Ini QRIS untuk DP %s, Kak. Kalau sudah bayar, kabari kami, ya.", formatRupiahID(dpAmt))
+		return res, nil
+
+	case StageMenungguBayarDP:
+		if !isPaymentReportMessage(trimmed, att != nil) {
+			reply := s1Reply(map[string]any{
+				"stage":       StageMenungguBayarDP,
+				"action":      "waiting_for_payment",
+				"instruction": "Balas secara ramah & fleksibel sesuai pesan klien (jangan kaku). Ingatkan dengan halus bahwa kami menunggu kabar/bukti transfer DP setelah pembayaran selesai. DILARANG mengonfirmasi pembayaran berhasil.",
+			}, "Baik Kak, kami tunggu kabar pembayarannya ya. Kalau sudah bayar, kabari kami saja.")
+			if autoSend {
+				_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+			}
+			markEvent(orderID, "stage1_waiting_payment")
+			res.Stage = StageMenungguBayarDP
+			res.ReplyText = reply
+			return res, nil
+		}
+
+		// Client reported payment -> NEVER mark paid! Create pending owner verification request + notify owner WA!
+		var invID uuid.UUID
+		var invCode string
+		var expectedAmt int64
+		if qerr := s.pool.QueryRow(ctx, `
+			SELECT id, invoice_code, amount FROM invoices
+			WHERE order_id = $1 AND invoice_type = 'dp' AND status IN ('created','pending')
+			ORDER BY created_at DESC LIMIT 1
+		`, orderID).Scan(&invID, &invCode, &expectedAmt); qerr != nil {
+			return res, fmt.Errorf("invoice DP tidak ditemukan untuk pesanan %s", orderCode)
+		}
+
+		gcfg := s.loadGlobalSettings(ctx)
+		ownerPhone := normalizeOwnerWAPhone(gcfg.OwnerWANumber)
+		verID := uuid.New()
+		_, _ = s.pool.Exec(ctx, `
+			INSERT INTO dp_verification_requests (
+				id, brand_id, order_id, conversation_id, invoice_id, expected_amount, payment_ref, owner_phone_snapshot, status
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pending')
+			ON CONFLICT (invoice_id) WHERE status = 'pending' DO NOTHING
+		`, verID, brandID, orderID, convID, invID, expectedAmt, savedAssetName, ownerPhone)
+
+		_, _ = s.pool.Exec(ctx, `
+			UPDATE orders SET agent_stage=$2, payment_reported_at=NOW(), updated_at=NOW() WHERE id=$1
+		`, orderID, StageMenungguVerifikasiOwner)
+
+		reply := s1Reply(map[string]any{
+			"stage":  StageMenungguVerifikasiOwner,
+			"action": "payment_reported_waiting_owner_acc",
+			"instruction": "Balas singkat dan sopan bahwa pembayaran sedang dicek tim. DILARANG mengonfirmasi pembayaran berhasil.",
+		}, "Terima kasih, Kak. Kami cek dulu pembayarannya, ya.")
+		if autoSend {
+			_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+		}
+		notifyDev, notifyMsgID, nerr := s.sendOwnerDPVerificationAlert(ctx, brandID, orderID, convID, invID, orderCode, invCode, deviceID, expectedAmt, savedAssetName)
+		if nerr != nil {
+			_, _ = s.pool.Exec(ctx, `
+				UPDATE dp_verification_requests SET status='failed', notify_device_id=$2, last_error=$3, updated_at=NOW()
+				WHERE invoice_id=$1 AND status='pending'
+			`, invID, notifyDev, nerr.Error())
+		} else {
+			_, _ = s.pool.Exec(ctx, `
+				UPDATE dp_verification_requests SET notify_device_id=$2, notify_gateway_message_id=$3, updated_at=NOW()
+				WHERE invoice_id=$1 AND status='pending'
+			`, invID, notifyDev, notifyMsgID)
+			res.OwnerNotified = true
+			res.OwnerMsgID = notifyMsgID
+		}
+		markEvent(orderID, "stage1_payment_reported_owner_notified")
+		res.Stage = StageMenungguVerifikasiOwner
+		res.ReplyText = reply
+		return res, nil
+
+	case StageMenungguVerifikasiOwner:
+		// Never confirm payment based on client messages (even if client types "ACC"!).
+		reply := s1Reply(map[string]any{
+			"stage":       StageMenungguVerifikasiOwner,
+			"action":      "still_checking_payment_with_owner",
+			"instruction": "Balas singkat dan sopan bahwa pembayaran masih dalam pengecekan tim kami dan akan segera dikabari. DILARANG mengonfirmasi pembayaran berhasil/lunas.",
+		}, "Terima kasih, Kak. Pembayaran masih dalam pengecekan tim kami ya, nanti segera kami kabari.")
+		if autoSend {
+			_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+		}
+		markEvent(orderID, "stage1_still_awaiting_owner_acc")
+		res.Stage = StageMenungguVerifikasiOwner
+		res.ReplyText = reply
+		return res, nil
+	}
+
+galiKebutuhan:
+	// Stage GALI_KEBUTUHAN: contextual brainstorming before ANY DP offer!
+	low := strings.ToLower(trimmed)
+	changedReq := false
+
+	// 1. Check if client is replying to a Stage 2 past-order disambiguation question
+	skipConflictCheck := false
+	if lastQType == "clarify_past_order" {
+		var candidates []ai.PastOrderSummary
+		if rawCand := strings.TrimSpace(formData["_past_candidates"]); rawCand != "" {
+			_ = json.Unmarshal([]byte(rawCand), &candidates)
+		}
+		chosen, matched := matchPastOrderSelection(trimmed, candidates)
+		if !matched || chosen == nil {
+			reply := "Maaf Kak, biar tidak tertukar, boleh sebutkan nomor atau kode order sebelumnya yang dimaksud?"
+			reply = sanitizeNoProfileName(reply, custName)
+			_ = saveState(StageGaliKebutuhan, "clarify_past_order", "select_past_order", summaryText, summaryVer, nil, false)
+			if autoSend {
+				_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+			}
+			markEvent(orderID, "stage2_clarify_past_order_retry")
+			res.Stage = StageGaliKebutuhan
+			res.ReplyText = reply
+			res.Intent = "stage2_clarify_past_order"
+			return res, nil
+		}
+
+		delete(formData, "_past_candidates")
+		reusable := extractReusableOrderFormat(*chosen)
+		var chosenSvcName = chosen.ServiceName
+		if chosenSvcName == "" {
+			chosenSvcName = chosen.Title
+		}
+		// Resolve CURRENT catalog price (never copy old order's price or payment status!)
+		if chosen.ServiceID != "" {
+			if parsedID, perr := uuid.Parse(chosen.ServiceID); perr == nil {
+				var pName string
+				var pBase int64
+				if s.pool.QueryRow(ctx, `SELECT name, base_price FROM services WHERE id=$1 AND brand_id=$2 AND is_active=TRUE`, parsedID, brandID).Scan(&pName, &pBase) == nil {
+					chosenSvcName = pName
+					svcName = pName
+					netAmt = pBase
+					_, _ = s.pool.Exec(ctx, `
+						UPDATE orders SET service_id=$2, title=$3, total_amount=$4, net_amount=$4, remaining_amount=$4, paid_amount=0, payment_status='unpaid', status='draft'
+						WHERE id=$1
+					`, orderID, parsedID, pName, pBase)
+				}
+			}
+		}
+		chosenLabel := chosen.OrderCode
+		if chosen.OrderID != "" {
+			if cid, perr := uuid.Parse(chosen.OrderID); perr == nil {
+				var pn int
+				if s.pool.QueryRow(ctx, `SELECT COALESCE(client_order_number, 0) FROM orders WHERE id=$1`, cid).Scan(&pn) == nil && pn > 0 {
+					chosenLabel = formatClientOrderLabel(pn, chosenSvcName, chosen.Title)
+				}
+			}
+		}
+		notes = append(notes, StageBriefNote{
+			Text:        fmt.Sprintf("Referensi order sebelumnya (%s): %s", chosen.OrderCode, reusable),
+			SourceMsgID: inboundMsgID,
+			Scope:       "referensi_order_lama",
+			CreatedAt:   time.Now().UTC().Format(time.RFC3339),
+		})
+		openQs = removeOpenQuestion(openQs, "select_past_order")
+		openQs = append(openQs, StageOpenQuestion{
+			Key:      "repeat_topic_and_changes",
+			Topic:    "Topik & ketentuan order baru",
+			Question: "Untuk kali ini topiknya apa, Kak? Ada perubahan ketentuan atau deadline?",
+			Reason:   "clarification",
+		})
+		newSum := buildStageSummary(chosenSvcName, formData, notes, fc)
+		newVer := summaryVer + 1
+		_ = saveState(StageGaliKebutuhan, "specific", "repeat_topic_and_changes", newSum, newVer, nil, true)
+		reply := fmt.Sprintf("Siap, Kak. Yang %s kemarin formatnya %s, ya? Untuk kali ini topiknya apa, Kak? Ada perubahan ketentuan atau deadline?", chosenLabel, reusable)
+		reply = formatClientSafeReply(ctx, s, reply, custName)
+		if autoSend {
+			_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+		}
+		markEvent(orderID, "stage2_past_order_selected")
+		res.Stage = StageGaliKebutuhan
+		res.ReplyText = reply
+		res.Intent = "stage2_past_order_selected"
+		return res, nil
+	}
+
+	// 1b. Check if client is replying to a specific open question or conflict clarification
+	if lastQType == "specific" || lastQType == "clarify_conflict" {
+		if isAmbiguousAnswer(trimmed) && att == nil {
+			curQ := "Boleh diperjelas sedikit maksudnya, Kak, supaya pengerjaannya sesuai?"
+			for _, q := range openQs {
+				if q.Key == lastQKey {
+					curQ = q.Question
+					break
+				}
+			}
+			reply := sanitizeNoProfileName(curQ, custName)
+			_ = saveState(StageGaliKebutuhan, lastQType, lastQKey, summaryText, summaryVer, nil, false)
+			if autoSend {
+				_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+			}
+			markEvent(orderID, "stage1_clarify_ambiguous")
+			res.Stage = StageGaliKebutuhan
+			res.ReplyText = reply
+			return res, nil
+		}
+		if lastQKey == "repeat_topic_and_changes" {
+			// New constraints for a repeat order supersede old reference rules cleanly (never mutating the old order!).
+			if merged, parsedAny := parseFormSubmission(trimmed, formData, fc, att != nil, savedAssetName); parsedAny {
+				formData = merged
+			}
+			notes = mergeRepeatOrderChanges(notes, trimmed, inboundMsgID)
+			openQs = removeOpenQuestion(openQs, "repeat_topic_and_changes")
+			changedReq = true
+			skipConflictCheck = true
+		} else if isNegativeOnlyAnswer(trimmed) && att == nil {
+			// Contextual "Tidak" resolves ONLY lastQKey — NEVER closes discovery or triggers DP!
+			notes = append(notes, StageBriefNote{
+				Text:        fmt.Sprintf("Tidak ada %s", strings.ReplaceAll(lastQKey, "_", " ")),
+				SourceMsgID: inboundMsgID,
+				CreatedAt:   time.Now().UTC().Format(time.RFC3339),
+			})
+			openQs = removeOpenQuestion(openQs, lastQKey)
+			changedReq = true
+		} else {
+			scope := trimmed
+			if strings.Contains(low, "daftar pustaka") {
+				scope = "Hanya mengikuti format daftar pustaka"
+			}
+			noteText := trimmed
+			if lastQKey == "contoh_dosen" && strings.Contains(low, "daftar pustaka") {
+				noteText = "Contoh dosen hanya berlaku untuk format daftar pustaka"
+			}
+			notes = append(notes, StageBriefNote{
+				Text:           noteText,
+				SourceMsgID:    inboundMsgID,
+				AttachmentID:   uuidOrEmpty(savedAssetID),
+				AttachmentName: savedAssetName,
+				Scope:          scope,
+				CreatedAt:      time.Now().UTC().Format(time.RFC3339),
+			})
+			openQs = removeOpenQuestion(openQs, lastQKey)
+			changedReq = true
+		}
+	} else if lastQType == "confirm_summary" {
+		// Contextual closure: ONLY when client confirms current summary without adding new constraints/conflicts!
+		if isSummaryClosureAnswer(trimmed) && att == nil && len(openQs) == 0 && len(missing) == 0 && summaryVer > 0 {
+			cVer := summaryVer
+			confirmedVer = &cVer
+			// Atomically persist confirmation & run hard gate check inside FOR UPDATE transaction!
+			if err := saveState(StageGaliKebutuhan, "confirm_summary", "summary", summaryText, summaryVer, confirmedVer, true); err != nil {
+				return res, err
+			}
+			return s.attemptAtomicDPOffer(ctx, brandID, convID, orderID, orderCode, deviceID, waJID, custName, inboundMsgID, brandPaySettings, netAmt, autoSend)
+		}
+		if isAmbiguousAnswer(trimmed) && att == nil {
+			reply := "Baik Kak, apakah sudah cukup sesuai ringkasan tadi atau masih ada tambahan lain, Kak?"
+			_ = saveState(StageGaliKebutuhan, "confirm_summary", "summary", summaryText, summaryVer, nil, false)
+			if autoSend {
+				_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+			}
+			markEvent(orderID, "stage1_summary_ambiguous")
+			res.Stage = StageGaliKebutuhan
+			res.ReplyText = reply
+			return res, nil
+		}
+		// Client added a new constraint/requirement -> invalidate old confirmation & bump summary_version!
+		if isSubstantiveNewRequirement(trimmed) || att != nil {
+			notes = append(notes, StageBriefNote{
+				Text:           trimmed,
+				SourceMsgID:    inboundMsgID,
+				AttachmentID:   uuidOrEmpty(savedAssetID),
+				AttachmentName: savedAssetName,
+				Scope:          trimmed,
+				CreatedAt:      time.Now().UTC().Format(time.RFC3339),
+			})
+			confirmedVer = nil
+			changedReq = true
+		}
+	} else if att != nil {
+		// Attachment arrived during form completion / start of brainstorming
+		notes = append(notes, StageBriefNote{
+			Text:           trimmed,
+			SourceMsgID:    inboundMsgID,
+			AttachmentID:   uuidOrEmpty(savedAssetID),
+			AttachmentName: savedAssetName,
+			Scope:          trimmed,
+			CreatedAt:      time.Now().UTC().Format(time.RFC3339),
+		})
+		changedReq = true
+	}
+
+	// 2. Detect vague references (e.g. "ikut contoh dosen") not yet clarified
+	if (strings.Contains(low, "contoh dosen") || strings.Contains(low, "ikut dosen") || strings.Contains(low, "format dosen")) &&
+		!strings.Contains(low, "daftar pustaka") &&
+		!hasOpenQuestion(openQs, "contoh_dosen") &&
+		!noteAlreadyCoversKey(notes, "contoh_dosen") {
+		openQs = append(openQs, StageOpenQuestion{
+			Key:      "contoh_dosen",
+			Topic:    "Contoh/format dosen",
+			Question: "Siap, Kak. Dari dosen ada contoh format atau panduan yang bisa dikirim, dan bagian mana saja yang wajib diikuti?",
+			Reason:   "vague_reference",
+		})
+	} else if (strings.Contains(low, "panduan dosen") || strings.Contains(low, "ketentuan dosen") || strings.Contains(low, "aturan dosen")) &&
+		!hasOpenQuestion(openQs, "panduan_dosen") &&
+		!noteAlreadyCoversKey(notes, "panduan_dosen") {
+		openQs = append(openQs, StageOpenQuestion{
+			Key:      "panduan_dosen",
+			Topic:    "Panduan dosen",
+			Question: "Ada panduan atau ketentuan khusus dari dosen yang bisa dibagikan, Kak?",
+			Reason:   "vague_reference",
+		})
+	}
+
+	// 3. Detect conflicting instructions (citation style / language) without guessing!
+	if !skipConflictCheck {
+		if newStyle := detectCitationStyle(trimmed); newStyle != "" {
+			existingStyle := detectCitationStyle(summaryText)
+			if existingStyle == "" {
+				for _, v := range formData {
+					if es := detectCitationStyle(v); es != "" {
+						existingStyle = es
+						break
+					}
+				}
+			}
+			if existingStyle != "" && existingStyle != newStyle && !hasOpenQuestion(openQs, "conflict_sitasi") {
+				openQs = append(openQs, StageOpenQuestion{
+					Key:      "conflict_sitasi",
+					Topic:    "Format sitasi",
+					Question: fmt.Sprintf("Tadi tercatat sitasi %s, lalu sekarang disebut %s. Mana yang dipakai, Kak?", existingStyle, newStyle),
+					Reason:   "conflict",
+				})
+			}
+		}
+		if newLang := detectLanguageChoice(trimmed); newLang != "" {
+			existingLang := detectLanguageChoice(formData["bahasa"] + " " + formData["bahasa_penulisan"])
+			if existingLang != "" && existingLang != newLang && !hasOpenQuestion(openQs, "conflict_bahasa") {
+				openQs = append(openQs, StageOpenQuestion{
+					Key:      "conflict_bahasa",
+					Topic:    "Bahasa penulisan",
+					Question: fmt.Sprintf("Tadi tercatat bahasa %s, lalu sekarang disebut %s. Mana yang berlaku, Kak?", existingLang, newLang),
+					Reason:   "conflict",
+				})
+			}
+		}
+	}
+
+	// Check if there is still an open question -> ask ONE relevant question per turn (NEVER offer DP!)
+	if len(openQs) > 0 {
+		nextQ := openQs[0]
+		qType := "specific"
+		if nextQ.Reason == "conflict" {
+			qType = "clarify_conflict"
+		}
+		newSum := buildStageSummary(svcName, formData, notes, fc)
+		newVer := summaryVer
+		if changedReq || newSum != summaryText {
+			newVer++
+			confirmedVer = nil
+		}
+		_ = saveState(StageGaliKebutuhan, qType, nextQ.Key, newSum, newVer, nil, true)
+		reply := s1Reply(map[string]any{
+			"stage":             StageGaliKebutuhan,
+			"action":            "ask_one_discovery_question",
+			"service_name":      svcName,
+			"open_question":     nextQ.Question,
+			"question_reason":   nextQ.Reason,
+			"forbid_dp_or_qris": true,
+			"instruction":       "Ajukan SATU pertanyaan relevan sesuai open_question untuk menggali kebutuhan/mengklarifikasi konflik. Jangan tawarkan DP.",
+		}, nextQ.Question)
+		if autoSend {
+			_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+		}
+		markEvent(orderID, "stage1_ask_"+nextQ.Key)
+		res.Stage = StageGaliKebutuhan
+		res.ReplyText = reply
+		return res, nil
+	}
+
+	// No open questions remain -> build/bump summary and ask client to confirm if anything else!
+	newSum := buildStageSummary(svcName, formData, notes, fc)
+	newVer := summaryVer
+	if newVer == 0 || changedReq || newSum != summaryText {
+		newVer++
+	}
+	// Reset confirmation whenever summary advances
+	confirmedVer = nil
+	_ = saveState(StageGaliKebutuhan, "confirm_summary", "summary", newSum, newVer, nil, true)
+
+	fallback := fmt.Sprintf("Oke, Kak. Saya rangkum ya: %s. Ada ketentuan atau tambahan lain yang perlu kami ikuti?", newSum)
+	if lastQKey == "contoh_dosen" && strings.Contains(strings.ToLower(newSum), "daftar pustaka") {
+		fallback = "Oke, Kak. Berarti contoh tadi khusus buat daftar pustaka, ya. Ada ketentuan lain yang perlu kami ikuti?"
+	}
+	reply := s1Reply(map[string]any{
+		"stage":             StageGaliKebutuhan,
+		"action":            "summarize_and_ask_confirmation",
+		"service_name":      svcName,
+		"summary_text":      newSum,
+		"forbid_dp_or_qris": true,
+		"instruction":       "Rangkum kebutuhan sesuai summary_text (hanya fakta yang ada) dan tanyakan apakah masih ada tambahan. Jangan tawarkan DP dulu.",
+	}, fallback)
+	if autoSend {
+		_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+	}
+	markEvent(orderID, "stage1_summary_sent")
+	res.Stage = StageGaliKebutuhan
+	res.ReplyText = reply
+	return res, nil
+}
+
+func (s *Server) attemptAtomicDPOffer(
+	ctx context.Context,
+	brandID, convID, orderID uuid.UUID,
+	orderCode, deviceID, waJID, custName, eventID string,
+	brandPaySettings json.RawMessage,
+	netAmt int64,
+	autoSend bool,
+) (stageTurnResult, error) {
+	res := stageTurnResult{Handled: true, OrderID: orderID, OrderCode: orderCode}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return res, err
+	}
+	defer tx.Rollback(ctx)
+
+	var (
+		stage        string
+		rawMissing   []byte
+		rawOpenQs    []byte
+		sumVer       int
+		confirmedVer *int
+		dpOfferedAt  *time.Time
+		totalAmt     int64
+	)
+	if err := tx.QueryRow(ctx, `
+		SELECT agent_stage, missing_fields, open_questions, summary_version,
+		       client_confirmed_summary_version, dp_offered_at, net_amount
+		FROM orders WHERE id = $1 FOR UPDATE
+	`, orderID).Scan(&stage, &rawMissing, &rawOpenQs, &sumVer, &confirmedVer, &dpOfferedAt, &totalAmt); err != nil {
+		return res, err
+	}
+	missing := make([]string, 0)
+	_ = json.Unmarshal(rawMissing, &missing)
+	openQs := make([]StageOpenQuestion, 0)
+	_ = json.Unmarshal(rawOpenQs, &openQs)
+
+	// Hard application gate BEFORE calling DP offer logic!
+	if !canOfferDP(stage, missing, openQs, sumVer, confirmedVer, dpOfferedAt) {
+		res.Stage = stage
+		return res, nil
+	}
+
+	if totalAmt <= 0 {
+		totalAmt = netAmt
+	}
+	dpAmt, dpPct, needsDecision, reason := selectDPAmountInRange(totalAmt, brandPaySettings)
+	if needsDecision {
+		_ = tx.Rollback(ctx)
+		s.notifyOwnersEscalation(ctx, brandID, "Keputusan Aturan DP Diperlukan",
+			fmt.Sprintf("Pesanan %s: %s", orderCode, reason), orderID.String())
+		reply := "Baik Kak, detailnya sudah lengkap. Sebentar ya, kami konfirmasi nominal DP-nya dulu ke tim kami."
+		if autoSend {
+			_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+		}
+		res.Stage = StageGaliKebutuhan
+		res.ReplyText = reply
+		res.NeedsEscalation = true
+		res.EscalationReason = "out_of_policy"
+		res.EscalationQuestion = reason
+		return res, nil
+	}
+
+	now := time.Now().UTC()
+	_, err = tx.Exec(ctx, `
+		UPDATE orders
+		SET agent_stage = $2, status = 'awaiting_initial_payment',
+		    dp_offered_amount = $3, dp_amount = $3, dp_percent = $4,
+		    dp_offered_at = $5, dp_offer_event_id = $6, updated_at = NOW()
+		WHERE id = $1 AND dp_offered_at IS NULL
+	`, orderID, StageMenungguSetujuDP, dpAmt, dpPct, now, eventID)
+	if err != nil {
+		return res, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return res, err
+	}
+	if _, liveGW := s.liveGOWA(); liveGW {
+		s.triggerOrderSummaryIfEmptyAsync(orderID)
+	}
+
+	dpStr := formatRupiahID(dpAmt)
+	fallback := fmt.Sprintf("Oke, Kak. Untuk pesanan ini DP-nya %s, ya. Sisanya dibayar setelah tugasnya selesai.", dpStr)
+	reply := s.composeStageReplyWithAI(ctx, brandID, convID, uuid.Nil, deviceID, waJID, custName, "", map[string]any{
+		"stage":               StageMenungguSetujuDP,
+		"action":              "offer_dp",
+		"exact_dp_amount_str": dpStr,
+		"instruction":         "Tawarkan DP tepat sebesar exact_dp_amount_str dan jelaskan sisa dibayar setelah tugas selesai. Jangan kirim QRIS sebelum disetujui.",
+	}, fallback)
+	if autoSend {
+		_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+	}
+	if strings.TrimSpace(eventID) != "" {
+		_, _ = s.pool.Exec(ctx, `
+			UPDATE agent_inbound_events SET order_id = $3, action_taken = 'stage1_dp_offered'
+			WHERE gateway_account = $1 AND gateway_message_id = $2
+		`, deviceID, eventID, orderID)
+	}
+	res.Stage = StageMenungguSetujuDP
+	res.ReplyText = reply
+	res.Intent = "stage1_dp_offered"
+	return res, nil
+}
+
+func uuidOrEmpty(id uuid.UUID) string {
+	if id == uuid.Nil {
+		return ""
+	}
+	return id.String()
+}
+
+// composeStageReplyWithAI routes conversational phrasing to the Brand's live /ai-training LLM agent
+// when AI mode is "live", while enforcing hard backend invariants (no profile name, no owner number,
+// required form text included, exact DP amount preserved, and no premature QRIS hallucination).
+// In simulator/test mode (non-live or missing API key), returns sanitized fallback directly.
+func (s *Server) composeStageReplyWithAI(
+	ctx context.Context,
+	brandID, convID, custID uuid.UUID,
+	deviceID, waJID, custName, userMsg string,
+	stageCtx map[string]any,
+	fallbackReply string,
+) string {
+	safeFallback := sanitizeNoProfileName(sanitizeReplyNoOwnerNumber(ctx, s, fallbackReply), custName)
+	eff := s.loadEffectiveAIConfig(ctx)
+	if !eff.GlobalEnabled || eff.Mode != "live" || strings.TrimSpace(eff.BaseURL) == "" || strings.TrimSpace(eff.APIKey) == "" {
+		return safeFallback
+	}
+
+	// Resolve Brand AI Agent configured in /ai-training:
+	// 1. Explicit device assignment in session_ai_agents
+	// 2. Brand's own active agent (ai_agents.brand_id = brandID) — prevents cross-brand leakage!
+	// 3. Fallback default agent only if neither exists
+	var agent aiAgentDTO
+	if dev := strings.TrimSpace(deviceID); dev != "" {
+		var assignedID uuid.UUID
+		if s.pool.QueryRow(ctx, `SELECT agent_id FROM session_ai_agents WHERE device_id = $1 LIMIT 1`, dev).Scan(&assignedID) == nil {
+			if a, err := s.getAIAgentByID(ctx, assignedID); err == nil && a.IsActive {
+				agent = a
+			}
+		}
+	}
+	if agent.ID == uuid.Nil && brandID != uuid.Nil {
+		var bid uuid.UUID
+		if s.pool.QueryRow(ctx, `SELECT id FROM ai_agents WHERE brand_id = $1 AND is_active = TRUE LIMIT 1`, brandID).Scan(&bid) == nil {
+			if a, err := s.getAIAgentByID(ctx, bid); err == nil && a.IsActive {
+				agent = a
+			}
+		}
+	}
+	if agent.ID == uuid.Nil {
+		agent, _ = s.resolveAgentForDevice(ctx, deviceID)
+	}
+
+	histCtx := s.loadClientHistoryContext(ctx, brandID, custID, convID)
+	recentHistory := make([]string, 0, len(histCtx.Messages))
+	for _, m := range histCtx.Messages {
+		recentHistory = append(recentHistory, fmt.Sprintf("[%s] %s: %s", m.Timestamp, m.Role, m.Body))
+	}
+	ret := s.retrieveAgentContext(ctx, agent.ID, waJID, userMsg, recentHistory)
+
+	personality := strings.TrimSpace(agent.Personality)
+	if personality == "" {
+		personality = ai.DefaultGreetingSystemPrompt
+	}
+	model := eff.Model
+	if strings.TrimSpace(agent.ModelOverride) != "" {
+		model = strings.TrimSpace(agent.ModelOverride)
+	}
+	provider := ai.NewSumoPodProvider(eff.BaseURL, eff.APIKey, model)
+
+	brandDisplayName, _ := s.loadBrandNameAndColor(ctx, brandID)
+	out, err := provider.GenerateDraft(ctx, ai.Request{
+		BrandName:          brandDisplayName,
+		CustomerName:       custName,
+		OmitProfileName:    true,
+		MessageText:        strings.TrimSpace(userMsg),
+		SkillSnips:         ret.SkillSnips,
+		KnowledgeSnips:     ret.KnowledgeSnips,
+		CustomerMemories:   ret.CustomerMemories,
+		TrainingExamples:   ret.TrainingExamples,
+		ServiceCatalog:     s.loadAIServiceCatalog(ctx, brandID),
+		RecentHistory:      recentHistory,
+		HistoryMessages:    histCtx.Messages,
+		PastOrders:         histCtx.PastOrders,
+		HistoryUnavailable: histCtx.HistoryUnavailable,
+		SystemPrompt:       personality,
+		Temperature:        agent.Temperature,
+		MaxTokens:          agent.MaxTokens,
+		StageContext:       stageCtx,
+	})
+	if err != nil || strings.TrimSpace(out.DraftReply) == "" {
+		reason := "AI gagal menghasilkan balasan (kosong/timeout)."
+		if err != nil {
+			reason = err.Error()
+		}
+		slog.Warn("stage LLM phrasing failed", "brand_id", brandID, "conv_id", convID, "err", reason)
+		if _, liveGW := s.liveGOWA(); liveGW {
+			s.escalateLiveAIIssueToOwner(ctx, brandID, convID, agent.ID, deviceID, waJID, custName, userMsg, out.ModelID, reason)
+			return ""
+		}
+		return safeFallback
+	}
+
+	// Hard backend invariants — LLM phrasing may NEVER bypass these!
+	reply := sanitizeNoProfileName(sanitizeReplyNoOwnerNumber(ctx, s, out.DraftReply), custName)
+	if formText, _ := stageCtx["must_include_form_text"].(string); strings.TrimSpace(formText) != "" {
+		firstLine := ""
+		for _, ln := range strings.Split(formText, "\n") {
+			if t := strings.TrimSpace(ln); t != "" {
+				firstLine = t
+				break
+			}
+		}
+		if firstLine != "" && !strings.Contains(strings.ToLower(reply), strings.ToLower(firstLine)) {
+			reply = strings.TrimSpace(reply) + "\n\n" + strings.TrimSpace(formText)
+		}
+	}
+	if dpStr, _ := stageCtx["exact_dp_amount_str"].(string); strings.TrimSpace(dpStr) != "" && strings.HasPrefix(dpStr, "Rp") {
+		if !strings.Contains(reply, dpStr) {
+			if _, liveGW := s.liveGOWA(); liveGW {
+				s.escalateLiveAIIssueToOwner(ctx, brandID, convID, agent.ID, deviceID, waJID, custName, userMsg, out.ModelID, "Guardrail: nominal DP pada balasan AI tidak sesuai ("+dpStr+")")
+				return ""
+			}
+			return safeFallback
+		}
+	}
+	if forbid, _ := stageCtx["forbid_dp_or_qris"].(bool); forbid {
+		rl := strings.ToLower(reply)
+		// Only hard-block premature claims that QRIS has been sent/is ready to scan.
+		// Allow intelligent conversational DP offers when the AI has gathered & confirmed details,
+		// and automatically sync the DB stage below so the client's next "boleh kak" sends real dynamic QRIS!
+		if strings.Contains(rl, "scan qris") || strings.Contains(rl, "ini qris") || strings.Contains(rl, "berikut qris") || strings.Contains(rl, "kirim qris sekarang") {
+			if _, liveGW := s.liveGOWA(); liveGW {
+				s.escalateLiveAIIssueToOwner(ctx, brandID, convID, agent.ID, deviceID, waJID, custName, userMsg, out.ModelID, "Guardrail: AI mencoba mengklaim QRIS sebelum waktunya")
+				return ""
+			}
+			return safeFallback
+		}
+	}
+
+	// Keep DB stage synchronized when live LLM legitimately offers DP after confirming details
+	if convID != uuid.Nil && (strings.Contains(strings.ToLower(out.Intent), "offer_dp") ||
+		(strings.Contains(strings.ToLower(reply), "dp") && (strings.Contains(strings.ToLower(reply), "lanjut dp") || strings.Contains(strings.ToLower(reply), "mau dp")))) {
+		var ordID uuid.UUID
+		var ordNet int64
+		var ordStage string
+		var qrisAt *time.Time
+		if qerr := s.pool.QueryRow(ctx, `
+			SELECT id, net_amount, COALESCE(agent_stage,''), dp_qris_sent_at
+			FROM orders
+			WHERE brand_id = $1 AND conversation_id = $2 AND agent_stage IS NOT NULL AND agent_stage <> $3
+			ORDER BY updated_at DESC LIMIT 1
+		`, brandID, convID, StageDiproses).Scan(&ordID, &ordNet, &ordStage, &qrisAt); qerr == nil && ordID != uuid.Nil && qrisAt == nil &&
+			(ordStage == StageSapaanAwal || ordStage == StageMenungguForm || ordStage == StageValidasiForm || ordStage == StageGaliKebutuhan) {
+			var bPay json.RawMessage
+			_ = s.pool.QueryRow(ctx, `SELECT payment_settings FROM brands WHERE id = $1`, brandID).Scan(&bPay)
+			if dpAmt, dpPct, needsOwner, _ := selectDPAmountInRange(ordNet, bPay); !needsOwner && dpAmt > 0 {
+				_, _ = s.pool.Exec(ctx, `
+					UPDATE orders
+					SET agent_stage = $2, status = 'awaiting_initial_payment',
+					    dp_percent = $3, dp_amount = $4, dp_offered_amount = $4,
+					    dp_offered_at = COALESCE(dp_offered_at, NOW()),
+					    last_question_type = 'confirm_dp', updated_at = NOW()
+					WHERE id = $1
+				`, ordID, StageMenungguSetujuDP, dpPct, dpAmt)
+				if _, liveGW := s.liveGOWA(); liveGW {
+					s.triggerOrderSummaryIfEmptyAsync(ordID)
+				}
+			}
+		}
+	}
+
+	// Record live LLM audit row for token/cost visibility
+	var agentIDPtr *uuid.UUID
+	if agent.ID != uuid.Nil {
+		aid := agent.ID
+		agentIDPtr = &aid
+	}
+	structBytes, _ := json.Marshal(out)
+	intent := strings.TrimSpace(out.Intent)
+	if intent == "" {
+		if a, ok := stageCtx["action"].(string); ok {
+			intent = a
+		}
+	}
+	_, _ = s.pool.Exec(ctx, `
+		INSERT INTO ai_runs (id, brand_id, agent_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, tokens_in, tokens_out, cost_idr, status)
+		VALUES ($1,$2,$3,$4,1,$5,'ui-training-v1',$6,$7,$8,$9,$10,$11,'sent')
+	`, uuid.New(), brandID, agentIDPtr, convID, out.ModelID, intent, reply, structBytes, out.TokensIn, out.TokensOut, out.CostIDR)
+	return reply
+}
+
+// escalateLiveAIIssueToOwner suppresses any static/fallback reply to the client on real WhatsApp,
+// records an escalated ai_runs audit row + dashboard notification, and sends an internal alert to owner_wa_number.
+func (s *Server) escalateLiveAIIssueToOwner(
+	ctx context.Context,
+	brandID, convID, agentID uuid.UUID,
+	deviceID, clientWAJID, clientName, userMsg, modelID, reason string,
+) {
+	brandName, _ := s.loadBrandNameAndColor(ctx, brandID)
+	var agentIDPtr *uuid.UUID
+	if agentID != uuid.Nil {
+		aid := agentID
+		agentIDPtr = &aid
+	}
+	_, _ = s.pool.Exec(ctx, `
+		INSERT INTO ai_runs (id, brand_id, agent_id, conversation_id, chat_version, model_id, prompt_version, intent, status, error_message)
+		VALUES ($1,$2,$3,$4,1,$5,'ui-training-v1','escalated_owner','escalated_owner',$6)
+	`, uuid.New(), brandID, agentIDPtr, convID, modelID, reason)
+
+	clientPhone := strings.Split(strings.TrimSpace(clientWAJID), "@")[0]
+	label := strings.TrimSpace(clientName)
+	if label == "" {
+		label = clientPhone
+	} else if clientPhone != "" {
+		label = fmt.Sprintf("%s (%s)", label, clientPhone)
+	}
+	preview := strings.TrimSpace(userMsg)
+	if len([]rune(preview)) > 160 {
+		preview = string([]rune(preview)[:160]) + "…"
+	}
+	title := "AI Tahan Balasan • " + brandName
+	alertBody := fmt.Sprintf("[Perlu Balas Manual — %s]\nKlien: %s\nPesan: \"%s\"\nAlasan: %s\n\nAI menahan pesan otomatis agar klien tidak menerima balasan keliru/statis. Mohon balas manual dari Ping! Inbox.", brandName, label, preview, reason)
+
+	s.notifyOwnersEscalation(ctx, brandID, title, alertBody, convID.String())
+
+	gcfg := s.loadGlobalSettings(ctx)
+	ownerPhone := normalizeOwnerWAPhone(gcfg.OwnerWANumber)
+	if ownerPhone == "" {
+		slog.Warn("cannot send WA escalation alert: owner_wa_number not set", "brand_id", brandID, "conv_id", convID)
+		return
+	}
+	ownerJID := ownerPhone + "@s.whatsapp.net"
+	dev := strings.TrimSpace(deviceID)
+	if dev == "" {
+		if devs := s.listDeviceIDsForBrand(ctx, brandID); len(devs) > 0 {
+			dev = devs[0]
+		}
+	}
+	if live, ok := s.liveGOWA(); ok {
+		dev = s.resolveLiveSendDevice(ctx, live, dev)
+		if code, raw, err := live.ProxyJSON(ctx, http.MethodPost, "/send/message", dev, map[string]any{
+			"phone":   ownerJID,
+			"message": alertBody,
+		}); err != nil || code < 200 || code >= 300 {
+			slog.Warn("failed to send live WA escalation alert to owner", "owner", ownerJID, "code", code, "err", err, "raw", string(raw))
+		}
+	} else {
+		_, _ = s.gw.SendText(ctx, gateway.SendTextRequest{To: ownerJID, Body: alertBody})
+	}
+}
+
+func isSimpleGreetingOrPing(msg string) bool {
+	s := strings.ToLower(strings.TrimSpace(msg))
+	s = strings.Trim(s, ".,!?😊🙏")
+	s = strings.TrimSpace(s)
+	if s == "" || len(s) > 28 {
+		return false
+	}
+	exact := map[string]bool{
+		"halo": true, "hallo": true, "hai": true, "hi": true, "hello": true,
+		"halo kak": true, "hallo kak": true, "hai kak": true, "hi kak": true,
+		"kak": true, "min": true, "admin": true, "p": true, "ping": true, "permisi": true,
+		"pagi": true, "siang": true, "sore": true, "malam": true,
+		"pagi kak": true, "siang kak": true, "sore kak": true, "malam kak": true,
+		"selamat pagi": true, "selamat siang": true, "selamat sore": true, "selamat malam": true,
+		"assalamualaikum": true, "assalamu'alaikum": true, "punten": true,
+	}
+	return exact[s]
+}
+
+func isShortAffirmative(msg string) bool {
+	s := strings.ToLower(strings.TrimSpace(msg))
+	s = strings.Trim(s, ".,!?😊🙏")
+	s = strings.TrimSpace(s)
+	exact := map[string]bool{
+		"boleh": true, "boleh kak": true, "mau": true, "mau kak": true,
+		"iya": true, "iya kak": true, "ya": true, "ya kak": true,
+		"ok": true, "oke": true, "oke kak": true, "ok kak": true,
+		"siap": true, "siap kak": true, "gas": true, "gas kak": true,
+		"lanjut": true, "lanjut kak": true, "yuk": true, "cocok": true,
+		"boleh banget": true, "mau dong": true, "kirim": true, "kirim kak": true,
+		"baik": true, "baik kak": true, "baik min": true, "oke siap": true,
+		"makasih": true, "makasih kak": true, "terima kasih": true, "terima kasih kak": true,
+		"oke makasih": true, "ditunggu": true, "ditunggu kak": true, "saya tunggu": true,
+		"saya tunggu ya": true, "baik saya tunggu": true, "baik kak saya tunggu": true,
+	}
+	return exact[s]
+}
+
+func isExplicitServiceSwitch(msg string) bool {
+	l := strings.ToLower(strings.TrimSpace(msg))
+	for _, kw := range []string{"jadinya", "ganti ke", "ganti ", "pindah ke", "ubah ke", "gak jadi", "ga jadi", "nggak jadi", "batal ", "aja kak", "aja deh", "saja kak"} {
+		if strings.Contains(l, kw) {
+			return true
+		}
+	}
+	return false
+}

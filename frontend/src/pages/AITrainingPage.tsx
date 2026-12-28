@@ -113,6 +113,7 @@ interface GowaSession {
   state: string;
   ai_agent_id?: string;
   ai_agent_name?: string;
+  auto_ai_enabled?: boolean;
 }
 
 interface SimTurn {
@@ -223,6 +224,7 @@ export function AITrainingPage() {
   const [simTurns, setSimTurns] = useState<SimTurn[]>([]);
   const [simSending, setSimSending] = useState(false);
   const [simSaveMem, setSimSaveMem] = useState(false);
+  const [togglingSessionId, setTogglingSessionId] = useState<string | null>(null);
 
   const selectedAgent = useMemo(
     () => agents.find((a) => a.id === selectedAgentId) || agents[0] || null,
@@ -372,6 +374,39 @@ export function AITrainingPage() {
       await loadTopLevel();
     } catch (err) {
       toast.error(err instanceof ApiError ? err.message : 'Gagal menetapkan AI Agent ke sesi.');
+    }
+  };
+
+  const handleToggleSessionAutoAI = async (session: GowaSession) => {
+    if (togglingSessionId) return;
+    const nextEnabled = !session.auto_ai_enabled;
+    setTogglingSessionId(session.id);
+    try {
+      const res = await apiFetch<{
+        device_id: string;
+        auto_ai_enabled: boolean;
+        updated_conversations: number;
+        group_chats_protected: number;
+      }>(`/api/v1/gowa/devices/${encodeURIComponent(session.id)}/auto-ai`, {
+        method: 'POST',
+        body: JSON.stringify({ enabled: nextEnabled }),
+      });
+      setSessions((prev) =>
+        prev.map((s) => (s.id === session.id ? { ...s, auto_ai_enabled: Boolean(res.auto_ai_enabled) } : s))
+      );
+      if (res.auto_ai_enabled) {
+        toast.success(
+          `Auto AI sesi "${session.display_name || session.id}" AKTIF — ${res.updated_conversations} chat personal otomatis, ${res.group_chats_protected} grup tetap nonaktif.`
+        );
+      } else {
+        toast.info(
+          `Auto AI sesi "${session.display_name || session.id}" NONAKTIF — ${res.updated_conversations} chat personal kembali ke Manual.`
+        );
+      }
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : 'Gagal mengubah Auto AI sesi.');
+    } finally {
+      setTogglingSessionId(null);
     }
   };
 
@@ -759,23 +794,46 @@ export function AITrainingPage() {
               <Smartphone className="h-3.5 w-3.5" /> Routing Sesi WhatsApp → Brand AI Agent
             </div>
             <div className="grid grid-cols-1 gap-2 md:grid-cols-2 lg:grid-cols-3">
-              {sessions.map((s) => (
-                <div key={s.id} className="flex items-center justify-between gap-2 rounded-[10px] border-2 border-ink bg-paper-muted px-3 py-2">
-                  <div className="min-w-0">
-                    <div className="truncate text-xs font-black">{s.display_name || s.id}</div>
-                    <div className="truncate text-[10px] font-bold text-ink/60">{s.id}</div>
+              {sessions.map((s) => {
+                const autoOn = Boolean(s.auto_ai_enabled);
+                const busyToggle = togglingSessionId === s.id;
+                return (
+                  <div key={s.id} className="flex flex-col gap-2 rounded-[10px] border-2 border-ink bg-paper-muted px-3 py-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-black">{s.display_name || s.id}</div>
+                        <div className="truncate text-[10px] font-bold text-ink/60">{s.id}</div>
+                      </div>
+                      <div className="w-40 shrink-0">
+                        <PopSelect
+                          value={s.ai_agent_id || agents[0]?.id || ''}
+                          onChange={(aid) => handleAssignSessionAgent(s.id, aid)}
+                          size="sm"
+                          ariaLabel={`Brand AI Agent untuk sesi ${s.display_name || s.id}`}
+                          options={agents.map((a) => ({ value: a.id, label: a.name }))}
+                        />
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 border-t border-dashed border-ink/15 pt-2">
+                      <span className="text-[10px] font-bold text-ink/65">
+                        Semua chat personal • Grup nonaktif
+                      </span>
+                      <button
+                        type="button"
+                        disabled={busyToggle}
+                        onClick={() => void handleToggleSessionAutoAI(s)}
+                        className={cn(
+                          'pop-btn inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[10px] font-black disabled:opacity-60',
+                          autoOn ? 'bg-mint text-ink hover:bg-mint-soft' : 'bg-paper text-ink hover:bg-lemon'
+                        )}
+                      >
+                        <Bot className="h-3 w-3" />
+                        {busyToggle ? 'Memproses…' : autoOn ? 'Auto AI: AKTIF' : 'Auto AI: OFF'}
+                      </button>
+                    </div>
                   </div>
-                  <div className="w-40 shrink-0">
-                    <PopSelect
-                      value={s.ai_agent_id || agents[0]?.id || ''}
-                      onChange={(aid) => handleAssignSessionAgent(s.id, aid)}
-                      size="sm"
-                      ariaLabel={`Brand AI Agent untuk sesi ${s.display_name || s.id}`}
-                      options={agents.map((a) => ({ value: a.id, label: a.name }))}
-                    />
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}
@@ -1144,10 +1202,24 @@ export function AITrainingPage() {
                   ) : (
                     examples.map((ex) => (
                       <div key={ex.id} className="rounded-[10px] border-2 border-ink bg-paper-muted p-3 text-xs">
-                        <div className="text-[10px] font-black uppercase text-ink/55">Pelanggan:</div>
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="text-[10px] font-black uppercase text-ink/55">Pelanggan:</div>
+                          {ex.source === 'inbox_correction' ? (
+                            <span className="rounded-full border border-ink bg-lilac-soft px-2 py-0.5 text-[9px] font-black text-ink">
+                              Koreksi Chat
+                            </span>
+                          ) : ex.source === 'tahap1_tahap2' ? (
+                            <span className="rounded-full border border-ink bg-mint-soft px-2 py-0.5 text-[9px] font-black text-ink">
+                              Panduan Tahap 1–2
+                            </span>
+                          ) : null}
+                        </div>
                         <div className="font-bold">{ex.user_message}</div>
                         <div className="mt-1.5 text-[10px] font-black uppercase text-success">Jawaban Ideal:</div>
                         <div className="whitespace-pre-wrap font-semibold text-ink/85">{ex.ideal_reply}</div>
+                        {ex.notes && (
+                          <div className="mt-1 text-[10px] font-semibold italic text-ink/55">{ex.notes}</div>
+                        )}
                         <div className="mt-2 flex items-center justify-end gap-1.5">
                           <button type="button" onClick={() => { setEditingEx(ex); setExUser(ex.user_message); setExReply(ex.ideal_reply); setExNotes(ex.notes || ''); setExSkillId(ex.skill_id || ''); setExModalOpen(true); }} className="pop-btn bg-lemon-soft p-1">
                             <Edit3 className="h-3 w-3" />

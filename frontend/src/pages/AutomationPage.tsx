@@ -29,7 +29,10 @@ interface AISettings {
   ai_mode: 'simulator' | 'live';
   ai_base_url: string;
   ai_model: string;
+  smart_debounce_enabled: boolean;
   debounce_seconds: number;
+  incomplete_detect_enabled: boolean;
+  incomplete_extra_seconds: number;
   ai_api_key_set: boolean;
   ai_api_key_masked: string;
 }
@@ -81,7 +84,10 @@ export function AutomationPage() {
     ai_mode: 'simulator',
     ai_base_url: 'https://ai.sumopod.com/v1',
     ai_model: 'glm-5.3-flash',
-    debounce_seconds: 5,
+    smart_debounce_enabled: true,
+    debounce_seconds: 10,
+    incomplete_detect_enabled: true,
+    incomplete_extra_seconds: 5,
     ai_api_key_set: false,
     ai_api_key_masked: '',
   });
@@ -189,7 +195,10 @@ export function AutomationPage() {
           ai_mode: settings.ai_mode,
           ai_base_url: settings.ai_base_url,
           ai_model: settings.ai_model,
-          debounce_seconds: Number(settings.debounce_seconds) || 5,
+          smart_debounce_enabled: settings.smart_debounce_enabled,
+          debounce_seconds: Number(settings.debounce_seconds) || 10,
+          incomplete_detect_enabled: settings.incomplete_detect_enabled,
+          incomplete_extra_seconds: Number(settings.incomplete_extra_seconds) || 5,
           ai_api_key: apiKeyInput.trim() || undefined,
         }),
       });
@@ -296,7 +305,7 @@ export function AutomationPage() {
             {settings.ai_api_key_set ? `API Key Tersimpan (${settings.ai_api_key_masked})` : 'API Key Belum Diisi (Simulator)'}
           </span>
         </div>
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
           <label className="block text-[11px] font-black uppercase">
             Mode AI
             <PopSelect
@@ -320,10 +329,82 @@ export function AutomationPage() {
             Model ID
             <input value={settings.ai_model} onChange={(e) => setSettings({ ...settings, ai_model: e.target.value })} className="pop-focus mt-0.5 h-9 w-full rounded-[8px] border-2 border-ink bg-paper px-2.5 text-xs font-bold" />
           </label>
-          <label className="text-[11px] font-black uppercase">
-            Jeda Debounce (detik)
-            <input type="number" min={1} max={60} value={settings.debounce_seconds} onChange={(e) => setSettings({ ...settings, debounce_seconds: Number(e.target.value) })} className="pop-focus mt-0.5 h-9 w-full rounded-[8px] border-2 border-ink bg-paper px-2.5 text-xs font-bold" />
-          </label>
+        </div>
+
+        {/* Smart Debounce AI Auto Reply */}
+        <div className="rounded-[12px] border-2 border-ink bg-mint-soft/50 p-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-black uppercase tracking-wide text-ink">Smart Debounce AI Auto Reply</div>
+              <p className="text-[11px] font-semibold text-ink/70">
+                Gabungkan pesan beruntun klien menjadi satu request AI agar lebih hemat token dan respons terasa natural. Perintah Owner (ACC/TOLAK) tetap instan.
+              </p>
+            </div>
+            <span className={cn('rounded-full border border-ink px-2.5 py-0.5 text-[10px] font-black', settings.smart_debounce_enabled ? 'bg-mint text-ink' : 'bg-paper text-ink/70')}>
+              {settings.smart_debounce_enabled
+                ? settings.incomplete_detect_enabled
+                  ? `Tunggu ${settings.debounce_seconds} dtk · +${settings.incomplete_extra_seconds} dtk jika menggantung = ${Number(settings.debounce_seconds) + Number(settings.incomplete_extra_seconds)} dtk`
+                  : `Tunggu ${settings.debounce_seconds} dtk (deteksi kalimat OFF)`
+                : 'Nonaktif — balasan instan 0 dtk'}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="text-[11px] font-black uppercase">
+              Smart Debounce
+              <button
+                type="button"
+                aria-pressed={settings.smart_debounce_enabled}
+                onClick={() => setSettings({ ...settings, smart_debounce_enabled: !settings.smart_debounce_enabled })}
+                className={cn(
+                  'mt-0.5 flex h-9 w-full items-center justify-between rounded-[8px] border-2 border-ink px-3 text-xs font-black transition-colors',
+                  settings.smart_debounce_enabled ? 'bg-mint text-ink shadow-pop-sm' : 'bg-paper text-ink/65'
+                )}
+              >
+                <span>{settings.smart_debounce_enabled ? 'AKTIF' : 'NONAKTIF'}</span>
+                <span className={cn('h-3.5 w-3.5 rounded-full border-2 border-ink', settings.smart_debounce_enabled ? 'bg-ink' : 'bg-paper')} />
+              </button>
+            </div>
+            <label className="text-[11px] font-black uppercase">
+              Waktu Tunggu Utama (detik)
+              <input
+                type="number"
+                min={1}
+                max={60}
+                disabled={!settings.smart_debounce_enabled}
+                value={settings.debounce_seconds}
+                onChange={(e) => setSettings({ ...settings, debounce_seconds: Number(e.target.value) })}
+                className="pop-focus mt-0.5 h-9 w-full rounded-[8px] border-2 border-ink bg-paper px-2.5 text-xs font-bold disabled:opacity-50"
+              />
+            </label>
+            <div className="text-[11px] font-black uppercase">
+              Deteksi Kalimat Belum Selesai
+              <button
+                type="button"
+                disabled={!settings.smart_debounce_enabled}
+                aria-pressed={settings.incomplete_detect_enabled}
+                onClick={() => setSettings({ ...settings, incomplete_detect_enabled: !settings.incomplete_detect_enabled })}
+                className={cn(
+                  'mt-0.5 flex h-9 w-full items-center justify-between rounded-[8px] border-2 border-ink px-3 text-xs font-black transition-colors disabled:opacity-50',
+                  settings.incomplete_detect_enabled && settings.smart_debounce_enabled ? 'bg-lemon text-ink shadow-pop-sm' : 'bg-paper text-ink/65'
+                )}
+              >
+                <span>{settings.incomplete_detect_enabled ? 'AKTIF' : 'NONAKTIF'}</span>
+                <span className={cn('h-3.5 w-3.5 rounded-full border-2 border-ink', settings.incomplete_detect_enabled && settings.smart_debounce_enabled ? 'bg-ink' : 'bg-paper')} />
+              </button>
+            </div>
+            <label className="text-[11px] font-black uppercase">
+              Waktu Tunggu Tambahan (detik)
+              <input
+                type="number"
+                min={1}
+                max={30}
+                disabled={!settings.smart_debounce_enabled || !settings.incomplete_detect_enabled}
+                value={settings.incomplete_extra_seconds}
+                onChange={(e) => setSettings({ ...settings, incomplete_extra_seconds: Number(e.target.value) })}
+                className="pop-focus mt-0.5 h-9 w-full rounded-[8px] border-2 border-ink bg-paper px-2.5 text-xs font-bold disabled:opacity-50"
+              />
+            </label>
+          </div>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="text-[10px] font-black uppercase text-ink/60">Preset Model GLM:</span>

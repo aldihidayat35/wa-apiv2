@@ -6,6 +6,7 @@ export interface GowaWSEvent {
   device_id?: string;
   chat_jid?: string;
   message_id?: string;
+  auto_ai_enabled?: boolean;
   ts: number;
 }
 

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"strings"
 	"time"
 
@@ -77,42 +76,24 @@ func (s *Server) loadAIPublishedKnowledge(ctx context.Context) []string {
 	return out
 }
 
-func (s *Server) scheduleInboundAI(convID uuid.UUID, deviceID, chatJID string) {
-	if convID == uuid.Nil || strings.HasSuffix(chatJID, "@g.us") {
-		return
-	}
-	eff := s.loadEffectiveAIConfig(context.Background())
-	if !eff.GlobalEnabled {
-		return
-	}
-	delay := time.Duration(eff.DebounceSec) * time.Second
-	if delay < time.Second {
-		delay = time.Second
+func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debouncedBatch) error {
+	convID := batch.ConvID
+	deviceID := batch.DeviceID
+	combinedInbound := strings.TrimSpace(batch.CombinedBody)
+	if combinedInbound == "" {
+		return nil
 	}
 
-	s.aiDebounceMu.Lock()
-	if s.aiDebounceTimers == nil {
-		s.aiDebounceTimers = make(map[uuid.UUID]*time.Timer)
+	isSuperseded := func() bool {
+		return ctx.Err() != nil || s.hasNewerPendingDebounce(ctx, batch.BufferKey, batch.BatchID)
 	}
-	if prev, ok := s.aiDebounceTimers[convID]; ok {
-		prev.Stop()
+	if isSuperseded() {
+		return context.Canceled
 	}
-	s.aiDebounceTimers[convID] = time.AfterFunc(delay, func() {
-		s.aiDebounceMu.Lock()
-		delete(s.aiDebounceTimers, convID)
-		s.aiDebounceMu.Unlock()
-		s.runInboundAutoAI(convID, deviceID, chatJID)
-	})
-	s.aiDebounceMu.Unlock()
-}
-
-func (s *Server) runInboundAutoAI(convID uuid.UUID, deviceID, chatJID string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
-	defer cancel()
 
 	eff := s.loadEffectiveAIConfig(ctx)
 	if !eff.GlobalEnabled {
-		return
+		return nil
 	}
 
 	var custID uuid.UUID
@@ -125,78 +106,28 @@ func (s *Server) runInboundAutoAI(convID uuid.UUID, deviceID, chatJID string) {
 		WHERE cv.id = $1
 	`, convID).Scan(&custID, &custName, &waJID, &aiMode, &chatVersion)
 	if err != nil {
-		return
+		return err
 	}
 	if strings.HasSuffix(waJID, "@g.us") || (aiMode != "auto" && aiMode != "copilot") {
-		return
+		return nil
 	}
 
-	// Fetch last 8 messages (newest first) to combine consecutive inbound bursts & check owner takeover.
-	mrows, err := s.pool.Query(ctx, `
-		SELECT direction, body FROM messages
-		WHERE conversation_id = $1
-		ORDER BY sent_at DESC
-		LIMIT 8
-	`, convID)
-	if err != nil {
-		return
-	}
-	type msgPair struct {
-		dir  string
-		body string
-	}
-	recent := make([]msgPair, 0, 8)
-	for mrows.Next() {
-		var dir, body string
-		if mrows.Scan(&dir, &body) == nil {
-			recent = append(recent, msgPair{dir: dir, body: strings.TrimSpace(body)})
+	// Build exclusion set so buffered batch messages are NEVER duplicated inside history_messages / recent_history.
+	excludeGWIDs := make(map[string]bool, len(batch.Messages))
+	for _, m := range batch.Messages {
+		if id := strings.TrimSpace(m.GatewayMessageID); id != "" {
+			excludeGWIDs[id] = true
 		}
-	}
-	mrows.Close()
-	if len(recent) == 0 || recent[0].dir != "inbound" {
-		return
 	}
 
-	// Collect consecutive trailing inbound messages (reverse to chronological order).
-	burst := make([]string, 0, len(recent))
-	histIdx := 0
-	for i, m := range recent {
-		if m.dir == "inbound" {
-			if m.body != "" {
-				burst = append(burst, m.body)
-			}
-			histIdx = i + 1
-		} else {
-			break
-		}
-	}
-	if len(burst) == 0 {
-		return
-	}
-	for i, j := 0, len(burst)-1; i < j; i, j = i+1, j-1 {
-		burst[i], burst[j] = burst[j], burst[i]
-	}
-	combinedInbound := strings.Join(burst, "\n")
-
-	history := make([]string, 0, len(recent)-histIdx)
-	for i := len(recent) - 1; i >= histIdx; i-- {
-		if recent[i].body == "" {
-			continue
-		}
-		prefix := "Pelanggan: "
-		if recent[i].dir == "outbound" {
-			prefix = "Admin: "
-		}
-		history = append(history, prefix+recent[i].body)
-	}
-
-	// Customer-scoped active order codes (never leak across customers).
+	// Customer-scoped active order codes strictly within this brand (never leak across customers/brands).
+	convBrandID, _ := s.resolveBrandForDevice(ctx, deviceID)
 	codes := make([]string, 0)
 	if orows, oerr := s.pool.Query(ctx, `
 		SELECT order_code FROM orders
-		WHERE customer_id = $1 AND status IN ('draft','awaiting_initial_payment','active')
+		WHERE brand_id = $1 AND customer_id = $2 AND status IN ('draft','awaiting_initial_payment','active')
 		ORDER BY created_at DESC
-	`, custID); oerr == nil {
+	`, convBrandID, custID); oerr == nil {
 		for orows.Next() {
 			var c string
 			if orows.Scan(&c) == nil {
@@ -206,13 +137,230 @@ func (s *Server) runInboundAutoAI(convID uuid.UUID, deviceID, chatJID string) {
 		orows.Close()
 	}
 
-	// Resolve Brand AI Agent mapped to this WhatsApp session & run Smart Retrieval
-	convBrandID, _ := s.resolveBrandForDevice(ctx, deviceID)
+	lastInboundMsgID := strings.TrimSpace(batch.LastGatewayMsgID)
+	if lastInboundMsgID == "" {
+		_ = s.pool.QueryRow(ctx, `
+			SELECT COALESCE(gateway_message_id, '') FROM messages
+			WHERE conversation_id = $1 AND direction = 'inbound'
+			ORDER BY sent_at DESC LIMIT 1
+		`, convID).Scan(&lastInboundMsgID)
+	}
+
+	if isSuperseded() {
+		return context.Canceled
+	}
+
+	// Post-delivery revision flow: quota explanation -> forward details to Owner WA (ACC / TOLAK) -> auto-record on ACC.
+	if revRes, revHandled := s.tryHandleClientRevisionTurn(ctx, convBrandID, convID, custID, deviceID, waJID, custName, combinedInbound, aiMode == "auto"); revHandled {
+		if aiMode == "copilot" && strings.TrimSpace(revRes.ReplyText) != "" {
+			runID := uuid.New()
+			rOut := ai.StructuredResponse{
+				Intent:     revRes.Intent,
+				DraftReply: revRes.ReplyText,
+				ModelID:    "revision-engine",
+			}
+			sb, _ := json.Marshal(rOut)
+			_, _ = s.pool.Exec(ctx, `
+				INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+				VALUES ($1,$2,$3,$4,'revision-engine','revision-v1',$5,$6,$7,'drafted')
+			`, runID, convBrandID, convID, chatVersion, revRes.Intent, revRes.ReplyText, sb)
+			s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+				"event": "ai.draft", "device_id": deviceID, "chat_jid": waJID, "ai_run_id": runID,
+			}}, "owner")
+		}
+		return nil
+	}
+
+	if isSuperseded() {
+		return context.Canceled
+	}
+
+	// Settlement / addon payment report -> alert Owner WA (Pelunasan) for Reply ACC & auto-delivery of locked files.
+	if setRes, setHandled := s.tryHandleClientSettlementPaymentReport(ctx, convBrandID, convID, custID, deviceID, waJID, custName, combinedInbound, aiMode == "auto"); setHandled {
+		if aiMode == "copilot" && strings.TrimSpace(setRes.ReplyText) != "" {
+			runID := uuid.New()
+			sOut := ai.StructuredResponse{
+				Intent:     setRes.Intent,
+				DraftReply: setRes.ReplyText,
+				ModelID:    "settlement-engine",
+			}
+			sb, _ := json.Marshal(sOut)
+			_, _ = s.pool.Exec(ctx, `
+				INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+				VALUES ($1,$2,$3,$4,'settlement-engine','settlement-v1',$5,$6,$7,'drafted')
+			`, runID, convBrandID, convID, chatVersion, setRes.Intent, setRes.ReplyText, sb)
+			s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+				"event": "ai.draft", "device_id": deviceID, "chat_jid": waJID, "ai_run_id": runID,
+			}}, "owner")
+		}
+		return nil
+	}
+
+	if isSuperseded() {
+		return context.Canceled
+	}
+
+	// Stage 3 Multi-Order Management (many orders in one chat, permanent Orderan XX numbering, groups, multi-intent, clarifications).
+	if s3Res, s3Err := s.tryHandleStage3MultiOrderTurn(ctx, convBrandID, convID, custID, deviceID, waJID, custName, batch, aiMode == "auto"); s3Err != nil {
+		if ctx.Err() == context.Canceled {
+			return context.Canceled
+		}
+		slog.Warn("stage3 multi-order failed", "conv_id", convID, "err", s3Err)
+	} else if s3Res.Handled {
+		if aiMode == "copilot" && strings.TrimSpace(s3Res.ReplyText) != "" {
+			runID := uuid.New()
+			s3Out := ai.StructuredResponse{
+				Intent:     s3Res.Intent,
+				DraftReply: s3Res.ReplyText,
+				ModelID:    "stage3-engine",
+			}
+			sb, _ := json.Marshal(s3Out)
+			_, _ = s.pool.Exec(ctx, `
+				INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+				VALUES ($1,$2,$3,$4,'stage3-engine','stage3-v1',$5,$6,$7,'drafted')
+			`, runID, convBrandID, convID, chatVersion, s3Res.Intent, s3Res.ReplyText, sb)
+			s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+				"event": "ai.draft", "device_id": deviceID, "chat_jid": waJID, "ai_run_id": runID,
+			}}, "owner")
+		}
+		return nil
+	}
+
+	if isSuperseded() {
+		return context.Canceled
+	}
+
+	// Stage 1 deterministic pipeline (Sapaan -> Form -> Gali Kebutuhan -> DP 20-30% -> QRIS -> Verifikasi Owner).
+	if s1Res, s1Err := s.runStage1Turn(ctx, convBrandID, convID, custID, deviceID, waJID, custName, lastInboundMsgID, combinedInbound, nil, aiMode == "auto"); s1Err != nil {
+		if ctx.Err() == context.Canceled {
+			return context.Canceled
+		}
+		slog.Warn("stage1 pipeline failed", "conv_id", convID, "err", s1Err)
+	} else if s1Res.Handled {
+		if aiMode == "copilot" && strings.TrimSpace(s1Res.ReplyText) != "" {
+			runID := uuid.New()
+			s1Out := ai.StructuredResponse{
+				Intent:     s1Res.Intent,
+				DraftReply: s1Res.ReplyText,
+				ModelID:    "stage1-engine",
+			}
+			sb, _ := json.Marshal(s1Out)
+			_, _ = s.pool.Exec(ctx, `
+				INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+				VALUES ($1,$2,$3,$4,'stage1-engine','stage1-v1',$5,$6,$7,'drafted')
+			`, runID, convBrandID, convID, chatVersion, s1Res.Intent, s1Res.ReplyText, sb)
+			s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+				"event": "ai.draft", "device_id": deviceID, "chat_jid": waJID, "ai_run_id": runID,
+			}}, "owner")
+		}
+		return nil
+	}
+
+	if isSuperseded() {
+		return context.Canceled
+	}
+
+	// Instant 0-token fast-path for pure order status questions (e.g. "tugasnya sudah selesai kak?").
+	// Uses the live order snapshot attached to this client's brand + phone number so AI never guesses or stalls.
+	isStatusAsk := isOrderStatusInquiry(combinedInbound)
+	isNewOrderAsk := isNewOrderInquiry(combinedInbound)
+	includeClosedAll := isStatusAsk
+	statusSnaps, fastOrderReply := s.buildClientOrderStatusContextFiltered(ctx, convBrandID, custID, includeClosedAll, isNewOrderAsk)
+	if !isStatusAsk && !isNewOrderAsk {
+		if ackReply, isAck := isTinyEmojiOrThanksAck(combinedInbound); isAck {
+			var hasDiproses bool
+			_ = s.pool.QueryRow(ctx, `
+				SELECT EXISTS(
+					SELECT 1 FROM orders
+					WHERE brand_id = $1 AND customer_id = $2 AND status = 'active' AND COALESCE(agent_stage, '') = 'DIPROSES'
+				)
+			`, convBrandID, custID).Scan(&hasDiproses)
+			if hasDiproses {
+				if isSuperseded() {
+					return context.Canceled
+				}
+				runID := uuid.New()
+				sOut := ai.StructuredResponse{
+					Intent:              "tiny_ack_fastpath",
+					CandidateOrderCodes: codes,
+					DraftReply:          ackReply,
+					ModelID:             "ack-fastpath",
+				}
+				sb, _ := json.Marshal(sOut)
+				if aiMode == "auto" {
+					if _, serr := s.sendOutboundStageText(ctx, convBrandID, convID, deviceID, waJID, ackReply, "ai"); serr == nil {
+						_, _ = s.pool.Exec(ctx, `
+							INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+							VALUES ($1,$2,$3,$4,'ack-fastpath','ack-fastpath-v1','tiny_ack_fastpath',$5,$6,'sent')
+						`, runID, convBrandID, convID, chatVersion, ackReply, sb)
+						return nil
+					}
+				} else {
+					_, _ = s.pool.Exec(ctx, `
+						INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+						VALUES ($1,$2,$3,$4,'ack-fastpath','ack-fastpath-v1','tiny_ack_fastpath',$5,$6,'drafted')
+					`, runID, convBrandID, convID, chatVersion, ackReply, sb)
+					s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+						"event": "ai.draft", "device_id": deviceID, "chat_jid": waJID, "ai_run_id": runID,
+					}}, "owner")
+					return nil
+				}
+			}
+		}
+	}
+	if isStatusAsk && fastOrderReply != "" {
+		if isSuperseded() {
+			return context.Canceled
+		}
+		reply := sanitizeNoProfileName(sanitizeReplyNoOwnerNumber(ctx, s, fastOrderReply), custName)
+		runID := uuid.New()
+		sOut := ai.StructuredResponse{
+			Intent:              "order_status_fastpath",
+			CandidateOrderCodes: codes,
+			DraftReply:          reply,
+			ModelID:             "status-fastpath",
+		}
+		sb, _ := json.Marshal(sOut)
+		if aiMode == "auto" {
+			if _, serr := s.sendOutboundStageText(ctx, convBrandID, convID, deviceID, waJID, reply, "ai"); serr == nil {
+				_, _ = s.pool.Exec(ctx, `
+					INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+					VALUES ($1,$2,$3,$4,'status-fastpath','status-snapshot-v1','order_status_fastpath',$5,$6,'sent')
+				`, runID, convBrandID, convID, chatVersion, reply, sb)
+				return nil
+			}
+		} else {
+			_, _ = s.pool.Exec(ctx, `
+				INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+				VALUES ($1,$2,$3,$4,'status-fastpath','status-snapshot-v1','order_status_fastpath',$5,$6,'drafted')
+			`, runID, convBrandID, convID, chatVersion, reply, sb)
+			s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+				"event": "ai.draft", "device_id": deviceID, "chat_jid": waJID, "ai_run_id": runID,
+			}}, "owner")
+			return nil
+		}
+	}
+
+	histCtx := s.loadClientHistoryContextExcluding(ctx, convBrandID, custID, convID, excludeGWIDs)
+	// Build concise pre-batch history (up to last 6 prior turns) strictly from histCtx so batch messages never duplicate.
+	history := make([]string, 0, 6)
+	startIdx := len(histCtx.Messages) - 6
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	for _, hm := range histCtx.Messages[startIdx:] {
+		prefix := "Pelanggan: "
+		if hm.Role == "admin" || hm.Role == "ai" {
+			prefix = "Admin: "
+		}
+		history = append(history, prefix+hm.Body)
+	}
+
 	agent, _ := s.resolveAgentForDevice(ctx, deviceID)
 	ret := s.retrieveAgentContext(ctx, agent.ID, waJID, combinedInbound, history)
 	personality := strings.TrimSpace(agent.Personality)
 	if personality == "" {
-		personality = eff.SystemPrompt
+		personality = ai.DefaultGreetingSystemPrompt
 	}
 	model := eff.Model
 	if strings.TrimSpace(agent.ModelOverride) != "" {
@@ -225,20 +373,27 @@ func (s *Server) runInboundAutoAI(convID uuid.UUID, deviceID, chatJID string) {
 		provider = ai.NewSimulatorProvider(model)
 	}
 
+	brandDisplayName, _ := s.loadBrandNameAndColor(ctx, convBrandID)
 	out, aiErr := provider.GenerateDraft(ctx, ai.Request{
-		CustomerName:     custName,
-		MessageText:      combinedInbound,
-		ActiveOrderCodes: codes,
-		ActiveOrderCount: len(codes),
-		SkillSnips:       ret.SkillSnips,
-		KnowledgeSnips:   ret.KnowledgeSnips,
-		CustomerMemories: ret.CustomerMemories,
-		TrainingExamples: ret.TrainingExamples,
-		ServiceCatalog:   s.loadAIServiceCatalog(ctx, convBrandID),
-		RecentHistory:    history,
-		SystemPrompt:     personality,
-		Temperature:      agent.Temperature,
-		MaxTokens:        agent.MaxTokens,
+		BrandName:           brandDisplayName,
+		CustomerName:        custName,
+		OmitProfileName:     true,
+		MessageText:         combinedInbound,
+		ActiveOrderCodes:    codes,
+		ActiveOrderStatuses: statusSnaps,
+		ActiveOrderCount:    len(codes),
+		SkillSnips:          ret.SkillSnips,
+		KnowledgeSnips:      ret.KnowledgeSnips,
+		CustomerMemories:    ret.CustomerMemories,
+		TrainingExamples:    ret.TrainingExamples,
+		ServiceCatalog:      s.loadAIServiceCatalog(ctx, convBrandID),
+		RecentHistory:       history,
+		HistoryMessages:     histCtx.Messages,
+		PastOrders:          histCtx.PastOrders,
+		HistoryUnavailable:  histCtx.HistoryUnavailable,
+		SystemPrompt:        personality,
+		Temperature:         agent.Temperature,
+		MaxTokens:           agent.MaxTokens,
 	})
 	var agentIDPtr *uuid.UUID
 	if agent.ID != uuid.Nil {
@@ -247,16 +402,29 @@ func (s *Server) runInboundAutoAI(convID uuid.UUID, deviceID, chatJID string) {
 	}
 	runID := uuid.New()
 	if aiErr != nil {
+		if ctx.Err() == context.Canceled || isSuperseded() {
+			return context.Canceled
+		}
 		slog.Warn("inbound auto AI failed", "conv_id", convID, "wa_jid", waJID, "agent", agent.Name, "err", aiErr)
 		_, _ = s.pool.Exec(ctx, `
 			INSERT INTO ai_runs (id, brand_id, agent_id, conversation_id, chat_version, model_id, intent, status, error_message)
 			VALUES ($1,$2,$3,$4,$5,$6,'fallback_owner','failed',$7)
 		`, runID, convBrandID, agentIDPtr, convID, chatVersion, model, aiErr.Error())
-		return
+		return aiErr
 	}
 
-	// Never leak owner's internal WA number into any customer-facing reply.
-	out.DraftReply = sanitizeReplyNoOwnerNumber(ctx, s, out.DraftReply)
+	// If a newer client message arrived while AI was thinking, discard this stale reply and re-merge!
+	if isSuperseded() {
+		_, _ = s.pool.Exec(context.Background(), `
+			INSERT INTO ai_runs (id, brand_id, agent_id, conversation_id, chat_version, model_id, intent, status, error_message)
+			VALUES ($1,$2,$3,$4,$5,$6,'superseded_debounce','cancelled','Pesan baru masuk saat AI memproses; digabung ulang')
+		`, runID, convBrandID, agentIDPtr, convID, chatVersion, out.ModelID)
+		return context.Canceled
+	}
+
+	// Stage 1 §1: Never greet with GOWA profile name, and never leak owner's internal WA number.
+	// Global formatting rule: always put a blank line after any list before the next sentence.
+	out.DraftReply = formatListSpacing(sanitizeNoProfileName(sanitizeReplyNoOwnerNumber(ctx, s, out.DraftReply), custName))
 
 	// Safely persist benign auto-extracted customer memories scoped strictly to this Brand Agent.
 	if agent.ID != uuid.Nil && len(out.MemoryUpdates) > 0 {
@@ -269,7 +437,7 @@ func (s *Server) runInboundAutoAI(convID uuid.UUID, deviceID, chatJID string) {
 		VALUES ($1,$2,$3,$4,$5,$6,'v2',$7,$8,$9,$10,$11,$12,'drafted')
 	`, runID, convBrandID, agentIDPtr, convID, chatVersion, out.ModelID, out.Intent, out.DraftReply, structBytes, out.TokensIn, out.TokensOut, out.CostIDR)
 	if err != nil {
-		return
+		return err
 	}
 
 	// Page 4 PRD: Escalate to Owner's internal WhatsApp number if AI flags escalation (idempotent, never leaks to customer).
@@ -312,105 +480,236 @@ func (s *Server) runInboundAutoAI(convID uuid.UUID, deviceID, chatJID string) {
 		s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
 			"event": "ai.draft", "device_id": deviceID, "chat_jid": waJID, "ai_run_id": runID,
 		}}, "owner")
-		return
+		return nil
 	}
 
-	// Re-check immediately before sending: if owner switched to manual or chat advanced, cancel stale reply!
+	// Re-check immediately before sending: if owner switched to manual, AI turned off, or newer message buffered, cancel stale reply!
 	var curMode string
 	var curVer int64
 	if err := s.pool.QueryRow(ctx, `SELECT ai_mode, chat_version FROM conversations WHERE id = $1`, convID).Scan(&curMode, &curVer); err != nil {
-		return
+		return err
 	}
 	if curMode != "auto" || curVer != chatVersion {
 		_, _ = s.pool.Exec(ctx, `UPDATE ai_runs SET status='cancelled', error_message='Konteks chat berubah atau owner mengambil alih' WHERE id=$1`, runID)
-		return
+		return nil
 	}
 	if !s.loadEffectiveAIConfig(ctx).GlobalEnabled {
 		_, _ = s.pool.Exec(ctx, `UPDATE ai_runs SET status='cancelled', error_message='AI global dimatikan sebelum kirim' WHERE id=$1`, runID)
-		return
+		return nil
+	}
+	if isSuperseded() {
+		_, _ = s.pool.Exec(context.Background(), `UPDATE ai_runs SET status='cancelled', error_message='Pesan baru masuk sebelum kirim; digabung ulang' WHERE id=$1`, runID)
+		return context.Canceled
 	}
 
-	var gwMsgID string
-	var sendErr error
 	dev := strings.TrimSpace(deviceID)
-	if live, ok := s.liveGOWA(); ok {
-		dev = s.resolveLiveSendDevice(ctx, live, dev)
-		code, raw, err := live.ProxyJSON(ctx, http.MethodPost, "/send/message", dev, map[string]any{
-			"phone":   waJID,
-			"message": out.DraftReply,
-		})
-		if err != nil {
-			sendErr = err
-		} else if code < 200 || code >= 300 {
-			sendErr = errString(string(raw))
-		} else {
-			var parsed struct {
-				Results struct {
-					MessageID string `json:"message_id"`
-				} `json:"results"`
-			}
-			_ = json.Unmarshal(raw, &parsed)
-			gwMsgID = parsed.Results.MessageID
-		}
-	} else {
-		if dev == "" {
-			dev = s.cfg.GowaDeviceID
-		}
-		resp, err := s.gw.SendText(ctx, struct {
-			To              string `json:"to"`
-			Body            string `json:"body"`
-			QuotedMessageID string `json:"quoted_message_id,omitempty"`
-		}{To: waJID, Body: out.DraftReply})
-		sendErr = err
-		gwMsgID = resp.GatewayMessageID
-	}
-
+	gwMsgID, sendErr := s.sendOutboundStageText(ctx, convBrandID, convID, dev, waJID, out.DraftReply, "ai")
 	if sendErr != nil {
+		if ctx.Err() == context.Canceled {
+			_, _ = s.pool.Exec(context.Background(), `UPDATE ai_runs SET status='cancelled', error_message='Dibatalkan saat kirim karena pesan baru' WHERE id=$1`, runID)
+			return context.Canceled
+		}
 		slog.Warn("inbound auto AI send failed", "conv_id", convID, "wa_jid", waJID, "err", sendErr)
 		_, _ = s.pool.Exec(ctx, `UPDATE ai_runs SET status='failed', error_message=$2 WHERE id=$1`, runID, sendErr.Error())
-		return
+		return sendErr
 	}
-
-	now := time.Now().UTC()
-	msgID := uuid.New()
-	var gwPtr *string
-	if gwMsgID != "" {
-		g := gwMsgID
-		gwPtr = &g
-	}
-	// Persist sent gateway_message_id immediately with origin='ai' so GOWA webhook echo never triggers phone takeover.
-	_, _ = s.pool.Exec(ctx, `
-		INSERT INTO messages (id, conversation_id, gateway_account, gateway_message_id, direction, origin, content_type, body, delivery_status, sent_at)
-		VALUES ($1,$2,$3,$4,'outbound','ai','text',$5,'sent',$6)
-		ON CONFLICT (gateway_account, gateway_message_id) WHERE gateway_message_id IS NOT NULL DO NOTHING
-	`, msgID, convID, dev, gwPtr, out.DraftReply, now)
-
-	preview := out.DraftReply
-	if len(preview) > 120 {
-		preview = preview[:120] + "…"
-	}
-	_, _ = s.pool.Exec(ctx, `
-		UPDATE conversations SET last_message_at=$2, last_message_preview=$3, chat_version=chat_version+1, updated_at=NOW() WHERE id=$1
-	`, convID, now, preview)
 	_, _ = s.pool.Exec(ctx, `UPDATE ai_runs SET status='sent' WHERE id=$1`, runID)
-
-	upsertChatLastMessage(ctx, s.pool, chatLastMsgRow{
-		DeviceID:    dev,
-		ChatJID:     waJID,
-		MessageID:   gwMsgID,
-		SenderName:  "Anda",
-		IsFromMe:    true,
-		Content:     out.DraftReply,
-		MessageTime: now,
-	})
-	s.hub.BroadcastToRoles(ws.Event{Type: "inbox.message", Payload: map[string]any{
-		"conversation_id": convID, "message_id": msgID, "origin": "ai", "body": out.DraftReply,
-	}}, "owner")
 	s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
 		"event": "message", "device_id": dev, "chat_jid": waJID, "message_id": gwMsgID, "origin": "ai",
 	}}, "owner")
+	return nil
 }
 
 type errString string
 
 func (e errString) Error() string { return string(e) }
+
+func isOrderStatusInquiry(msg string) bool {
+	l := strings.ToLower(strings.TrimSpace(msg))
+	l = strings.Trim(l, ".!?,😊🙏 ")
+	if l == "" || len([]rune(l)) > 120 {
+		return false
+	}
+	// Never hijack explicit payment reports or new order requests
+	for _, skip := range []string{"sudah bayar", "udah bayar", "sudah tf", "udah tf", "done bayar", "done tf", "mau order", "mau pesan", "ganti ke", "jadinya"} {
+		if strings.Contains(l, skip) {
+			return false
+		}
+	}
+	for _, kw := range []string{
+		"sudah selesai", "udah selesai", "sdh selesai", "apakah selesai",
+		"sudah jadi", "udah jadi", "sdh jadi", "sudah siap", "udah siap",
+		"belum selesai", "gimana tugas", "gimana progres", "progresnya",
+		"progressnya", "cek status", "status pesanan", "status order",
+		"sampai mana", "sampe mana", "sudah beres", "udah beres",
+	} {
+		if strings.Contains(l, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNewOrderInquiry(msg string) bool {
+	l := strings.ToLower(strings.TrimSpace(msg))
+	for _, kw := range []string{"joki lagi", "order lagi", "pesan lagi", "mau joki", "mau order", "mau pesan", "layanan apa", "jasa apa", "daftar harga", "list layanan", "list jasa", "bisa joki"} {
+		if strings.Contains(l, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// isTinyEmojiOrThanksAck catches tiny emoji-only messages or brief thanks/waiting acknowledgements
+// during active DIPROSES orders so we reply cleanly in 0 tokens without repeating deadline promises.
+func isTinyEmojiOrThanksAck(msg string) (string, bool) {
+	trimmed := strings.TrimSpace(msg)
+	if trimmed == "" || len([]rune(trimmed)) > 35 {
+		return "", false
+	}
+	low := strings.ToLower(trimmed)
+	if strings.Contains(low, "?") || isPaymentReportMessage(trimmed, false) || isOrderStatusInquiry(trimmed) || isNewOrderInquiry(trimmed) {
+		return "", false
+	}
+	for _, skip := range []string{"revisi", "batal", "ubah", "ganti", "kapan", "gimana", "belum", "sudah", "udah", "tf", "transfer", "bayar", "done", "file", "deadline", "harga", "dp", "lunas"} {
+		if strings.Contains(low, skip) {
+			return "", false
+		}
+	}
+	// Pure emoji / punctuation / whitespace check
+	hasVisible := false
+	onlyEmojiOrPunct := true
+	for _, r := range trimmed {
+		if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\u200d' || r == '\ufe0f' || r == '\ufe0e' {
+			continue
+		}
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			onlyEmojiOrPunct = false
+			break
+		}
+		hasVisible = true
+	}
+	if hasVisible && onlyEmojiOrPunct {
+		return "Siap, Kak 😊", true
+	}
+
+	clean := strings.Trim(low, ".!?,😊🙏👍👌❤️🙌✨🥰😁😄 ")
+	clean = strings.Join(strings.Fields(clean), " ")
+	if strings.Contains(clean, "makasih") || strings.Contains(clean, "terima kasih") || strings.Contains(clean, "terimakasih") || strings.Contains(clean, "thanks") || clean == "tq" || clean == "thx" || clean == "mks" || clean == "mksh" {
+		return "Sama-sama, Kak 😊", true
+	}
+	for _, ack := range []string{
+		"okey kak ditunggu yaa", "okey kak ditunggu ya", "okey kak ditunggu",
+		"oke kak ditunggu yaa", "oke kak ditunggu ya", "oke kak ditunggu",
+		"ok kak ditunggu yaa", "ok kak ditunggu ya", "ok kak ditunggu",
+		"siap kak ditunggu yaa", "siap kak ditunggu ya", "siap kak ditunggu",
+		"ditunggu ya kak", "ditunggu yaa kak", "ditunggu yaa", "ditunggu ya", "ditunggu",
+		"siap kak", "siap min", "oke kak", "okey kak", "ok kak", "baik kak",
+		"oke", "okey", "ok", "siap", "sip", "sipp", "baik",
+	} {
+		if clean == ack {
+			return "Siap, Kak 😊", true
+		}
+	}
+	return "", false
+}
+
+// buildClientOrderStatusContext builds compact, live status lines attached to (brandID, custID)
+// plus an instant human-friendly reply for pure status questions (0 LLM tokens, <1s latency).
+func (s *Server) buildClientOrderStatusContext(ctx context.Context, brandID, custID uuid.UUID) ([]string, string) {
+	return s.buildClientOrderStatusContextFiltered(ctx, brandID, custID, true, false)
+}
+
+func (s *Server) buildClientOrderStatusContextFiltered(ctx context.Context, brandID, custID uuid.UUID, includeClosedAll, suppressClosed bool) ([]string, string) {
+	if s.pool == nil || brandID == uuid.Nil || custID == uuid.Nil {
+		return nil, ""
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT o.order_code, COALESCE(o.client_order_number, 0), o.title, o.status, o.payment_status, COALESCE(o.agent_stage, ''),
+		       (o.approved_submission_id IS NOT NULL) AS file_ready,
+		       o.paid_amount, o.remaining_amount, o.net_amount,
+		       COALESCE(a.status, ''),
+		       COALESCE(sub.version, 0),
+		       (SELECT MAX(d.sent_at) FROM deliveries d WHERE d.order_id = o.id AND d.status IN ('sent_gateway','delivered')),
+		       o.updated_at
+		FROM orders o
+		LEFT JOIN assignments a ON a.order_id = o.id
+		LEFT JOIN submissions sub ON sub.id = o.approved_submission_id
+		WHERE o.brand_id = $1 AND o.customer_id = $2 AND o.status <> 'cancelled'
+		ORDER BY o.updated_at DESC
+		LIMIT 5
+	`, brandID, custID)
+	if err != nil {
+		return nil, ""
+	}
+	defer rows.Close()
+
+	snaps := make([]string, 0, 5)
+	var firstReply string
+	for rows.Next() {
+		var code, title, status, payStat, agentStage, assignStatus string
+		var clientNum int
+		var fileReady bool
+		var paidAmt, remAmt, netAmt int64
+		var subVer int
+		var lastDelivAt *time.Time
+		var updatedAt time.Time
+		if rows.Scan(&code, &clientNum, &title, &status, &payStat, &agentStage, &fileReady, &paidAmt, &remAmt, &netAmt, &assignStatus, &subVer, &lastDelivAt, &updatedAt) != nil {
+			continue
+		}
+		clientLabel := formatClientOrderLabel(clientNum, title, "")
+		if clientLabel == "" {
+			clientLabel = title
+		}
+		// Never volunteer old closed orders when client is asking to start a new order (prevents awkward CJR callbacks).
+		if status == "closed" && assignStatus != "revision_requested" {
+			if suppressClosed {
+				continue
+			}
+			if !includeClosedAll && time.Since(updatedAt) > 10*time.Minute {
+				continue
+			}
+		}
+		var stageLabel, directReply string
+		switch {
+		case assignStatus == "revision_requested":
+			stageLabel = "REVISI SEDANG DIPROSES (menunggu pengiriman file revisi baru)"
+			directReply = fmt.Sprintf("Revisi untuk %s sedang kami proses ya, Kak. Begitu file revisinya selesai, langsung kami kirim ke WhatsApp 😊", clientLabel)
+		case status == "closed":
+			delivTime := ""
+			if lastDelivAt != nil {
+				delivTime = " (" + formatWIBTimestamp(*lastDelivAt) + ")"
+			}
+			if subVer >= 2 {
+				stageLabel = fmt.Sprintf("SELESAI — FILE REVISI v%d SUDAH TERKIRIM%s", subVer, delivTime)
+				directReply = fmt.Sprintf("File revisi v%d untuk %s sudah selesai dan sudah kami kirim ke WhatsApp ya, Kak 😊 Silakan dicek dulu, kalau ada kendala kabari kami.", subVer, clientLabel)
+			} else {
+				stageLabel = fmt.Sprintf("SELESAI — FILE HASIL SUDAH TERKIRIM%s", delivTime)
+				directReply = fmt.Sprintf("%s sudah selesai dan file hasilnya sudah dikirim ya, Kak 😊 Ada revisi atau kebutuhan lain?", clientLabel)
+			}
+		case fileReady && remAmt > 0:
+			stageLabel = fmt.Sprintf("TUGAS SUDAH SELESAI — FILE HASIL TERKUNCI MENUNGGU PELUNASAN %s", formatRupiahID(remAmt))
+			directReply = fmt.Sprintf("Sudah selesai, Kak! 😊 File hasil untuk %s sudah siap dan terkunci sampai pelunasan sisa sebesar %s. Setelah lunas, file langsung kami kirim ke WhatsApp ya, Kak.", clientLabel, formatRupiahID(remAmt))
+		case fileReady && remAmt <= 0:
+			stageLabel = "TUGAS SUDAH SELESAI & LUNAS — SIAP/SEDANG DIKIRIM"
+			directReply = fmt.Sprintf("Sudah selesai dan lunas, Kak! 😊 File hasil untuk %s sedang kami siapkan untuk dikirim ke WhatsApp ya, Kak.", clientLabel)
+		case agentStage == StageMenungguVerifikasiOwner:
+			stageLabel = "MENUNGGU VERIFIKASI PEMBAYARAN DP OLEH OWNER"
+			directReply = fmt.Sprintf("Pembayaran DP untuk %s masih dicek tim kami ya, Kak. Nanti segera kami kabari begitu terkonfirmasi.", clientLabel)
+		case payStat == "dp_paid" || payStat == "paid_full":
+			stageLabel = "DALAM PENGERJAAN"
+			directReply = fmt.Sprintf("%s sedang dalam tahap pengerjaan ya, Kak. Begitu selesai langsung kami kabari 😊", clientLabel)
+		case status == "awaiting_initial_payment":
+			stageLabel = fmt.Sprintf("MENUNGGU PEMBAYARAN AWAL/DP (%s)", formatRupiahID(remAmt))
+			directReply = fmt.Sprintf("%s masih menunggu pembayaran DP/awal ya, Kak. Kalau sudah bayar, kabari kami saja.", clientLabel)
+		default:
+			stageLabel = "DRAFT / KONSULTASI AWAL"
+		}
+		snaps = append(snaps, fmt.Sprintf("%s | %s | STATUS: %s | total=%s terbayar=%s sisa=%s",
+			clientLabel, title, stageLabel, formatRupiahID(netAmt), formatRupiahID(paidAmt), formatRupiahID(remAmt)))
+		if firstReply == "" && directReply != "" {
+			firstReply = directReply
+		}
+	}
+	return snaps, firstReply
+}

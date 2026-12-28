@@ -6,6 +6,20 @@ import { useAuth } from '../context/AuthContext';
 import { BrandBadge, useBrand } from '../context/BrandContext';
 import { useToast } from '../context/ToastContext';
 
+interface FormConfigField {
+  key: string;
+  label: string;
+  aliases?: string[];
+  required: boolean;
+}
+
+interface FormConfig {
+  template_code?: string;
+  form_text?: string;
+  required_fields?: FormConfigField[];
+  optional_fields?: string[];
+}
+
 interface ServiceItem {
   id: string;
   brand_id: string;
@@ -22,6 +36,7 @@ interface ServiceItem {
   is_fixed_price: boolean;
   is_active: boolean;
   description: string;
+  form_config?: FormConfig;
 }
 
 interface PriceVer {
@@ -44,6 +59,9 @@ interface FormState {
   description: string;
   is_fixed_price: boolean;
   is_active: boolean;
+  form_template_code: string;
+  form_required_labels: string;
+  form_text: string;
 }
 
 const EMPTY_FORM = (brandId: string): FormState => ({
@@ -59,6 +77,9 @@ const EMPTY_FORM = (brandId: string): FormState => ({
   description: '',
   is_fixed_price: true,
   is_active: true,
+  form_template_code: '',
+  form_required_labels: '',
+  form_text: '',
 });
 
 function formatRevisionLabel(limit: number): string {
@@ -156,6 +177,10 @@ export function CatalogPage() {
 
   const openEditModal = (svc: ServiceItem) => {
     setEditingId(svc.id);
+    const reqLabels = (svc.form_config?.required_fields || [])
+      .filter((f) => f.required !== false)
+      .map((f) => f.label)
+      .join(', ');
     setForm({
       brand_id: svc.brand_id,
       code: svc.code,
@@ -169,14 +194,39 @@ export function CatalogPage() {
       description: svc.description || '',
       is_fixed_price: svc.is_fixed_price,
       is_active: svc.is_active,
+      form_template_code: svc.form_config?.template_code || '',
+      form_required_labels: reqLabels,
+      form_text: svc.form_config?.form_text || '',
     });
     setModalMode('edit');
+  };
+
+  const buildFormConfigPayload = (f: FormState): FormConfig => {
+    const labels = f.form_required_labels
+      .split(',')
+      .map((x) => x.trim())
+      .filter(Boolean);
+    const required_fields: FormConfigField[] = labels.map((lbl) => ({
+      key: lbl
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, ''),
+      label: lbl,
+      aliases: [lbl.toLowerCase()],
+      required: true,
+    }));
+    return {
+      template_code: f.form_template_code.trim().toUpperCase(),
+      form_text: f.form_text.trim(),
+      required_fields,
+    };
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitting(true);
     try {
+      const form_config = buildFormConfigPayload(form);
       if (modalMode === 'create') {
         await apiFetch('/api/v1/services', {
           method: 'POST',
@@ -192,6 +242,7 @@ export function CatalogPage() {
             revision_limit: Number(form.revision_limit) || 0,
             description: form.description.trim(),
             is_fixed_price: form.is_fixed_price,
+            form_config,
           }),
         });
         toast.success(`Layanan "${form.name.trim()}" berhasil ditambahkan.`);
@@ -209,6 +260,7 @@ export function CatalogPage() {
             description: form.description.trim(),
             is_fixed_price: form.is_fixed_price,
             is_active: form.is_active,
+            form_config,
           }),
         });
         toast.success(`Perubahan & versi harga baru "${form.name.trim()}" disimpan.`);
@@ -597,6 +649,40 @@ export function CatalogPage() {
                   className="pop-focus mt-0.5 w-full rounded-[8px] border-2 border-ink bg-paper px-3 py-2 text-xs font-bold"
                 />
               </label>
+
+              <div className="sm:col-span-3 rounded-[10px] border-2 border-ink/30 bg-paper-muted/60 p-3 space-y-2">
+                <div className="text-[11px] font-black uppercase text-ink">Konfigurasi Formulir Order (Tahap 1)</div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <label className="text-[10px] font-black uppercase">
+                    Kode Template (opsional)
+                    <input
+                      placeholder="Mis. ARTIKEL"
+                      value={form.form_template_code}
+                      onChange={(e) => setForm((f) => ({ ...f, form_template_code: e.target.value }))}
+                      className="pop-focus mt-0.5 h-8 w-full rounded-[8px] border-2 border-ink bg-paper px-2.5 text-xs font-bold"
+                    />
+                  </label>
+                  <label className="text-[10px] font-black uppercase sm:col-span-2">
+                    Kolom Wajib (pisah dengan koma)
+                    <input
+                      placeholder="Mis. Judul Artikel, Nama Penulis, Email"
+                      value={form.form_required_labels}
+                      onChange={(e) => setForm((f) => ({ ...f, form_required_labels: e.target.value }))}
+                      className="pop-focus mt-0.5 h-8 w-full rounded-[8px] border-2 border-ink bg-paper px-2.5 text-xs font-bold"
+                    />
+                  </label>
+                </div>
+                <label className="block text-[10px] font-black uppercase">
+                  Teks Formulir Kustom (opsional — kosongkan jika memakai kode template)
+                  <textarea
+                    rows={2}
+                    placeholder="FORMAT ORDER..."
+                    value={form.form_text}
+                    onChange={(e) => setForm((f) => ({ ...f, form_text: e.target.value }))}
+                    className="pop-focus mt-0.5 w-full rounded-[8px] border-2 border-ink bg-paper px-2.5 py-1.5 text-xs font-bold"
+                  />
+                </label>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-4 pt-1 text-xs font-bold">

@@ -38,18 +38,23 @@ func computeHMACSHA256(secret string, body []byte) string {
 }
 
 type waHookPayload struct {
-	EventType        string `json:"event_type"` // message | ack
-	GatewayAccount   string `json:"gateway_account"`
-	GatewayMessageID string `json:"gateway_message_id"`
-	WAJID            string `json:"wa_jid"`
-	Phone            string `json:"phone"`
-	SenderName       string `json:"sender_name"`
-	FromMe           bool   `json:"from_me"`
-	ContentType      string `json:"content_type"`
-	Body             string `json:"body"`
-	QuotedGatewayID  string `json:"quoted_gateway_id"`
-	DeliveryStatus   string `json:"delivery_status"` // sent | delivered | read | failed
-	Source           string `json:"source"`          // instagram | referral | whatsapp
+	EventType            string `json:"event_type"` // message | ack
+	GatewayAccount       string `json:"gateway_account"`
+	GatewayMessageID     string `json:"gateway_message_id"`
+	WAJID                string `json:"wa_jid"`
+	Phone                string `json:"phone"`
+	SenderName           string `json:"sender_name"`
+	FromMe               bool   `json:"from_me"`
+	ContentType          string `json:"content_type"`
+	Body                 string `json:"body"`
+	QuotedGatewayID      string `json:"quoted_gateway_id"`
+	DeliveryStatus       string `json:"delivery_status"` // sent | delivered | read | failed
+	Source               string `json:"source"`          // instagram | referral | whatsapp
+	AttachmentFilename   string `json:"attachment_filename,omitempty"`
+	AttachmentMimeType   string `json:"attachment_mime_type,omitempty"`
+	AttachmentSizeBytes  int64  `json:"attachment_size_bytes,omitempty"`
+	AttachmentBodyBase64 string `json:"attachment_body_base64,omitempty"`
+	AttachmentStorageKey string `json:"attachment_storage_key,omitempty"`
 }
 
 func (s *Server) handleWhatsAppWebhook(w http.ResponseWriter, r *http.Request) {
@@ -115,6 +120,14 @@ func (s *Server) processNativeGowaWebhook(ctx context.Context, event, deviceID s
 			Text              string `json:"text"`
 			Caption           string `json:"caption"`
 			RepliedToID       string `json:"replied_to_id"`
+			QuotedMessageID   string `json:"quoted_message_id"`
+			ContextInfo       struct {
+				StanzaID string `json:"stanza_id"`
+			} `json:"context_info"`
+			MediaType string `json:"media_type"`
+			Filename  string `json:"filename"`
+			MimeType  string `json:"mime_type"`
+			FileSize  int64  `json:"file_size"`
 		}
 		if err := json.Unmarshal(rawPayload, &mp); err != nil || mp.ID == "" {
 			return map[string]any{"status": "ignored"}, http.StatusOK
@@ -128,6 +141,17 @@ func (s *Server) processNativeGowaWebhook(ctx context.Context, event, deviceID s
 			} else if strings.TrimSpace(mp.Caption) != "" {
 				msgBody = mp.Caption
 			}
+		}
+		quotedID := strings.TrimSpace(mp.RepliedToID)
+		if quotedID == "" {
+			quotedID = strings.TrimSpace(mp.QuotedMessageID)
+		}
+		if quotedID == "" {
+			quotedID = strings.TrimSpace(mp.ContextInfo.StanzaID)
+		}
+		contentType := "text"
+		if strings.TrimSpace(mp.MediaType) != "" {
+			contentType = strings.ToLower(strings.TrimSpace(mp.MediaType))
 		}
 		chatJID := mp.ChatID
 		if chatJID == "" {
@@ -146,17 +170,20 @@ func (s *Server) processNativeGowaWebhook(ctx context.Context, event, deviceID s
 		}
 		// Store DM/group event (default ai_mode='manual' in live mode!)
 		res, _, _ := s.processWhatsAppEvent(ctx, waHookPayload{
-			EventType:        "message",
-			GatewayAccount:   deviceID,
-			GatewayMessageID: mp.ID,
-			WAJID:            chatJID,
-			Phone:            strings.Split(chatJID, "@")[0],
-			SenderName:       senderName,
-			FromMe:           mp.IsFromMe,
-			ContentType:      "text",
-			Body:             msgBody,
-			QuotedGatewayID:  mp.RepliedToID,
-			Source:           "whatsapp",
+			EventType:           "message",
+			GatewayAccount:      deviceID,
+			GatewayMessageID:    mp.ID,
+			WAJID:               chatJID,
+			Phone:               strings.Split(chatJID, "@")[0],
+			SenderName:          senderName,
+			FromMe:              mp.IsFromMe,
+			ContentType:         contentType,
+			Body:                msgBody,
+			QuotedGatewayID:     quotedID,
+			Source:              "whatsapp",
+			AttachmentFilename:  mp.Filename,
+			AttachmentMimeType:  mp.MimeType,
+			AttachmentSizeBytes: mp.FileSize,
 		})
 		upsertChatLastMessage(ctx, s.pool, chatLastMsgRow{
 			DeviceID:    deviceID,
@@ -167,12 +194,15 @@ func (s *Server) processNativeGowaWebhook(ctx context.Context, event, deviceID s
 			Content:     msgBody,
 			MessageTime: time.Now(),
 		})
+		if !mp.IsFromMe && res != nil && res["status"] == "stored" {
+			go s.autoUnarchiveChatIfArchived(context.Background(), deviceID, chatJID)
+		}
 		s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
 			"event": event, "device_id": deviceID, "chat_jid": chatJID, "message_id": mp.ID,
 		}}, "owner")
 		if !mp.IsFromMe && !strings.HasSuffix(chatJID, "@g.us") && res != nil && res["status"] == "stored" && strings.TrimSpace(msgBody) != "" {
 			if cid, ok := res["conversation_id"].(uuid.UUID); ok {
-				s.scheduleInboundAI(cid, deviceID, chatJID)
+				s.enqueueInboundDebounceWithMeta(ctx, cid, deviceID, chatJID, mp.ID, msgBody, quotedID, mp.Filename)
 			}
 		}
 		return map[string]any{"status": "native_message_processed", "event": event}, http.StatusOK
@@ -314,6 +344,16 @@ func (s *Server) processWhatsAppEvent(ctx context.Context, p waHookPayload) (map
 		return nil, http.StatusBadRequest, fmt.Errorf("wa_jid wajib diisi")
 	}
 
+	// Revision approval: Intercept registered Owner WhatsApp direct Reply "ACC" / "TOLAK" / "TOLAK-<alasan>"
+	// BEFORE DP verification, because DP verification intentionally swallows unmatched standalone "ACC" replies.
+	if handled, revRes, revStatus := s.tryHandleOwnerRevisionVerificationReply(ctx, p); handled {
+		return revRes, revStatus, nil
+	}
+	// Stage 1 §6: Intercept registered Owner WhatsApp direct Reply "ACC" before creating any customer chat.
+	if handled, accRes, accStatus := s.tryHandleOwnerDPVerificationReply(ctx, p); handled {
+		return accRes, accStatus, nil
+	}
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, http.StatusInternalServerError, err
@@ -370,10 +410,17 @@ func (s *Server) processWhatsAppEvent(ctx context.Context, p waHookPayload) (map
 		}
 	}
 
-	// Upsert conversation (safe default: 'manual' in LIVE mode, 'copilot' in simulator mode)
+	// Upsert conversation (safe default: 'manual' in LIVE mode unless session Auto-AI is ON; groups ALWAYS 'manual')
+	isGroup := strings.HasSuffix(strings.ToLower(strings.TrimSpace(p.WAJID)), "@g.us")
 	defaultAIMode := "copilot"
-	if s.cfg.GowaMode == "live" {
+	if isGroup {
 		defaultAIMode = "manual"
+	} else if s.cfg.GowaMode == "live" {
+		if p.GatewayAccount != "" && s.isSessionAutoAIEnabled(ctx, p.GatewayAccount) {
+			defaultAIMode = "auto"
+		} else {
+			defaultAIMode = "manual"
+		}
 	}
 	var convID uuid.UUID
 	var curAIMode string
@@ -389,7 +436,12 @@ func (s *Server) processWhatsAppEvent(ctx context.Context, p waHookPayload) (map
 			return nil, http.StatusInternalServerError, err
 		}
 	} else {
-		_, _ = tx.Exec(ctx, `UPDATE conversations SET gateway_device_id = CASE WHEN $2 <> '' THEN $2 ELSE gateway_device_id END WHERE id = $1`, convID, p.GatewayAccount)
+		if isGroup && curAIMode != "manual" {
+			curAIMode = "manual"
+			_, _ = tx.Exec(ctx, `UPDATE conversations SET ai_mode = 'manual', gateway_device_id = CASE WHEN $2 <> '' THEN $2 ELSE gateway_device_id END WHERE id = $1`, convID, p.GatewayAccount)
+		} else {
+			_, _ = tx.Exec(ctx, `UPDATE conversations SET gateway_device_id = CASE WHEN $2 <> '' THEN $2 ELSE gateway_device_id END WHERE id = $1`, convID, p.GatewayAccount)
+		}
 	}
 
 	// Lookup quoted message if any
@@ -635,29 +687,43 @@ func (s *Server) handleGetConversationMessages(w http.ResponseWriter, r *http.Re
 
 	// Customer's orders for right context panel
 	type orderSummary struct {
-		ID                    uuid.UUID  `json:"id"`
-		OrderCode             string     `json:"order_code"`
-		Title                 string     `json:"title"`
-		Status                string     `json:"status"`
-		PaymentStatus         string     `json:"payment_status"`
-		JobStatus             string     `json:"job_status"`
-		NetAmount             int64      `json:"net_amount"`
-		PaidAmount            int64      `json:"paid_amount"`
-		RemainingAmount       int64      `json:"remaining_amount"`
-		NeedsOwnerPrice       bool       `json:"needs_owner_price"`
-		HasApprovedSubmission bool       `json:"has_approved_submission"`
-		DeadlineAt            *time.Time `json:"deadline_at"`
-		CreatedAt             time.Time  `json:"created_at"`
+		ID                    uuid.UUID       `json:"id"`
+		OrderCode             string          `json:"order_code"`
+		ClientOrderNumber     int             `json:"client_order_number"`
+		ClientOrderLabel      string          `json:"client_order_label"`
+		GroupCode             string          `json:"group_code"`
+		GroupPosition         int             `json:"group_position"`
+		Topic                 string          `json:"topic"`
+		PageCount             *int            `json:"page_count"`
+		SpecialInstructions   string          `json:"special_instructions"`
+		MissingFields         json.RawMessage `json:"missing_fields"`
+		Version               int             `json:"version"`
+		Title                 string          `json:"title"`
+		Status                string          `json:"status"`
+		PaymentStatus         string          `json:"payment_status"`
+		JobStatus             string          `json:"job_status"`
+		NetAmount             int64           `json:"net_amount"`
+		PaidAmount            int64           `json:"paid_amount"`
+		RemainingAmount       int64           `json:"remaining_amount"`
+		NeedsOwnerPrice       bool            `json:"needs_owner_price"`
+		HasApprovedSubmission bool            `json:"has_approved_submission"`
+		DeadlineAt            *time.Time      `json:"deadline_at"`
+		CreatedAt             time.Time       `json:"created_at"`
 	}
 	orders := make([]orderSummary, 0)
 	orows, err := s.pool.Query(ctx, `
-		SELECT o.id, o.order_code, o.title, o.status, o.payment_status,
+		SELECT o.id, o.order_code, COALESCE(o.client_order_number, 0),
+		       COALESCE(og.group_code, ''), COALESCE(o.group_position, 1),
+		       COALESCE(o.topic, ''), o.page_count, COALESCE(o.special_instructions, ''),
+		       COALESCE(o.missing_fields, '[]'::jsonb), COALESCE(o.version, 1),
+		       o.title, o.status, o.payment_status,
 		       COALESCE(a.status, 'pending_assignment') AS job_status,
 		       o.net_amount, o.paid_amount, o.remaining_amount, o.needs_owner_price,
 		       (o.approved_submission_id IS NOT NULL) AS has_approved_submission,
 		       o.deadline_at, o.created_at
 		FROM orders o
 		LEFT JOIN assignments a ON a.order_id = o.id
+		LEFT JOIN order_groups og ON og.id = o.group_id
 		WHERE o.customer_id = $1
 		ORDER BY o.created_at DESC
 	`, custID)
@@ -665,7 +731,8 @@ func (s *Server) handleGetConversationMessages(w http.ResponseWriter, r *http.Re
 		defer orows.Close()
 		for orows.Next() {
 			var o orderSummary
-			if err := orows.Scan(&o.ID, &o.OrderCode, &o.Title, &o.Status, &o.PaymentStatus, &o.JobStatus, &o.NetAmount, &o.PaidAmount, &o.RemainingAmount, &o.NeedsOwnerPrice, &o.HasApprovedSubmission, &o.DeadlineAt, &o.CreatedAt); err == nil {
+			if err := orows.Scan(&o.ID, &o.OrderCode, &o.ClientOrderNumber, &o.GroupCode, &o.GroupPosition, &o.Topic, &o.PageCount, &o.SpecialInstructions, &o.MissingFields, &o.Version, &o.Title, &o.Status, &o.PaymentStatus, &o.JobStatus, &o.NetAmount, &o.PaidAmount, &o.RemainingAmount, &o.NeedsOwnerPrice, &o.HasApprovedSubmission, &o.DeadlineAt, &o.CreatedAt); err == nil {
+				o.ClientOrderLabel = formatClientOrderNumber(o.ClientOrderNumber)
 				orders = append(orders, o)
 			}
 		}
@@ -738,6 +805,17 @@ func (s *Server) handleUpdateConversation(w http.ResponseWriter, r *http.Request
 		if m != "manual" && m != "copilot" && m != "auto" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_ai_mode"})
 			return
+		}
+		if m != "manual" {
+			var waJID string
+			if qerr := s.pool.QueryRow(r.Context(), `
+				SELECT c.wa_jid FROM conversations cv
+				JOIN customers c ON c.id = cv.customer_id
+				WHERE cv.id = $1
+			`, convID).Scan(&waJID); qerr == nil && strings.HasSuffix(strings.ToLower(strings.TrimSpace(waJID)), "@g.us") {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "group_ai_forbidden", "message": "AI tidak boleh diaktifkan pada chat grup WhatsApp"})
+				return
+			}
 		}
 		_, _ = s.pool.Exec(r.Context(), `UPDATE conversations SET ai_mode=$2, chat_version=chat_version+1, updated_at=NOW() WHERE id=$1`, convID, m)
 		if m == "manual" {

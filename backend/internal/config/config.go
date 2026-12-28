@@ -16,6 +16,7 @@ type Config struct {
 	WorkspaceName    string
 	Host             string
 	Port             int
+	PublicURL        string
 	Timezone         string
 	Location         *time.Location
 	StaticDir        string
@@ -60,6 +61,7 @@ func Load(envFiles ...string) (*Config, error) {
 		WorkspaceName:     getEnv("APP_WORKSPACE_NAME", "Bisnis Jasa WA"),
 		Host:              getEnv("APP_HOST", "127.0.0.1"),
 		Port:              getEnvInt("APP_PORT", 8080),
+		PublicURL:         strings.TrimRight(strings.TrimSpace(getEnv("APP_PUBLIC_URL", "")), "/"),
 		Timezone:          getEnv("APP_TIMEZONE", "Asia/Jakarta"),
 		StaticDir:         getEnv("APP_STATIC_DIR", "frontend/dist"),
 		UploadDir:         getEnv("UPLOAD_DIR", ".local/uploads"),
@@ -80,7 +82,7 @@ func Load(envFiles ...string) (*Config, error) {
 		AIAPIKey:          getEnv("AI_API_KEY", ""),
 		AIModel:           getEnv("AI_MODEL", "GLM-5.3-Flash"),
 		AIGlobalEnabled:   getEnvBool("AI_GLOBAL_ENABLED", true),
-		AIDebounceSec:     getEnvInt("AI_DEBOUNCE_SECONDS", 7),
+		AIDebounceSec:     getEnvInt("AI_DEBOUNCE_SECONDS", 10),
 		PaymentMode:       strings.ToLower(getEnv("PAYMENT_MODE", "simulator")),
 		PaymentProvider:   getEnv("PAYMENT_PROVIDER", "simulator"),
 		PaymentAPIKey:     getEnv("PAYMENT_API_KEY", ""),

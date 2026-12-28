@@ -182,6 +182,7 @@ func (s *Server) handleGowaListDevices(w http.ResponseWriter, r *http.Request) {
 	defBrandID := s.ensureDefaultBrand(r.Context())
 	defBrandName, defBrandColor := s.loadBrandNameAndColor(r.Context(), defBrandID)
 	brandFilterRaw := strings.ToLower(parseRequestedBrandID(r))
+	autoAIMap := s.loadSessionAutoAIMap(r.Context())
 
 	items := make([]map[string]any, 0, len(parsed.Results.Data))
 	for _, d := range parsed.Results.Data {
@@ -239,6 +240,7 @@ func (s *Server) handleGowaListDevices(w http.ResponseWriter, r *http.Request) {
 			"template_package_name": pkgName,
 			"ai_agent_id":           agentIDStr,
 			"ai_agent_name":         agentName,
+			"auto_ai_enabled":       autoAIMap[d.ID],
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -593,11 +595,16 @@ func (s *Server) handleGowaListChats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	sessionAutoAI := s.isSessionAutoAIEnabled(r.Context(), deviceID)
 	for _, c := range selected {
 		ov, hasOv := overlays[c.jid]
 		aiMode := "manual"
-		if hasOv && ov.aiMode != "" && !c.isGroup {
-			aiMode = ov.aiMode
+		if !c.isGroup {
+			if hasOv && ov.aiMode != "" {
+				aiMode = ov.aiMode
+			} else if sessionAutoAI {
+				aiMode = "auto"
+			}
 		}
 		preview, isReaction, reactionEmoji := formatChatListPreview(c.isGroup, lastMsgMap[c.jid], latestReactions[c.jid])
 		items = append(items, map[string]any{
@@ -620,15 +627,16 @@ func (s *Server) handleGowaListChats(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"device_id":   deviceID,
-		"brand_id":    chatBrandID,
-		"brand_name":  chatBrandName,
-		"brand_color": chatBrandColor,
-		"items":       items,
-		"total":       parsed.Results.Pagination.Total,
-		"offset":      offset,
-		"next_offset": offset + len(parsed.Results.Data),
-		"has_more":    offset+len(parsed.Results.Data) < parsed.Results.Pagination.Total,
+		"device_id":               deviceID,
+		"brand_id":                chatBrandID,
+		"brand_name":              chatBrandName,
+		"brand_color":             chatBrandColor,
+		"session_auto_ai_enabled": sessionAutoAI,
+		"items":                   items,
+		"total":                   parsed.Results.Pagination.Total,
+		"offset":                  offset,
+		"next_offset":             offset + len(parsed.Results.Data),
+		"has_more":                offset+len(parsed.Results.Data) < parsed.Results.Pagination.Total,
 	})
 }
 
@@ -741,6 +749,7 @@ func (s *Server) handleGowaGetChatMessages(w http.ResponseWriter, r *http.Reques
 	}
 
 	// PostgreSQL CRM business overlay for this JID
+	isGroup := strings.HasSuffix(strings.ToLower(strings.TrimSpace(jid)), "@g.us")
 	var customerID, convID, aiMode string
 	aiMode = "manual"
 	err = s.pool.QueryRow(r.Context(), `
@@ -748,18 +757,28 @@ func (s *Server) handleGowaGetChatMessages(w http.ResponseWriter, r *http.Reques
 		FROM customers c LEFT JOIN conversations cv ON cv.customer_id = c.id
 		WHERE c.wa_jid = $1 LIMIT 1
 	`, jid).Scan(&customerID, &convID, &aiMode)
+	if isGroup {
+		aiMode = "manual"
+	} else if (err != nil || convID == "") && s.isSessionAutoAIEnabled(r.Context(), deviceID) {
+		aiMode = "auto"
+	}
 
 	orders := make([]map[string]any, 0)
 	drafts := make([]map[string]any, 0)
 	if err == nil && customerID != "" {
 		if rows, qerr := s.pool.Query(r.Context(), `
-			SELECT o.id, o.order_code, o.title, o.status, o.payment_status,
+			SELECT o.id, o.order_code, COALESCE(o.client_order_number, 0),
+			       COALESCE(og.group_code, ''), COALESCE(o.group_position, 1),
+			       COALESCE(o.topic, ''), o.page_count, COALESCE(o.special_instructions, ''),
+			       COALESCE(o.missing_fields, '[]'::jsonb), COALESCE(o.version, 1), o.deadline_at,
+			       o.title, o.status, o.payment_status,
 			       COALESCE(a.status, 'pending_assignment') AS job_status,
 			       o.net_amount, o.paid_amount, o.remaining_amount, o.needs_owner_price,
 			       (o.approved_submission_id IS NOT NULL) AS has_approved_submission,
 			       o.created_at
 			FROM orders o
 			LEFT JOIN assignments a ON a.order_id = o.id
+			LEFT JOIN order_groups og ON og.id = o.group_id
 			WHERE o.customer_id = $1
 			ORDER BY o.created_at DESC
 			LIMIT 50
@@ -767,13 +786,20 @@ func (s *Server) handleGowaGetChatMessages(w http.ResponseWriter, r *http.Reques
 			defer rows.Close()
 			for rows.Next() {
 				var oid uuid.UUID
-				var codeS, title, st, pst, jst string
+				var codeS, groupCode, topic, specInstr, title, st, pst, jst string
+				var cNum, gPos, ver int
+				var pageCnt *int
+				var dlAt *time.Time
+				var rawMiss []byte
 				var net, paid, rem int64
 				var needsP, hasApproved bool
 				var createdAt time.Time
-				if rows.Scan(&oid, &codeS, &title, &st, &pst, &jst, &net, &paid, &rem, &needsP, &hasApproved, &createdAt) == nil {
+				if rows.Scan(&oid, &codeS, &cNum, &groupCode, &gPos, &topic, &pageCnt, &specInstr, &rawMiss, &ver, &dlAt, &title, &st, &pst, &jst, &net, &paid, &rem, &needsP, &hasApproved, &createdAt) == nil {
 					orders = append(orders, map[string]any{
-						"id": oid, "order_code": codeS, "title": title, "status": st,
+						"id": oid, "order_code": codeS, "client_order_number": cNum, "client_order_label": formatClientOrderNumber(cNum),
+						"group_code": groupCode, "group_position": gPos, "topic": topic, "page_count": pageCnt,
+						"special_instructions": specInstr, "missing_fields": json.RawMessage(rawMiss), "version": ver, "deadline_at": dlAt,
+						"title": title, "status": st,
 						"payment_status": pst, "job_status": jst, "net_amount": net,
 						"paid_amount": paid, "remaining_amount": rem,
 						"needs_owner_price": needsP, "has_approved_submission": hasApproved,
@@ -829,45 +855,72 @@ func (s *Server) handleGowaGetChatMessages(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) ensureCustomerForJID(ctx context.Context, jid, displayName string) (custID, convID uuid.UUID, err error) {
+	custID, convID, _, err = s.ensureCustomerForJIDWithDevice(ctx, "", jid, displayName)
+	return custID, convID, err
+}
+
+func (s *Server) ensureCustomerForJIDWithDevice(ctx context.Context, deviceID, jid, displayName string) (custID, convID uuid.UUID, aiMode string, err error) {
+	deviceID = strings.TrimSpace(deviceID)
 	phone := strings.Split(jid, "@")[0]
 	if strings.TrimSpace(displayName) == "" {
 		displayName = phone
+	}
+	isGroup := strings.HasSuffix(strings.ToLower(strings.TrimSpace(jid)), "@g.us")
+	var brandID uuid.UUID
+	if deviceID != "" {
+		brandID, _ = s.resolveBrandForDevice(ctx, deviceID)
+	} else {
+		brandID = s.ensureDefaultBrand(ctx)
 	}
 	err = s.pool.QueryRow(ctx, `SELECT id FROM customers WHERE wa_jid = $1 LIMIT 1`, jid).Scan(&custID)
 	if err != nil {
 		custID = uuid.New()
 		_, err = s.pool.Exec(ctx, `
-			INSERT INTO customers (id, wa_jid, phone, name, avatar_seed, latest_source)
-			VALUES ($1,$2,$3,$4,$5,'whatsapp')
-		`, custID, jid, phone, displayName, strings.ToLower(strings.Split(displayName, " ")[0]))
+			INSERT INTO customers (id, brand_id, wa_jid, phone, name, avatar_seed, latest_source)
+			VALUES ($1,$2,$3,$4,$5,$6,'whatsapp')
+		`, custID, brandID, jid, phone, displayName, strings.ToLower(strings.Split(displayName, " ")[0]))
 		if err != nil {
-			return uuid.Nil, uuid.Nil, err
+			return uuid.Nil, uuid.Nil, "manual", err
 		}
 	}
-	err = s.pool.QueryRow(ctx, `SELECT id FROM conversations WHERE customer_id = $1 LIMIT 1`, custID).Scan(&convID)
+	err = s.pool.QueryRow(ctx, `SELECT id, ai_mode FROM conversations WHERE customer_id = $1 LIMIT 1`, custID).Scan(&convID, &aiMode)
 	if err != nil {
 		convID = uuid.New()
-		// Safe default for LIVE WhatsApp chats: always 'manual'
+		defaultMode := "manual"
+		if !isGroup && deviceID != "" && s.isSessionAutoAIEnabled(ctx, deviceID) {
+			defaultMode = "auto"
+		}
+		aiMode = defaultMode
 		_, err = s.pool.Exec(ctx, `
-			INSERT INTO conversations (id, customer_id, ai_mode, unread_count, chat_version)
-			VALUES ($1,$2,'manual',0,1)
-		`, convID, custID)
+			INSERT INTO conversations (id, brand_id, gateway_device_id, customer_id, ai_mode, unread_count, chat_version)
+			VALUES ($1,$2,$3,$4,$5,0,1)
+		`, convID, brandID, deviceID, custID, defaultMode)
+	} else if isGroup && aiMode != "manual" {
+		aiMode = "manual"
+		_, _ = s.pool.Exec(ctx, `UPDATE conversations SET ai_mode = 'manual', updated_at = NOW() WHERE id = $1`, convID)
+	} else if deviceID != "" {
+		_, _ = s.pool.Exec(ctx, `UPDATE conversations SET gateway_device_id = $2 WHERE id = $1 AND COALESCE(gateway_device_id, '') = ''`, convID, deviceID)
 	}
-	return custID, convID, err
+	return custID, convID, aiMode, err
 }
 
 func (s *Server) handleGowaEnsureCustomer(w http.ResponseWriter, r *http.Request) {
 	jid, _ := url.PathUnescape(chi.URLParam(r, "jid"))
 	var req struct {
-		Name string `json:"name"`
+		Name     string `json:"name"`
+		DeviceID string `json:"device_id"`
 	}
 	_ = readJSON(r, &req)
-	custID, convID, err := s.ensureCustomerForJID(r.Context(), jid, req.Name)
+	dev := strings.TrimSpace(req.DeviceID)
+	if dev == "" {
+		dev = s.deviceParam(r)
+	}
+	custID, convID, aiMode, err := s.ensureCustomerForJIDWithDevice(r.Context(), dev, jid, req.Name)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "db_error", "message": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"customer_id": custID, "conversation_id": convID, "ai_mode": "manual"})
+	writeJSON(w, http.StatusOK, map[string]any{"customer_id": custID, "conversation_id": convID, "ai_mode": aiMode})
 }
 
 func (s *Server) handleGowaSendText(w http.ResponseWriter, r *http.Request) {
@@ -1186,6 +1239,50 @@ func (s *Server) handleGowaChatAction(action string) http.HandlerFunc {
 	}
 }
 
+// autoUnarchiveChatIfArchived checks if a live WhatsApp chat is currently archived
+// and automatically unarchives it when a new inbound message arrives.
+func (s *Server) autoUnarchiveChatIfArchived(parentCtx context.Context, deviceID, chatJID string) {
+	live, ok := s.liveGOWA()
+	if !ok || strings.TrimSpace(chatJID) == "" || chatJID == "status@broadcast" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
+	defer cancel()
+
+	dev := strings.TrimSpace(deviceID)
+	if dev == "" {
+		dev = s.cfg.GowaDeviceID
+	}
+
+	// Check current archive state first so we only hit /archive when actually needed.
+	code, raw, err := live.ProxyJSON(ctx, http.MethodGet, "/chat/"+url.PathEscape(chatJID)+"/messages?limit=1", dev, nil)
+	if err != nil || code < 200 || code >= 300 {
+		return
+	}
+	var parsed struct {
+		Results struct {
+			ChatInfo struct {
+				Archived bool `json:"archived"`
+			} `json:"chat_info"`
+		} `json:"results"`
+	}
+	if json.Unmarshal(raw, &parsed) != nil || !parsed.Results.ChatInfo.Archived {
+		return
+	}
+
+	acode, _, aerr := live.ProxyJSON(ctx, http.MethodPost, "/chat/"+url.PathEscape(chatJID)+"/archive", dev, map[string]any{
+		"archived": false,
+	})
+	if aerr != nil || acode < 200 || acode >= 300 {
+		return
+	}
+	s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+		"event":     "chat.unarchived",
+		"device_id": dev,
+		"chat_jid":  chatJID,
+	}}, "owner")
+}
+
 func (s *Server) handleGowaListLabels(w http.ResponseWriter, r *http.Request) {
 	live, ok := s.liveGOWA()
 	if !ok {
@@ -1326,4 +1423,131 @@ func (s *Server) handleGowaMediaProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, io.LimitReader(resp.Body, 25<<20))
+}
+
+// --- 1-Click Per-Session Auto-AI Toggle (Groups ALWAYS excluded) ---
+
+const sessionAutoAISettingKey = "session_auto_ai"
+
+func (s *Server) loadSessionAutoAIMap(ctx context.Context) map[string]bool {
+	out := make(map[string]bool)
+	if s.pool == nil {
+		return out
+	}
+	var raw []byte
+	if err := s.pool.QueryRow(ctx, `SELECT value FROM app_settings WHERE key = $1`, sessionAutoAISettingKey).Scan(&raw); err != nil || len(raw) == 0 {
+		return out
+	}
+	_ = json.Unmarshal(raw, &out)
+	return out
+}
+
+func (s *Server) isSessionAutoAIEnabled(ctx context.Context, deviceID string) bool {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return false
+	}
+	return s.loadSessionAutoAIMap(ctx)[deviceID]
+}
+
+func (s *Server) setSessionAutoAIState(ctx context.Context, deviceID string, enabled bool) error {
+	deviceID = strings.TrimSpace(deviceID)
+	m := s.loadSessionAutoAIMap(ctx)
+	m[deviceID] = enabled
+	b, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `
+		INSERT INTO app_settings (key, value, updated_at)
+		VALUES ($1, $2, NOW())
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+	`, sessionAutoAISettingKey, b)
+	return err
+}
+
+func (s *Server) handleGowaToggleSessionAutoAI(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	deviceID, _ := url.PathUnescape(chi.URLParam(r, "device_id"))
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_device_id", "message": "ID sesi wajib diisi"})
+		return
+	}
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	_ = readJSON(r, &req)
+	enabled := !s.isSessionAutoAIEnabled(r.Context(), deviceID)
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	if err := s.setSessionAutoAIState(r.Context(), deviceID, enabled); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "db_error", "message": "Gagal menyimpan status Auto AI sesi"})
+		return
+	}
+
+	brandID, _ := s.resolveBrandForDevice(r.Context(), deviceID)
+	targetMode := "manual"
+	if enabled {
+		targetMode = "auto"
+	}
+
+	tag, err := s.pool.Exec(r.Context(), `
+		UPDATE conversations cv
+		SET ai_mode = $1,
+		    gateway_device_id = CASE WHEN COALESCE(cv.gateway_device_id, '') = '' THEN $2 ELSE cv.gateway_device_id END,
+		    chat_version = cv.chat_version + 1,
+		    updated_at = NOW()
+		FROM customers c
+		WHERE cv.customer_id = c.id
+		  AND LOWER(c.wa_jid) NOT LIKE '%@g.us'
+		  AND LOWER(c.wa_jid) <> 'status@broadcast'
+		  AND (
+		    cv.gateway_device_id = $2
+		    OR (COALESCE(cv.gateway_device_id, '') = '' AND cv.brand_id = $3)
+		  )
+	`, targetMode, deviceID, brandID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "db_error", "message": "Gagal memperbarui mode AI percakapan"})
+		return
+	}
+	updatedCount := tag.RowsAffected()
+
+	// Hard safety invariant: WhatsApp group chats MUST ALWAYS remain manual.
+	_, _ = s.pool.Exec(r.Context(), `
+		UPDATE conversations cv
+		SET ai_mode = 'manual', updated_at = NOW()
+		FROM customers c
+		WHERE cv.customer_id = c.id
+		  AND LOWER(c.wa_jid) LIKE '%@g.us'
+		  AND cv.ai_mode <> 'manual'
+	`)
+
+	var groupCount int64
+	_ = s.pool.QueryRow(r.Context(), `SELECT COUNT(*)::bigint FROM customers WHERE LOWER(wa_jid) LIKE '%@g.us'`).Scan(&groupCount)
+
+	s.audit(r.Context(), p, "session.auto_ai_toggled", "gowa_device", deviceID, map[string]any{
+		"enabled":               enabled,
+		"updated_conversations": updatedCount,
+		"group_chats_protected": groupCount,
+	})
+	s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+		"event":           "session_auto_ai",
+		"device_id":       deviceID,
+		"auto_ai_enabled": enabled,
+	}}, "owner")
+
+	msg := "Auto AI sesi dinonaktifkan — semua chat personal kembali ke mode Manual"
+	if enabled {
+		msg = "Auto AI sesi diaktifkan untuk semua chat personal (grup tetap nonaktif)"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"device_id":             deviceID,
+		"auto_ai_enabled":       enabled,
+		"ai_mode":               targetMode,
+		"updated_conversations": updatedCount,
+		"group_chats_protected": groupCount,
+		"message":               msg,
+	})
 }

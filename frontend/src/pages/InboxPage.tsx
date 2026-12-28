@@ -12,8 +12,8 @@ import {
   Clock,
   Download,
   Edit3,
+  GraduationCap,
   Hand,
-  Image as ImageIcon,
   Lock,
   Paperclip,
   Pin,
@@ -50,6 +50,7 @@ interface GowaDevice {
   brand_id?: string;
   brand_name?: string;
   brand_color?: string;
+  auto_ai_enabled?: boolean;
 }
 
 interface LiveChatItem {
@@ -148,6 +149,16 @@ interface SimConvItem {
 interface OrderSum {
   id: string;
   order_code: string;
+  client_order_number?: number;
+  client_order_label?: string;
+  group_code?: string;
+  group_position?: number;
+  topic?: string;
+  page_count?: number | null;
+  special_instructions?: string;
+  missing_fields?: string[];
+  version?: number;
+  deadline_at?: string | null;
   title: string;
   status: string;
   payment_status: string;
@@ -216,25 +227,14 @@ interface AIDraft {
 }
 
 export function InboxPage() {
-  const { timezone, gateway, lastGowaEvent } = useAuth();
-  const { activeBrandId } = useBrand();
+  const { user, timezone, gateway, lastGowaEvent } = useAuth();
+  const { activeBrandId, brands } = useBrand();
   const { toast } = useToast();
   const [params, setParams] = useSearchParams();
   const initialSim = params.get('mode') === 'sim' || (gateway?.mode === 'simulator');
   const [sourceMode] = useState<'live' | 'sim'>(initialSim ? 'sim' : 'live');
 
   // Shared UI
-  const [templates, setTemplates] = useState<Array<{
-    id: string;
-    code: string;
-    title: string;
-    body: string;
-    trigger_keyword?: string;
-    has_media?: boolean;
-    media_url?: string;
-    media_filename?: string;
-    package_name?: string;
-  }>>([]);
   const [pendingTemplateMedia, setPendingTemplateMedia] = useState<{
     id: string;
     code: string;
@@ -248,6 +248,7 @@ export function InboxPage() {
   const [devices, setDevices] = useState<GowaDevice[]>([]);
   const [deviceId, setDeviceId] = useState(gateway?.device_id || 'ad');
   const [sessionDropdownOpen, setSessionDropdownOpen] = useState(false);
+  const [togglingSessionAutoAI, setTogglingSessionAutoAI] = useState(false);
   const sessionDropdownRef = useRef<HTMLDivElement | null>(null);
   const [liveFilter, setLiveFilter] = useState<'all' | 'dm' | 'group' | 'archived'>('all');
   const [liveSearch, setLiveSearch] = useState('');
@@ -300,6 +301,82 @@ export function InboxPage() {
   const [qrisCaptionDirty, setQrisCaptionDirty] = useState(false);
   const [qrisSending, setQrisSending] = useState(false);
   const [debouncedPay, setDebouncedPay] = useState<{ amount: number; label: string } | null>(null);
+  const [correctModal, setCorrectModal] = useState<{
+    agentId: string;
+    agentName: string;
+    userMessage: string;
+    aiReply: string;
+    idealReply: string;
+    notes: string;
+  } | null>(null);
+  const [savingCorrection, setSavingCorrection] = useState(false);
+
+  const openCorrectAIModal = useCallback(async (m: LiveMessage, idx: number) => {
+    const prevInbound = liveMessages
+      .slice(0, idx)
+      .reverse()
+      .find((x) => !x.is_from_me && x.content && x.content.trim().length > 0);
+    const targetBrandId = devices.find((d) => d.id === deviceId)?.brand_id || activeBrandId;
+    const activeBrandObj = brands.find((b) => b.id === targetBrandId);
+    let targetId = activeBrandObj?.ai_agent_id || '';
+    let targetName = activeBrandObj?.name || 'AI Agent';
+    if (!targetId) {
+      try {
+        const res = await apiFetch<{ items: Array<{ id: string; name: string; brand_id?: string; is_default?: boolean }> }>('/api/v1/ai/agents');
+        const list = res.items || [];
+        const picked =
+          list.find((a) => a.brand_id && a.brand_id === targetBrandId) ||
+          list.find((a) => a.is_default) ||
+          list[0];
+        if (picked) {
+          targetId = picked.id;
+          targetName = picked.name;
+        }
+      } catch {
+        // handled below
+      }
+    }
+    if (!targetId) {
+      toast.error('AI Agent untuk brand ini belum ditemukan. Atur di halaman Pelatihan AI terlebih dahulu.');
+      return;
+    }
+    setCorrectModal({
+      agentId: targetId,
+      agentName: targetName,
+      userMessage: prevInbound?.content?.trim() || '',
+      aiReply: m.content?.trim() || '',
+      idealReply: m.content?.trim() || '',
+      notes: 'Koreksi dari chat live',
+    });
+  }, [liveMessages, brands, devices, deviceId, activeBrandId, toast]);
+
+  const handleSaveCorrection = useCallback(async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!correctModal) return;
+    if (!correctModal.userMessage.trim() || !correctModal.idealReply.trim()) {
+      toast.error('Pesan pelanggan dan balasan ideal wajib diisi.');
+      return;
+    }
+    setSavingCorrection(true);
+    try {
+      await apiFetch(`/api/v1/ai/agents/${encodeURIComponent(correctModal.agentId)}/examples`, {
+        method: 'POST',
+        body: JSON.stringify({
+          user_message: correctModal.userMessage.trim(),
+          ideal_reply: correctModal.idealReply.trim(),
+          notes: correctModal.notes.trim() || 'Koreksi dari chat live',
+          source: 'inbox_correction',
+          is_active: true,
+        }),
+      });
+      toast.success(`Koreksi disimpan ke Hasil Pelatihan ${correctModal.agentName}.`);
+      setCorrectModal(null);
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : 'Gagal menyimpan koreksi AI.');
+    } finally {
+      setSavingCorrection(false);
+    }
+  }, [correctModal, toast]);
 
   const qrisActive = Boolean(qrisCfg?.configured && qrisCfg?.enabled);
   const parsedPay = useMemo(
@@ -373,15 +450,6 @@ export function InboxPage() {
     const tpl = qrisCfg?.default_caption || 'Silakan scan QRIS di atas untuk pembayaran sebesar {{amount}}. Nominal sudah terisi otomatis.\nSetelah transfer, mohon kirimkan bukti pembayarannya ya, Kak. Terima kasih!';
     setQrisCaption(tpl.replace(/\{\{amount\}\}/g, amtText).replace(/\{\{label\}\}/g, qrisLabel.trim()));
   }, [qrisOpen, qrisAmt, qrisLabel, qrisCfg, qrisCaptionDirty]);
-
-  useEffect(() => {
-    const qs = sourceMode === 'live' && deviceId
-      ? `?device_id=${encodeURIComponent(deviceId)}&active_only=true`
-      : '?active_only=true';
-    apiFetch<{ items: typeof templates }>(`/api/v1/templates${qs}`)
-      .then((r) => setTemplates(r.items || []))
-      .catch(() => setTemplates([]));
-  }, [sourceMode, deviceId]);
 
   useEffect(() => {
     setPendingTemplateMedia(null);
@@ -524,6 +592,17 @@ export function InboxPage() {
   // Live WebSocket auto-refresh
   useEffect(() => {
     if (sourceMode !== 'live' || !lastGowaEvent) return;
+    if (lastGowaEvent.event === 'session_auto_ai' && lastGowaEvent.device_id) {
+      const enabledVal = Boolean(lastGowaEvent.auto_ai_enabled);
+      setDevices((prev) =>
+        prev.map((d) => (d.id === lastGowaEvent.device_id ? { ...d, auto_ai_enabled: enabledVal } : d))
+      );
+      if (lastGowaEvent.device_id === deviceId) {
+        void loadLiveChats(0, false);
+        if (activeJID) void loadLiveMessages(activeJID);
+      }
+      return;
+    }
     if (!lastGowaEvent.device_id || lastGowaEvent.device_id === deviceId) {
       void loadLiveChats(0, false);
       if (activeJID && (!lastGowaEvent.chat_jid || lastGowaEvent.chat_jid === activeJID)) {
@@ -745,8 +824,45 @@ export function InboxPage() {
   };
 
   const activeDevice = devices.find((d) => d.id === deviceId);
+  const sessionAutoAI = Boolean(activeDevice?.auto_ai_enabled);
   const activePinned = Boolean(activeJID && pinnedJids[activeJID]);
   const activeMuted = Boolean(activeJID && mutedJids[activeJID]);
+
+  const handleToggleSessionAutoAI = async () => {
+    if (!deviceId || togglingSessionAutoAI) return;
+    const nextEnabled = !sessionAutoAI;
+    setTogglingSessionAutoAI(true);
+    try {
+      const res = await apiFetch<{
+        device_id: string;
+        auto_ai_enabled: boolean;
+        updated_conversations: number;
+        group_chats_protected: number;
+        message?: string;
+      }>(`/api/v1/gowa/devices/${encodeURIComponent(deviceId)}/auto-ai`, {
+        method: 'POST',
+        body: JSON.stringify({ enabled: nextEnabled }),
+      });
+      setDevices((prev) =>
+        prev.map((d) => (d.id === deviceId ? { ...d, auto_ai_enabled: Boolean(res.auto_ai_enabled) } : d))
+      );
+      if (res.auto_ai_enabled) {
+        toast.success(
+          `Auto AI sesi "${activeDevice?.display_name || deviceId}" AKTIF — ${res.updated_conversations} chat personal otomatis, ${res.group_chats_protected} grup tetap nonaktif.`
+        );
+      } else {
+        toast.info(
+          `Auto AI sesi "${activeDevice?.display_name || deviceId}" NONAKTIF — ${res.updated_conversations} chat personal kembali ke Manual.`
+        );
+      }
+      await loadLiveChats(0, false);
+      if (activeJID) await loadLiveMessages(activeJID);
+    } catch (e) {
+      toast.error(e instanceof ApiError ? e.message : 'Gagal mengubah Auto AI sesi.');
+    } finally {
+      setTogglingSessionAutoAI(false);
+    }
+  };
 
   const handleToggleArchive = async () => {
     if (!activeJID) return;
@@ -832,7 +948,7 @@ export function InboxPage() {
           return;
         }
         const ens = await apiFetch<{ conversation_id: string }>(`/api/v1/gowa/chats/${encodeURIComponent(activeJID)}/ensure-customer`, {
-          method: 'POST', body: JSON.stringify({ name: activeChatName }),
+          method: 'POST', body: JSON.stringify({ name: activeChatName, device_id: deviceId }),
         });
         cID = ens.conversation_id;
         setActiveConvID(cID);
@@ -877,7 +993,7 @@ export function InboxPage() {
         }
         if (!cID) {
           const ens = await apiFetch<{ customer_id: string; conversation_id: string }>(`/api/v1/gowa/chats/${encodeURIComponent(activeJID)}/ensure-customer`, {
-            method: 'POST', body: JSON.stringify({ name: activeChatName }),
+            method: 'POST', body: JSON.stringify({ name: activeChatName, device_id: deviceId }),
           });
           cID = ens.conversation_id;
           setActiveCustomerID(ens.customer_id);
@@ -902,7 +1018,7 @@ export function InboxPage() {
       let custID = activeCustomerID;
       if (!custID && sourceMode === 'live') {
         const ens = await apiFetch<{ customer_id: string }>(`/api/v1/gowa/chats/${encodeURIComponent(activeJID)}/ensure-customer`, {
-          method: 'POST', body: JSON.stringify({ name: activeChatName }),
+          method: 'POST', body: JSON.stringify({ name: activeChatName, device_id: deviceId }),
         });
         custID = ens.customer_id;
         setActiveCustomerID(custID);
@@ -1045,10 +1161,45 @@ export function InboxPage() {
             </div>
           )}
         </div>
-        <div className="inline-flex items-center gap-1.5 rounded-full border-2 border-ink bg-success-bg px-3 py-1 text-[11px] font-black text-success">
-          <ShieldCheck className="h-3.5 w-3.5" />
-          AI Aman: Default Manual (Grup Nonaktif)
-        </div>
+        {user?.role === 'owner' && sourceMode === 'live' && deviceId ? (
+          <button
+            type="button"
+            disabled={togglingSessionAutoAI}
+            onClick={() => void handleToggleSessionAutoAI()}
+            title={
+              sessionAutoAI
+                ? 'Klik untuk menonaktifkan Auto AI pada semua chat personal di sesi ini (grup selalu nonaktif)'
+                : 'Klik untuk mengaktifkan Auto AI pada semua chat personal di sesi ini (grup tetap nonaktif)'
+            }
+            className={cn(
+              'pop-btn inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] font-black transition-colors disabled:opacity-60',
+              sessionAutoAI
+                ? 'bg-mint text-ink hover:bg-mint-soft'
+                : 'bg-paper text-ink hover:bg-lemon'
+            )}
+          >
+            {sessionAutoAI ? (
+              <Bot className="h-3.5 w-3.5" />
+            ) : (
+              <ShieldCheck className="h-3.5 w-3.5" />
+            )}
+            {togglingSessionAutoAI
+              ? 'Memperbarui…'
+              : sessionAutoAI
+                ? 'Auto AI Sesi: AKTIF (Kecuali Grup)'
+                : 'Aktifkan Auto AI 1 Sesi (Kecuali Grup)'}
+          </button>
+        ) : (
+          <div
+            className={cn(
+              'inline-flex items-center gap-1.5 rounded-full border-2 border-ink px-3 py-1 text-[11px] font-black',
+              sessionAutoAI ? 'bg-mint text-ink' : 'bg-success-bg text-success'
+            )}
+          >
+            {sessionAutoAI ? <Bot className="h-3.5 w-3.5" /> : <ShieldCheck className="h-3.5 w-3.5" />}
+            {sessionAutoAI ? 'Auto AI Sesi: AKTIF (Grup Nonaktif)' : 'AI Aman: Default Manual (Grup Nonaktif)'}
+          </div>
+        )}
       </div>
 
       {/* 3-Panel Mint Pop Inbox */}
@@ -1265,7 +1416,7 @@ export function InboxPage() {
               liveMessages.length === 0 ? (
                 <div className="flex h-full items-center justify-center text-sm font-bold text-ink/60">Belum ada pesan tersimpan pada chat ini.</div>
               ) : (
-                liveMessages.map((m) => {
+                liveMessages.map((m, idx) => {
                   const isSticker = m.media_type === 'sticker' && !failedMediaIds[m.id];
                   const isInlineImage = m.media_type === 'image' && !failedMediaIds[m.id];
                   const isStickerOnly = isSticker && !m.content;
@@ -1445,6 +1596,16 @@ export function InboxPage() {
                             <button type="button" title="Tarik/Hapus" onClick={() => handleRevoke(m.id)} className="rounded border border-ink/40 bg-paper px-1.5 py-0.5 text-[10px] font-bold text-danger hover:bg-danger-bg">
                               <Trash2 className="inline h-3 w-3" />
                             </button>
+                            {m.content && (
+                              <button
+                                type="button"
+                                title="Koreksi balasan AI & simpan ke Pelatihan AI"
+                                onClick={() => void openCorrectAIModal(m, idx)}
+                                className="inline-flex items-center gap-1 rounded border border-ink/40 bg-lilac-soft px-1.5 py-0.5 text-[10px] font-black text-ink hover:bg-lilac"
+                              >
+                                <GraduationCap className="h-3 w-3" /> Koreksi AI
+                              </button>
+                            )}
                           </>
                         )}
                         {reactTargetId === m.id && (
@@ -1668,49 +1829,6 @@ export function InboxPage() {
                 </button>
               </div>
             )}
-
-            <div className="mb-2 flex flex-wrap gap-1">
-              {templates.map((t) => {
-                const isPayPill = t.code.toUpperCase() === 'PAY' || (t.trigger_keyword || '').trim().toLowerCase() === '#pay';
-                const useDynamicPay = isPayPill && sourceMode === 'live' && qrisActive;
-                const isSelected = useDynamicPay ? Boolean(parsedPay) || composer.trim().toLowerCase().startsWith('#pay-') : pendingTemplateMedia?.id === t.id;
-                return (
-                  <button
-                    key={t.id || t.code}
-                    type="button"
-                    title={useDynamicPay ? 'QRIS Dinamis — ketik #pay-nominal (mis. #pay-50 atau #pay-50k)' : t.title}
-                    onClick={() => {
-                      setEditTarget(null);
-                      if (useDynamicPay) {
-                        setPendingTemplateMedia(null);
-                        setComposer('#pay-');
-                        setTimeout(() => composerRef.current?.focus(), 0);
-                        return;
-                      }
-                      setComposer(t.body);
-                      if (sourceMode === 'live' && t.has_media && t.media_url) {
-                        setPendingTemplateMedia({
-                          id: t.id,
-                          code: t.code,
-                          title: t.title,
-                          mediaUrl: t.media_url,
-                          filename: t.media_filename || `${t.code.toLowerCase()}.webp`,
-                        });
-                      } else {
-                        setPendingTemplateMedia(null);
-                      }
-                    }}
-                    className={cn(
-                      'inline-flex items-center gap-1 rounded-full border border-ink px-2 py-0.5 text-[10px] font-black transition-colors',
-                      isSelected ? 'bg-lemon shadow-pop-sm' : 'bg-paper hover:bg-lemon-soft'
-                    )}
-                  >
-                    {useDynamicPay ? <QrCode className="h-2.5 w-2.5" /> : t.has_media ? <ImageIcon className="h-2.5 w-2.5" /> : null}
-                    <span>{t.trigger_keyword || `#${t.code.toLowerCase()}`}</span>
-                  </button>
-                );
-              })}
-            </div>
 
             <div className="flex gap-2">
               {sourceMode === 'live' && (
@@ -1940,12 +2058,20 @@ export function InboxPage() {
                                   {renderOrderStatusIcon(meta.icon)}
                                 </span>
                                 <div className="min-w-0 flex-1">
-                                  <div className="truncate text-[13px] font-black leading-tight text-ink">
-                                    {o.title}
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {o.client_order_label && (
+                                      <span className="inline-flex shrink-0 items-center rounded border border-ink bg-lemon px-1.5 py-0.5 text-[9px] font-black leading-none text-ink">
+                                        {o.client_order_label}
+                                      </span>
+                                    )}
+                                    <span className="truncate text-[13px] font-black leading-tight text-ink">
+                                      {o.title}
+                                    </span>
                                   </div>
                                   <div className="mt-1 flex flex-wrap items-center gap-1.5">
                                     <span className="truncate text-[10px] font-bold text-ink/65">
                                       {o.order_code} · {formatRupiah(o.net_amount)}
+                                      {o.page_count ? ` · ${o.page_count} hlm` : ''}
                                     </span>
                                     <span
                                       className={cn(
@@ -1955,6 +2081,16 @@ export function InboxPage() {
                                     >
                                       {meta.label}
                                     </span>
+                                    {o.group_code && (
+                                      <span className="inline-flex shrink-0 items-center rounded-full border border-ink bg-lilac-soft px-1.5 py-0.5 text-[9px] font-black leading-none text-ink">
+                                        Grup {o.group_position || 1}
+                                      </span>
+                                    )}
+                                    {Array.isArray(o.missing_fields) && o.missing_fields.length > 0 && (
+                                      <span className="inline-flex shrink-0 items-center rounded-full border border-ink bg-paper-muted px-1.5 py-0.5 text-[9px] font-black leading-none text-ink/80">
+                                        Kurang: {o.missing_fields.join(', ')}
+                                      </span>
+                                    )}
                                   </div>
                                 </div>
                                 <ChevronDown
@@ -1974,7 +2110,10 @@ export function InboxPage() {
                                     compact
                                     hideHeader
                                     onChanged={() => {
-                                      if (sourceMode === 'live' && activeJID) void loadLiveMessages(activeJID);
+                                      if (sourceMode === 'live' && activeJID) {
+                                        void loadLiveMessages(activeJID);
+                                        void loadLiveChats(0, false);
+                                      }
                                     }}
                                   />
                                 </div>
@@ -2206,6 +2345,80 @@ export function InboxPage() {
               )}
             </div>
           </div>
+        </div>
+      )}
+
+      {correctModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink/55 p-4" role="dialog" aria-modal="true" aria-label="Koreksi Balasan AI">
+          <form onSubmit={handleSaveCorrection} className="pop-card w-full max-w-lg space-y-3 p-5">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="flex items-center gap-2 text-lg font-black">
+                  <span className="inline-flex h-8 w-8 items-center justify-center rounded-[10px] border-2 border-ink bg-lilac">
+                    <GraduationCap className="h-4 w-4" />
+                  </span>
+                  Koreksi Balasan AI
+                </h3>
+                <p className="mt-1 text-xs font-semibold text-ink/70">
+                  Simpan jawaban ideal langsung ke <strong>Hasil Pelatihan</strong> agent <strong>{correctModal.agentName}</strong>.
+                </p>
+              </div>
+              <button type="button" onClick={() => setCorrectModal(null)} className="pop-btn flex h-8 w-8 items-center justify-center bg-paper">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <label className="block text-xs font-black">
+              Pesan Pelanggan (Konteks)
+              <textarea
+                rows={2}
+                required
+                value={correctModal.userMessage}
+                onChange={(e) => setCorrectModal({ ...correctModal, userMessage: e.target.value })}
+                placeholder="Contoh: Kak, mau tanya harga makalah"
+                className="pop-focus mt-1 w-full rounded-[10px] border-2 border-ink bg-paper p-2.5 text-xs font-semibold"
+              />
+            </label>
+
+            {correctModal.aiReply && (
+              <div className="rounded-[10px] border-2 border-dashed border-ink/30 bg-paper-muted p-2.5 text-xs">
+                <div className="text-[10px] font-black uppercase text-ink/55">Balasan Sebelumnya:</div>
+                <div className="mt-0.5 max-h-20 overflow-y-auto whitespace-pre-wrap font-semibold text-ink/75">{correctModal.aiReply}</div>
+              </div>
+            )}
+
+            <label className="block text-xs font-black">
+              Balasan Ideal (Untuk Ditiru AI)
+              <textarea
+                rows={4}
+                required
+                value={correctModal.idealReply}
+                onChange={(e) => setCorrectModal({ ...correctModal, idealReply: e.target.value })}
+                placeholder="Tulis versi jawaban yang seharusnya dikirim AI…"
+                className="pop-focus mt-1 w-full rounded-[10px] border-2 border-ink bg-paper p-2.5 text-xs font-semibold"
+              />
+            </label>
+
+            <label className="block text-xs font-black">
+              Catatan (Opsional)
+              <input
+                type="text"
+                value={correctModal.notes}
+                onChange={(e) => setCorrectModal({ ...correctModal, notes: e.target.value })}
+                placeholder="Mis. Jangan pakai nama profil / nada lebih santai"
+                className="pop-focus mt-1 h-9 w-full rounded-[10px] border-2 border-ink bg-paper px-3 text-xs font-semibold"
+              />
+            </label>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" onClick={() => setCorrectModal(null)} className="pop-btn bg-paper px-4 py-2 text-xs">
+                Batal
+              </button>
+              <button type="submit" disabled={savingCorrection} className="pop-btn inline-flex items-center gap-1.5 bg-mint px-5 py-2 text-xs disabled:opacity-60">
+                <GraduationCap className="h-3.5 w-3.5" /> {savingCorrection ? 'Menyimpan…' : 'Simpan ke Pelatihan AI'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

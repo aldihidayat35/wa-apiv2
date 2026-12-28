@@ -60,6 +60,9 @@ export function BrandsPage() {
     color_token: 'lilac',
     admin_contact_name: '',
     admin_contact_phone: '',
+    dp_min_percent: '20',
+    dp_max_percent: '30',
+    dp_rounding_step: '0',
   });
 
   const loadUsers = useCallback(async () => {
@@ -77,11 +80,16 @@ export function BrandsPage() {
   }, [refreshBrands, loadUsers]);
 
   const openCreate = () => {
-    setForm({ name: '', slug: '', tagline: '', color_token: 'lilac', admin_contact_name: '', admin_contact_phone: '' });
+    setForm({
+      name: '', slug: '', tagline: '', color_token: 'lilac',
+      admin_contact_name: '', admin_contact_phone: '',
+      dp_min_percent: '20', dp_max_percent: '30', dp_rounding_step: '0',
+    });
     setCreateOpen(true);
   };
 
   const openEdit = (b: Brand) => {
+    const ps = (b.payment_settings || {}) as Record<string, unknown>;
     setForm({
       name: b.name,
       slug: b.slug,
@@ -89,6 +97,9 @@ export function BrandsPage() {
       color_token: b.color_token || 'mint',
       admin_contact_name: b.admin_contact_name || '',
       admin_contact_phone: b.admin_contact_phone || '',
+      dp_min_percent: String(ps.dp_min_percent ?? 20),
+      dp_max_percent: String(ps.dp_max_percent ?? 30),
+      dp_rounding_step: String(ps.dp_rounding_step ?? 0),
     });
     setEditing(b);
   };
@@ -117,6 +128,9 @@ export function BrandsPage() {
     if (!editing || !form.name.trim()) return;
     setSaving(true);
     try {
+      const minPct = Math.max(20, Math.min(30, Number(form.dp_min_percent) || 20));
+      const maxPct = Math.max(minPct, Math.min(30, Number(form.dp_max_percent) || 30));
+      const roundStep = Math.max(0, Number(form.dp_rounding_step) || 0);
       await apiFetch(`/api/v1/brands/${editing.id}`, {
         method: 'PUT',
         body: JSON.stringify({
@@ -125,6 +139,14 @@ export function BrandsPage() {
           color_token: form.color_token,
           admin_contact_name: form.admin_contact_name.trim(),
           admin_contact_phone: form.admin_contact_phone.trim(),
+          payment_settings: {
+            ...(editing.payment_settings || {}),
+            dp_min_percent: minPct,
+            dp_max_percent: maxPct,
+            dp_rounding_strategy: roundStep > 0 ? 'fixed_step_in_range' : 'auto_round_in_range',
+            dp_rounding_step: roundStep,
+            dp_rule_configured: true,
+          },
         }),
       });
       await refreshBrands();
@@ -344,6 +366,46 @@ export function BrandsPage() {
                   />
                 </div>
               </div>
+              {editing && (
+                <div className="rounded-xl border-2 border-ink/30 bg-paper-muted/60 p-3">
+                  <div className="mb-2 text-[11px] font-black uppercase">Aturan DP Tahap 1 (20%–30%)</div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <label className="text-[10px] font-black">
+                      Min (%)
+                      <input
+                        type="number"
+                        min={20}
+                        max={30}
+                        value={form.dp_min_percent}
+                        onChange={(e) => setForm((f) => ({ ...f, dp_min_percent: e.target.value }))}
+                        className="mt-0.5 w-full rounded-lg border-2 border-ink bg-paper px-2 py-1 text-xs font-bold"
+                      />
+                    </label>
+                    <label className="text-[10px] font-black">
+                      Max (%)
+                      <input
+                        type="number"
+                        min={20}
+                        max={30}
+                        value={form.dp_max_percent}
+                        onChange={(e) => setForm((f) => ({ ...f, dp_max_percent: e.target.value }))}
+                        className="mt-0.5 w-full rounded-lg border-2 border-ink bg-paper px-2 py-1 text-xs font-bold"
+                      />
+                    </label>
+                    <label className="text-[10px] font-black">
+                      Kelipatan (0=Auto)
+                      <input
+                        type="number"
+                        min={0}
+                        step={1000}
+                        value={form.dp_rounding_step}
+                        onChange={(e) => setForm((f) => ({ ...f, dp_rounding_step: e.target.value }))}
+                        className="mt-0.5 w-full rounded-lg border-2 border-ink bg-paper px-2 py-1 text-xs font-bold"
+                      />
+                    </label>
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="mt-5 flex justify-end gap-2">

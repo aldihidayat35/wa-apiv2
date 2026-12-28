@@ -38,8 +38,11 @@ type Server struct {
 	mediaMu          sync.Mutex
 	mediaInflight    map[string]*mediaFlight
 	lastMediaPrune   atomic.Int64
-	aiDebounceMu     sync.Mutex
-	aiDebounceTimers map[uuid.UUID]*time.Timer
+	aiDebounceMu          sync.Mutex
+	aiDebounceSlots       map[string]*debounceSlot
+	aiDebounceTick        time.Duration
+	aiAutoBatchHook       func(ctx context.Context, batch debouncedBatch) error
+	historyLoaderOverride func(ctx context.Context, brandID, custID, convID uuid.UUID) ClientHistoryContext
 }
 
 func NewServer(cfg *config.Config, pool *pgxpool.Pool, authSvc *auth.Service, gw gateway.WhatsAppGateway, hub *ws.Hub) *Server {
@@ -49,8 +52,9 @@ func NewServer(cfg *config.Config, pool *pgxpool.Pool, authSvc *auth.Service, gw
 		authSvc:          authSvc,
 		gw:               gw,
 		hub:              hub,
-		mediaInflight:    make(map[string]*mediaFlight),
-		aiDebounceTimers: make(map[uuid.UUID]*time.Timer),
+		mediaInflight:   make(map[string]*mediaFlight),
+		aiDebounceSlots: make(map[string]*debounceSlot),
+		aiDebounceTick:  time.Second,
 	}
 	s.router = s.buildRouter()
 	return s
@@ -168,7 +172,7 @@ func (s *Server) buildRouter() chi.Router {
 				ow.Get("/orders", s.handleListOrders)
 				ow.Post("/orders", s.handleCreateOrder)
 				ow.Get("/orders/{id}", s.handleGetOrderDetail)
-				ow.Post("/orders/{id}/cancel", s.handleCancelOrder)
+				ow.Patch("/orders/{id}", s.handlePatchOrderDetails)
 				ow.Post("/orders/{id}/approve-price", s.handleApproveOrderPrice)
 				ow.Post("/orders/{id}/accept-quote", s.handleAcceptQuote)
 				ow.Post("/orders/{id}/link-message", s.handleLinkMessageToOrder)
@@ -216,6 +220,7 @@ func (s *Server) buildRouter() chi.Router {
 				ow.Post("/knowledge", s.handleCreateKnowledge)
 				ow.Post("/knowledge/{id}/publish", s.handlePublishKnowledge)
 				ow.Post("/orders/{id}/brief", s.handleSaveOrderBrief)
+				ow.Post("/orders/{id}/summarize-notes", s.handleSummarizeOrderNotes)
 
 				// F07 Invoices, Reconciliation, Refunds & Dynamic QRIS
 				ow.Get("/settings/qris", s.handleGetQRISSettings)
@@ -271,6 +276,8 @@ func (s *Server) buildRouter() chi.Router {
 					gr.Post("/devices/{device_id}/webhook/sync", s.handleGowaDeviceWebhookSync)
 					gr.Put("/devices/{device_id}/template-package", s.handleAssignSessionTemplatePackage)
 					gr.Put("/devices/{device_id}/ai-agent", s.handleAssignSessionAIAgent)
+					gr.Post("/devices/{device_id}/auto-ai", s.handleGowaToggleSessionAutoAI)
+					gr.Put("/devices/{device_id}/auto-ai", s.handleGowaToggleSessionAutoAI)
 					gr.Put("/devices/{device_id}/brand", s.handleAssignDeviceBrand)
 
 					gr.Post("/chats/{jid}/send-qris", s.handleGowaSendQRIS)
@@ -302,6 +309,7 @@ func (s *Server) buildRouter() chi.Router {
 				cs.Get("/inbox/conversations/{id}/messages", s.handleGetConversationMessages)
 				cs.Post("/inbox/conversations/{id}/messages", s.handleSendConversationMessage)
 				cs.Patch("/inbox/conversations/{id}", s.handleUpdateConversation)
+				cs.Post("/orders/{id}/cancel", s.handleCancelOrder)
 
 				cs.Get("/gowa/chats", s.handleGowaListChats)
 				cs.Get("/gowa/chats/{jid}/messages", s.handleGowaGetChatMessages)
@@ -1404,25 +1412,31 @@ func (s *Server) handleListOrders(w http.ResponseWriter, r *http.Request) {
 	var err error
 	if brandFilter != nil {
 		rows, err = s.pool.Query(r.Context(), `
-			SELECT o.id, o.brand_id, b.name, b.color_token, o.order_code, o.title, c.name, o.status, o.payment_status,
+			SELECT o.id, o.brand_id, b.name, b.color_token, o.order_code, COALESCE(o.client_order_number, 0),
+			       COALESCE(og.group_code, ''), COALESCE(o.topic, ''), o.page_count,
+			       o.title, c.name, o.status, o.payment_status,
 			       o.net_amount, o.paid_amount, o.remaining_amount, o.needs_owner_price, o.deadline_at,
 			       COALESCE(a.status, 'pending_assignment') AS job_status
 			FROM orders o
 			JOIN brands b ON b.id = o.brand_id
 			JOIN customers c ON c.id = o.customer_id
 			LEFT JOIN assignments a ON a.order_id = o.id
+			LEFT JOIN order_groups og ON og.id = o.group_id
 			WHERE o.brand_id = $1 AND ($2 = '' OR LOWER(o.order_code) LIKE '%' || $2 || '%' OR LOWER(o.title) LIKE '%' || $2 || '%' OR LOWER(c.name) LIKE '%' || $2 || '%')
 			ORDER BY o.created_at DESC
 		`, *brandFilter, q)
 	} else {
 		rows, err = s.pool.Query(r.Context(), `
-			SELECT o.id, o.brand_id, b.name, b.color_token, o.order_code, o.title, c.name, o.status, o.payment_status,
+			SELECT o.id, o.brand_id, b.name, b.color_token, o.order_code, COALESCE(o.client_order_number, 0),
+			       COALESCE(og.group_code, ''), COALESCE(o.topic, ''), o.page_count,
+			       o.title, c.name, o.status, o.payment_status,
 			       o.net_amount, o.paid_amount, o.remaining_amount, o.needs_owner_price, o.deadline_at,
 			       COALESCE(a.status, 'pending_assignment') AS job_status
 			FROM orders o
 			JOIN brands b ON b.id = o.brand_id
 			JOIN customers c ON c.id = o.customer_id
 			LEFT JOIN assignments a ON a.order_id = o.id
+			LEFT JOIN order_groups og ON og.id = o.group_id
 			WHERE ($1 = '' OR LOWER(o.order_code) LIKE '%' || $1 || '%' OR LOWER(o.title) LIKE '%' || $1 || '%' OR LOWER(c.name) LIKE '%' || $1 || '%')
 			ORDER BY o.created_at DESC
 		`, q)
@@ -1434,26 +1448,32 @@ func (s *Server) handleListOrders(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 
 	type item struct {
-		ID              uuid.UUID  `json:"id"`
-		BrandID         uuid.UUID  `json:"brand_id"`
-		BrandName       string     `json:"brand_name"`
-		BrandColor      string     `json:"brand_color"`
-		OrderCode       string     `json:"order_code"`
-		Title           string     `json:"title"`
-		CustomerName    string     `json:"customer_name"`
-		Status          string     `json:"status"`
-		PaymentStatus   string     `json:"payment_status"`
-		NetAmount       int64      `json:"net_amount"`
-		PaidAmount      int64      `json:"paid_amount"`
-		RemainingAmount int64      `json:"remaining_amount"`
-		NeedsOwnerPrice bool       `json:"needs_owner_price"`
-		DeadlineAt      *time.Time `json:"deadline_at"`
-		JobStatus       string     `json:"job_status"`
+		ID                uuid.UUID  `json:"id"`
+		BrandID           uuid.UUID  `json:"brand_id"`
+		BrandName         string     `json:"brand_name"`
+		BrandColor        string     `json:"brand_color"`
+		OrderCode         string     `json:"order_code"`
+		ClientOrderNumber int        `json:"client_order_number"`
+		ClientOrderLabel  string     `json:"client_order_label"`
+		GroupCode         string     `json:"group_code"`
+		Topic             string     `json:"topic"`
+		PageCount         *int       `json:"page_count"`
+		Title             string     `json:"title"`
+		CustomerName      string     `json:"customer_name"`
+		Status            string     `json:"status"`
+		PaymentStatus     string     `json:"payment_status"`
+		NetAmount         int64      `json:"net_amount"`
+		PaidAmount        int64      `json:"paid_amount"`
+		RemainingAmount   int64      `json:"remaining_amount"`
+		NeedsOwnerPrice   bool       `json:"needs_owner_price"`
+		DeadlineAt        *time.Time `json:"deadline_at"`
+		JobStatus         string     `json:"job_status"`
 	}
 	items := make([]item, 0)
 	for rows.Next() {
 		var it item
-		if err := rows.Scan(&it.ID, &it.BrandID, &it.BrandName, &it.BrandColor, &it.OrderCode, &it.Title, &it.CustomerName, &it.Status, &it.PaymentStatus, &it.NetAmount, &it.PaidAmount, &it.RemainingAmount, &it.NeedsOwnerPrice, &it.DeadlineAt, &it.JobStatus); err == nil {
+		if err := rows.Scan(&it.ID, &it.BrandID, &it.BrandName, &it.BrandColor, &it.OrderCode, &it.ClientOrderNumber, &it.GroupCode, &it.Topic, &it.PageCount, &it.Title, &it.CustomerName, &it.Status, &it.PaymentStatus, &it.NetAmount, &it.PaidAmount, &it.RemainingAmount, &it.NeedsOwnerPrice, &it.DeadlineAt, &it.JobStatus); err == nil {
+			it.ClientOrderLabel = formatClientOrderNumber(it.ClientOrderNumber)
 			items = append(items, it)
 		}
 	}

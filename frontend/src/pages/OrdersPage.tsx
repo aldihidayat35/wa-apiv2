@@ -13,6 +13,11 @@ interface OrderItem {
   brand_name?: string;
   brand_color?: string;
   order_code: string;
+  client_order_number?: number;
+  client_order_label?: string;
+  group_code?: string;
+  topic?: string;
+  page_count?: number | null;
   title: string;
   customer_name: string;
   status: string;
@@ -204,10 +209,23 @@ export function OrdersPage() {
                     <tr key={o.id} onClick={() => navigate(`/orders/${o.id}`)} className="cursor-pointer transition-colors hover:bg-mint-soft/30">
                       <td className="py-3 pr-3">
                         <div className="flex flex-wrap items-center gap-1.5 font-black">
+                          {o.client_order_label && (
+                            <span className="rounded border border-ink bg-lemon px-1.5 py-0.5 text-[10px] font-black leading-none">
+                              {o.client_order_label}
+                            </span>
+                          )}
                           <span>{o.order_code} · {o.customer_name}</span>
+                          {o.group_code && (
+                            <span className="rounded-full border border-ink bg-lilac-soft px-1.5 py-0.5 text-[9px] font-black leading-none">
+                              {o.group_code}
+                            </span>
+                          )}
                           {o.brand_name && <BrandBadge name={o.brand_name} color={o.brand_color} />}
                         </div>
-                        <div className="text-xs text-ink/70">{o.title}</div>
+                        <div className="text-xs text-ink/70">
+                          {o.title}
+                          {o.page_count ? ` · ${o.page_count} hlm` : ''}
+                        </div>
                       </td>
                       <td className="py-3 pr-3">
                         <span className="rounded-full border border-ink bg-paper-muted px-2 py-0.5 text-[10px] font-black uppercase">{o.status}</span>

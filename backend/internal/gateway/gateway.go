@@ -45,6 +45,7 @@ type SendTextResponse struct {
 
 type SendFileRequest struct {
 	To       string `json:"to"`
+	DeviceID string `json:"device_id,omitempty"`
 	FilePath string `json:"file_path"`
 	Filename string `json:"filename"`
 	Caption  string `json:"caption,omitempty"`
@@ -411,7 +412,11 @@ func (g *LiveGOWAGateway) SendFile(ctx context.Context, r SendFileRequest) (Send
 		return SendTextResponse{}, fmt.Errorf("close multipart writer: %w", err)
 	}
 
-	code, raw, err := g.ProxyMultipart(ctx, endpoint, g.deviceID, mw.FormDataContentType(), &buf)
+	dev := strings.TrimSpace(r.DeviceID)
+	if dev == "" {
+		dev = g.deviceID
+	}
+	code, raw, err := g.ProxyMultipart(ctx, endpoint, dev, mw.FormDataContentType(), &buf)
 	if err != nil {
 		return SendTextResponse{}, err
 	}

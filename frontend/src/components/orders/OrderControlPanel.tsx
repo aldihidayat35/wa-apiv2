@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   Check,
   CheckCircle2,
+  Copy,
   CreditCard,
   Edit3,
   ExternalLink,
@@ -20,6 +21,7 @@ import {
   ShieldAlert,
   Sparkles,
   Upload,
+  XCircle,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
@@ -52,6 +54,23 @@ interface OrderInfo {
   is_repeat_order: boolean;
   needs_owner_price: boolean;
   latest_source: string;
+  agent_stage?: string | null;
+  summary_text?: string | null;
+  summary_version?: number;
+  client_confirmed_summary_version?: number | null;
+  dp_offered_amount?: number | null;
+  client_order_number?: number;
+  client_order_label?: string;
+  group_id?: string | null;
+  group_code?: string;
+  group_position?: number;
+  topic?: string;
+  description?: string;
+  page_count?: number | null;
+  special_instructions?: string;
+  version?: number;
+  missing_fields?: string[];
+  brief_notes?: Array<{ text: string; attachment_name?: string; scope?: string }>;
 }
 
 interface QuoteRow {
@@ -158,8 +177,27 @@ interface BriefInfo {
   worker_visible_summary: string;
 }
 
+interface RevisionApprovalRow {
+  id: string;
+  status: string;
+  revision_summary: string;
+  reject_reason: string;
+  decided_at?: string | null;
+  created_at: string;
+}
+
+interface ChangeHistoryRow {
+  id: string;
+  action_type: string;
+  source_message_ref: string;
+  note: string;
+  created_at: string;
+}
+
 interface OrderDetailPayload {
   order: OrderInfo;
+  change_history?: ChangeHistoryRow[];
+  revision_approvals?: RevisionApprovalRow[];
   quotes: QuoteRow[];
   invoices: InvoiceRow[];
   payments: PaymentRow[];
@@ -254,6 +292,14 @@ export function OrderControlPanel({
   const [jobDeadline, setJobDeadline] = useState('');
   const [jobSummary, setJobSummary] = useState('');
 
+  // Stage 3 structured detail inline editor & history
+  const [editStage3Open, setEditStage3Open] = useState(false);
+  const [editTopic, setEditTopic] = useState('');
+  const [editPages, setEditPages] = useState('');
+  const [editSpec, setEditSpec] = useState('');
+  const [savingStage3, setSavingStage3] = useState(false);
+  const [showChangeHist, setShowChangeHist] = useState(false);
+
   // Fast-track owner self-complete queue
   const [uploading, setUploading] = useState(false);
   const [selectedAssets, setSelectedAssets] = useState<Record<string, { checked: boolean; caption: string; send_as: 'document' | 'media' }>>({});
@@ -270,6 +316,45 @@ export function OrderControlPanel({
   const [revOpen, setRevOpen] = useState(false);
   const [revNotes, setRevNotes] = useState('');
   const [revAddon, setRevAddon] = useState('0');
+  const [copiedCard, setCopiedCard] = useState<'order' | 'revision' | null>(null);
+  const [summarizingNotes, setSummarizingNotes] = useState(false);
+
+  const copyToClipboard = useCallback(async (text: string, kind: 'order' | 'revision') => {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedCard(kind);
+      window.setTimeout(() => setCopiedCard((prev) => (prev === kind ? null : prev)), 2000);
+      toast.success(kind === 'order' ? 'Catatan Order disalin (tanpa data pribadi klien).' : 'Catatan Revisi disalin (siap tempel ke worker).');
+    } catch {
+      toast.error('Gagal menyalin teks ke clipboard.');
+    }
+  }, [toast]);
+
+  const handleRefreshSummaryFromChat = useCallback(async () => {
+    if (!orderId) return;
+    setSummarizingNotes(true);
+    try {
+      await apiFetch(`/api/v1/orders/${orderId}/summarize-notes`, { method: 'POST' });
+      await load();
+      toast.success('Catatan Order berhasil diperbarui dari riwayat chat.');
+    } catch (e2) {
+      toast.error(e2 instanceof ApiError ? e2.message : 'Gagal merangkum catatan order dari chat.');
+    } finally {
+      setSummarizingNotes(false);
+    }
+  }, [orderId, toast]);
 
   // Refund & Cancel
   const [refundOpen, setRefundOpen] = useState(false);
@@ -277,7 +362,34 @@ export function OrderControlPanel({
   const [refundAmt, setRefundAmt] = useState('');
   const [refundReason, setRefundReason] = useState('');
   const [cancelOpen, setCancelOpen] = useState(false);
+  const [cancelModalOpen, setCancelModalOpen] = useState(false);
   const [cancelReason, setCancelReason] = useState('');
+  const [cancelNotifyWA, setCancelNotifyWA] = useState(true);
+  const [cancelMessage, setCancelMessage] = useState('');
+  const [cancelMessageDirty, setCancelMessageDirty] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+
+  const buildDefaultCancelMessage = useCallback((ord: OrderInfo, reason: string) => {
+    const labelBase = ord.client_order_label?.trim()
+      ? ord.title?.trim()
+        ? `${ord.client_order_label.trim()} — ${ord.title.trim()}`
+        : ord.client_order_label.trim()
+      : ord.title?.trim() || 'pesanan Anda';
+    const r = reason.trim();
+    if (r) {
+      return `Halo Kak, kami informasikan bahwa pesanan ${labelBase} telah dibatalkan.\n\nAlasan: ${r}\n\nJika Kakak ingin memesan kembali atau ada yang ingin ditanyakan, silakan hubungi kami kapan saja ya 😊`;
+    }
+    return `Halo Kak, kami informasikan bahwa pesanan ${labelBase} telah dibatalkan.\n\nJika Kakak ingin memesan kembali atau ada yang ingin ditanyakan, silakan hubungi kami kapan saja ya 😊`;
+  }, []);
+
+  const openCancelModal = useCallback(() => {
+    if (!data?.order) return;
+    setCancelReason('');
+    setCancelNotifyWA(true);
+    setCancelMessageDirty(false);
+    setCancelMessage(buildDefaultCancelMessage(data.order, ''));
+    setCancelModalOpen(true);
+  }, [data, buildDefaultCancelMessage]);
 
   const load = useCallback(async () => {
     if (!orderId) return;
@@ -674,16 +786,38 @@ export function OrderControlPanel({
 
   const handleCancelOrder = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (cancelling) return;
+    setCancelling(true);
     try {
-      await apiFetch(`/api/v1/orders/${orderId}/cancel`, {
+      const res = await apiFetch<{
+        status: string;
+        notified?: boolean;
+        notify_error?: string;
+      }>(`/api/v1/orders/${orderId}/cancel`, {
         method: 'POST',
-        body: JSON.stringify({ reason: cancelReason || 'Dibatalkan oleh owner' }),
+        body: JSON.stringify({
+          reason: cancelReason.trim(),
+          device_id: deviceId || undefined,
+          notify_customer: cancelNotifyWA,
+          custom_message: cancelNotifyWA ? cancelMessage.trim() : '',
+        }),
       });
-      setCancelOpen(false); setCancelReason('');
-      toast.success('Pesanan dibatalkan & jadwal pengingat terkait dihentikan.');
+      setCancelOpen(false);
+      setCancelModalOpen(false);
+      setCancelReason('');
+      setCancelMessageDirty(false);
+      if (cancelNotifyWA && res.notified) {
+        toast.success('Pesanan dibatalkan & pemberitahuan terkirim ke WhatsApp klien.');
+      } else if (cancelNotifyWA && !res.notified) {
+        toast.error(`Pesanan dibatalkan, tetapi pesan WA gagal dikirim: ${res.notify_error || 'koneksi WA terputus'}`);
+      } else {
+        toast.success('Pesanan dibatalkan & jadwal pengingat terkait dihentikan.');
+      }
       await refresh();
     } catch (e2) {
       toast.error(e2 instanceof ApiError ? e2.message : 'Gagal membatalkan pesanan.');
+    } finally {
+      setCancelling(false);
     }
   };
 
@@ -707,17 +841,20 @@ export function OrderControlPanel({
   const isRevisionMode = assignment?.status === 'revision_requested';
   const revAddonNum = Number(revAddon) || 0;
 
-  // 4-step stepper state
+  // 5-step stepper state
   const step1Done = order.payment_status === 'dp_paid' || order.payment_status === 'paid_full';
   const step2Done = Boolean(order.approved_submission_id);
-  const step3Done = Boolean(order.approved_submission_id) && order.payment_status === 'paid_full';
-  const step4Done = order.status === 'closed';
+  const step3Done = Boolean(order.approved_submission_id);
+  const step4Done = Boolean(order.approved_submission_id) && order.payment_status === 'paid_full';
+  const step5Done = order.status === 'closed';
+  const isCancelled = order.status === 'cancelled';
 
   const steps = [
-    { num: 1, label: compact ? 'Bayar Awal' : 'Pembayaran Awal', done: step1Done, active: !step1Done && order.status !== 'cancelled' },
-    { num: 2, label: 'Pengerjaan', done: step2Done, active: step1Done && !step2Done && order.status !== 'cancelled' },
-    { num: 3, label: compact ? 'Hasil & Lunas' : 'Hasil & Pelunasan', done: step3Done, active: (assignment?.status === 'awaiting_review' || (step2Done && order.remaining_amount > 0)) && order.status !== 'cancelled' },
-    { num: 4, label: 'Selesai', done: step4Done, active: step3Done && !step4Done && order.status !== 'cancelled' },
+    { num: 1, label: compact ? 'Bayar Awal' : 'Pembayaran Awal', done: step1Done, active: !step1Done && !isCancelled },
+    { num: 2, label: 'Pengerjaan', done: step2Done, active: step1Done && !step2Done && !isCancelled },
+    { num: 3, label: compact ? 'Tugas Selesai' : 'Tugas Selesai (Terkunci)', done: step3Done, active: (assignment?.status === 'awaiting_review' || (step3Done && order.remaining_amount > 0)) && !step4Done && !isCancelled },
+    { num: 4, label: compact ? 'Hasil & Lunas' : 'Hasil & Pelunasan', done: step4Done, active: step3Done && !step4Done && !isCancelled },
+    { num: 5, label: 'Selesai', done: step5Done, active: step4Done && !step5Done && !isCancelled },
   ];
 
   const renderRevisionForm = (onCancel?: () => void) => (
@@ -768,13 +905,24 @@ export function OrderControlPanel({
             <span>Total <strong className="font-black text-ink">{formatRupiah(order.net_amount)}</strong></span>
             <span>· Sisa <strong className={cn('font-black', order.remaining_amount > 0 ? 'text-danger' : 'text-success')}>{formatRupiah(order.remaining_amount)}</strong></span>
           </div>
-          <button
-            type="button"
-            onClick={() => navigate(`/orders/${order.id}`)}
-            className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-ink bg-paper-muted px-2 py-0.5 text-[10px] font-black text-ink hover:bg-mint-soft"
-          >
-            Detail Penuh <ExternalLink className="h-2.5 w-2.5" />
-          </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {order.status !== 'closed' && order.status !== 'cancelled' && (
+              <button
+                type="button"
+                onClick={openCancelModal}
+                className="inline-flex shrink-0 items-center gap-1 rounded-full border border-ink bg-danger-bg px-2 py-0.5 text-[10px] font-black text-danger transition-colors hover:bg-danger hover:text-paper"
+              >
+                <XCircle className="h-3 w-3" /> Batalkan
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => navigate(`/orders/${order.id}`)}
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-ink bg-paper-muted px-2 py-0.5 text-[10px] font-black text-ink hover:bg-mint-soft"
+            >
+              Detail Penuh <ExternalLink className="h-2.5 w-2.5" />
+            </button>
+          </div>
         </div>
       ) : (
         <div className={cn('rounded-[12px] border-2 border-ink bg-paper', compact ? 'p-3' : 'pop-card p-4')}>
@@ -789,6 +937,11 @@ export function OrderControlPanel({
                 <span className="rounded-full border-2 border-ink bg-lemon px-2 py-0.5 text-[10px] font-black">{order.order_code}</span>
                 {order.is_repeat_order && <span className="rounded-full border border-ink bg-lilac-soft px-1.5 py-0.5 text-[9px] font-black">REPEAT</span>}
                 {order.needs_owner_price && <span className="rounded-full border border-ink bg-danger-bg px-1.5 py-0.5 text-[9px] font-black text-danger">BUTUH HARGA</span>}
+                {order.agent_stage && (
+                  <span className="rounded-full border border-ink bg-mint-soft px-2 py-0.5 text-[9px] font-black">
+                    TAHAP 1: {order.agent_stage.replace(/_/g, ' ')}
+                  </span>
+                )}
                 {compact && (
                   <button
                     type="button"
@@ -809,13 +962,24 @@ export function OrderControlPanel({
             </div>
 
             {!compact && (
-              <button
-                type="button"
-                onClick={() => navigate(`/inbox?jid=${encodeURIComponent(order.customer_wa_jid)}`)}
-                className="pop-btn inline-flex items-center gap-1.5 bg-mint px-3 py-1.5 text-xs"
-              >
-                <MessageSquare className="h-3.5 w-3.5" /> Buka Chat WA
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {order.status !== 'closed' && order.status !== 'cancelled' && (
+                  <button
+                    type="button"
+                    onClick={openCancelModal}
+                    className="pop-btn inline-flex items-center gap-1.5 bg-danger-bg px-3 py-1.5 text-xs text-danger hover:bg-danger hover:text-paper"
+                  >
+                    <XCircle className="h-3.5 w-3.5" /> Batalkan Order
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => navigate(`/inbox?jid=${encodeURIComponent(order.customer_wa_jid)}`)}
+                  className="pop-btn inline-flex items-center gap-1.5 bg-mint px-3 py-1.5 text-xs"
+                >
+                  <MessageSquare className="h-3.5 w-3.5" /> Buka Chat WA
+                </button>
+              </div>
             )}
           </div>
 
@@ -920,6 +1084,256 @@ export function OrderControlPanel({
           })}
         </div>
       </div>
+
+      {/* === STAGE 3: NOMOR KLIEN, GRUP, DETAIL TERSTRUKTUR & RIWAYAT === */}
+      <div className={cn('rounded-[12px] border-2 border-ink bg-paper p-3 space-y-2', compact ? 'text-[11px]' : 'text-xs')}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {order.client_order_label && (
+              <span className="rounded border border-ink bg-lemon px-2 py-0.5 text-[10px] font-black text-ink">
+                {order.client_order_label}
+              </span>
+            )}
+            <span className="rounded border border-ink/40 bg-paper-muted px-1.5 py-0.5 text-[10px] font-bold text-ink/75">
+              ID: {order.order_code}
+            </span>
+            {order.group_code && (
+              <span className="rounded-full border border-ink bg-lilac-soft px-2 py-0.5 text-[10px] font-black text-ink">
+                {order.group_code} (#{order.group_position || 1})
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setEditTopic(order.topic || '');
+                setEditPages(order.page_count ? String(order.page_count) : '');
+                setEditSpec(order.special_instructions || '');
+                setEditStage3Open((v) => !v);
+              }}
+              className="rounded-[6px] border border-ink bg-mint-soft px-2 py-0.5 text-[10px] font-black hover:bg-mint"
+            >
+              {editStage3Open ? 'Tutup' : 'Ubah Detail'}
+            </button>
+            {Array.isArray(data.change_history) && data.change_history.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowChangeHist((v) => !v)}
+                className="rounded-[6px] border border-ink bg-paper-muted px-2 py-0.5 text-[10px] font-black hover:bg-lemon-soft"
+              >
+                Riwayat ({data.change_history.length})
+              </button>
+            )}
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-semibold text-ink/85">
+          {order.topic && <span>Topik: <strong className="font-black text-ink">{order.topic}</strong></span>}
+          {order.page_count ? <span>Halaman: <strong className="font-black text-ink">{order.page_count}</strong></span> : null}
+          {order.special_instructions && <span>Ketentuan: <strong className="font-black text-ink">{order.special_instructions}</strong></span>}
+          {Array.isArray(order.missing_fields) && order.missing_fields.length > 0 && (
+            <span className="text-danger font-black">Belum lengkap: {order.missing_fields.join(', ')}</span>
+          )}
+        </div>
+        {editStage3Open && (
+          <form
+            className="grid grid-cols-1 gap-2 rounded-[8px] border border-ink bg-paper-muted p-2 sm:grid-cols-3"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setSavingStage3(true);
+              try {
+                await apiFetch(`/api/v1/orders/${orderId}`, {
+                  method: 'PATCH',
+                  body: JSON.stringify({
+                    expected_version: order.version,
+                    topic: editTopic,
+                    page_count: editPages.trim() ? Number(editPages) : 0,
+                    special_instructions: editSpec,
+                  }),
+                });
+                setEditStage3Open(false);
+                toast.success('Detail pesanan diperbarui.');
+                await refresh();
+              } catch (e2) {
+                toast.error(e2 instanceof ApiError ? e2.message : 'Gagal memperbarui detail pesanan.');
+              } finally {
+                setSavingStage3(false);
+              }
+            }}
+          >
+            <input
+              placeholder="Topik / Judul"
+              value={editTopic}
+              onChange={(e) => setEditTopic(e.target.value)}
+              className="h-8 rounded-[6px] border border-ink bg-paper px-2 text-xs font-bold"
+            />
+            <input
+              type="number"
+              min={0}
+              placeholder="Jumlah halaman"
+              value={editPages}
+              onChange={(e) => setEditPages(e.target.value)}
+              className="h-8 rounded-[6px] border border-ink bg-paper px-2 text-xs font-bold"
+            />
+            <div className="flex gap-1.5">
+              <input
+                placeholder="Ketentuan khusus"
+                value={editSpec}
+                onChange={(e) => setEditSpec(e.target.value)}
+                className="h-8 min-w-0 flex-1 rounded-[6px] border border-ink bg-paper px-2 text-xs font-bold"
+              />
+              <button type="submit" disabled={savingStage3} className="pop-btn h-8 bg-lemon px-2.5 text-[10px]">
+                {savingStage3 ? '…' : 'Simpan'}
+              </button>
+            </div>
+          </form>
+        )}
+        {showChangeHist && Array.isArray(data.change_history) && data.change_history.length > 0 && (
+          <div className="max-h-36 space-y-1 overflow-y-auto rounded-[8px] border border-ink bg-paper-muted p-2">
+            {data.change_history.map((ch) => (
+              <div key={ch.id} className="flex items-start justify-between gap-2 text-[10px] font-semibold">
+                <span>
+                  <strong className="font-black text-ink">{ch.action_type}</strong>
+                  {ch.note ? ` — ${ch.note}` : ''}
+                </span>
+                <span className="shrink-0 text-ink/55">{formatDateTimeID(ch.created_at, timezone)}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* === WORKER-READY NOTES: CATATAN ORDER & CATATAN REVISI === */}
+      {(() => {
+        const orderNotesText = (order.summary_text || brief?.worker_visible_summary || brief?.specs || '').trim();
+        const clientInputAssets = assets.filter((a) => a.kind === 'customer_input');
+        const latestRevApproval = (data.revision_approvals || []).find((r) => r.status === 'pending' || r.status === 'approved');
+        let latestReviewRevText = '';
+        for (const sub of submissions) {
+          const hit = (sub.reviews || []).find((rv) => rv.decision === 'revision_requested' && rv.notes?.trim());
+          if (hit?.notes?.trim()) {
+            latestReviewRevText = hit.notes.trim();
+            break;
+          }
+        }
+        const revisionNotesText = (
+          (assignment?.status === 'revision_requested' && assignment.hold_reason?.trim()) ||
+          latestRevApproval?.revision_summary?.trim() ||
+          latestReviewRevText ||
+          ''
+        );
+        const revisionBadge = assignment?.status === 'revision_requested'
+          ? { label: 'Revisi Aktif', cls: 'bg-lemon text-ink' }
+          : latestRevApproval?.status === 'pending'
+          ? { label: 'Menunggu ACC Owner', cls: 'bg-lilac-soft text-ink' }
+          : { label: 'Tercatat', cls: 'bg-mint-soft text-ink' };
+
+        const orderCopyParts = [
+          `[ORDER ${order.order_code}]`,
+          `Layanan: ${order.title}`,
+          '',
+          'Catatan Order:',
+          orderNotesText || '(Belum dirangkum)',
+        ];
+        if (clientInputAssets.length > 0) {
+          orderCopyParts.push('', 'File Lampiran Klien:', ...clientInputAssets.map((a) => `- ${a.filename}`));
+        }
+        const orderCopyText = orderCopyParts.join('\n');
+        const revisionCopyText = `[REVISI ${order.order_code}]\nLayanan: ${order.title}\n\nCatatan Revisi:\n${revisionNotesText}`;
+
+        return (
+          <div className="space-y-2">
+            {/* Card 1: Catatan Order */}
+            <section className="rounded-[12px] border-2 border-ink bg-mint-soft/40 p-3 shadow-pop-sm">
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <FileText className="h-3.5 w-3.5 text-ink" strokeWidth={2.5} />
+                  <h4 className="text-[11px] font-black uppercase tracking-wide text-ink">Catatan Order</h4>
+                  {order.summary_version ? (
+                    <span className="rounded-full border border-ink bg-paper px-1.5 py-0.5 text-[9px] font-black text-ink">
+                      v{order.summary_version}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={summarizingNotes}
+                    onClick={() => void handleRefreshSummaryFromChat()}
+                    className="pop-btn inline-flex items-center gap-1 bg-paper px-2 py-1 text-[10px] font-black text-ink hover:bg-lemon-soft disabled:opacity-60"
+                    title="Rangkum ulang catatan order dari seluruh riwayat chat"
+                  >
+                    <RefreshCw className={cn('h-3 w-3', summarizingNotes && 'animate-spin')} />
+                    {summarizingNotes ? 'Merangkum…' : 'Perbarui dari Chat'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!orderNotesText && clientInputAssets.length === 0}
+                    onClick={() => void copyToClipboard(orderCopyText, 'order')}
+                    className="pop-btn inline-flex items-center gap-1 bg-lemon px-2 py-1 text-[10px] font-black text-ink hover:brightness-95 disabled:opacity-50"
+                    title="Salin format siap-tempel untuk worker (tanpa nama/nomor/harga klien)"
+                  >
+                    {copiedCard === 'order' ? <Check className="h-3 w-3" strokeWidth={3} /> : <Copy className="h-3 w-3" />}
+                    {copiedCard === 'order' ? 'Tersalin' : 'Salin'}
+                  </button>
+                </div>
+              </div>
+
+              {orderNotesText ? (
+                <div className="mt-2 whitespace-pre-wrap rounded-[8px] border border-ink/25 bg-paper px-2.5 py-2 text-xs font-semibold leading-relaxed text-ink">
+                  {orderNotesText}
+                </div>
+              ) : (
+                <div className="mt-2 rounded-[8px] border border-dashed border-ink/30 bg-paper/70 px-2.5 py-2 text-[11px] font-bold text-ink/60">
+                  Belum ada ringkasan catatan order. Klik <strong>Perbarui dari Chat</strong> agar AI menyimpulkan kebutuhan order untuk worker.
+                </div>
+              )}
+
+              {clientInputAssets.length > 0 && (
+                <div className="mt-2 flex flex-wrap gap-1">
+                  {clientInputAssets.map((a) => (
+                    <span
+                      key={a.id}
+                      className="inline-flex max-w-full items-center gap-1 truncate rounded-full border border-ink bg-paper px-2 py-0.5 text-[10px] font-bold text-ink"
+                      title={a.filename}
+                    >
+                      <Paperclip className="h-2.5 w-2.5 shrink-0" />
+                      <span className="truncate">{a.filename}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* Card 2: Catatan Revisi (shown when active, pending, or recorded revision exists) */}
+            {revisionNotesText && (
+              <section className="rounded-[12px] border-2 border-ink bg-lemon-soft/75 p-3 shadow-pop-sm">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <RotateCcw className="h-3.5 w-3.5 text-ink" strokeWidth={2.5} />
+                    <h4 className="text-[11px] font-black uppercase tracking-wide text-ink">Catatan Revisi</h4>
+                    <span className={cn('rounded-full border border-ink px-2 py-0.5 text-[9px] font-black', revisionBadge.cls)}>
+                      {revisionBadge.label}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void copyToClipboard(revisionCopyText, 'revision')}
+                    className="pop-btn inline-flex items-center gap-1 bg-mint px-2 py-1 text-[10px] font-black text-ink hover:brightness-95"
+                    title="Salin catatan revisi siap-tempel untuk worker"
+                  >
+                    {copiedCard === 'revision' ? <Check className="h-3 w-3" strokeWidth={3} /> : <Copy className="h-3 w-3" />}
+                    {copiedCard === 'revision' ? 'Tersalin' : 'Salin'}
+                  </button>
+                </div>
+                <div className="mt-2 whitespace-pre-wrap rounded-[8px] border border-ink/25 bg-paper px-2.5 py-2 text-xs font-semibold leading-relaxed text-ink">
+                  {revisionNotesText}
+                </div>
+              </section>
+            )}
+          </div>
+        );
+      })()}
 
       {/* === SINGLE PROMINENT "AKSI BERIKUTNYA" CARD === */}
       {order.status === 'cancelled' ? (
@@ -1548,7 +1962,7 @@ export function OrderControlPanel({
                 <button type="button" onClick={() => setRefundOpen((v) => !v)} className="pop-btn flex-1 bg-paper py-1.5 text-[11px]">Catat Refund</button>
               )}
               {order.status !== 'closed' && order.status !== 'cancelled' && (
-                <button type="button" onClick={() => setCancelOpen((v) => !v)} className="pop-btn flex-1 bg-danger-bg py-1.5 text-[11px] text-danger">Batalkan Order</button>
+                <button type="button" onClick={openCancelModal} className="pop-btn flex-1 bg-danger-bg py-1.5 text-[11px] text-danger">Batalkan Order</button>
               )}
             </div>
             {refundOpen && (
@@ -1715,6 +2129,94 @@ export function OrderControlPanel({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Modal: Konfirmasi Pembatalan Pesanan & Pesan WA */}
+      {cancelModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink/45 p-4" role="dialog" aria-modal="true">
+          <form onSubmit={handleCancelOrder} className="pop-card max-h-[92vh] w-full max-w-lg overflow-y-auto p-5">
+            <h3 className="flex items-center gap-2 text-lg font-black text-danger">
+              <XCircle className="h-5 w-5" /> Konfirmasi Pembatalan Pesanan
+            </h3>
+            <div className="mt-2.5 space-y-0.5 rounded-[10px] border-2 border-ink bg-danger-bg/40 p-3 text-xs font-bold text-ink">
+              <div>
+                Pesanan:{' '}
+                <span className="font-black">
+                  {order.client_order_label ? `${order.client_order_label} — ` : ''}
+                  {order.title}
+                </span>
+              </div>
+              <div className="text-[11px] text-ink/75">
+                Klien: {order.customer_name} ({maskPhone(order.customer_phone)}) · Tagihan belum dibayar & jadwal pengingat otomatis dibatalkan.
+              </div>
+            </div>
+
+            <label className="mt-3 block text-[11px] font-black uppercase text-ink">
+              Alasan Pembatalan (opsional)
+              <input
+                type="text"
+                placeholder="Contoh: Atas permintaan klien / jadwal tidak mencukupi"
+                value={cancelReason}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setCancelReason(next);
+                  if (!cancelMessageDirty) {
+                    setCancelMessage(buildDefaultCancelMessage(order, next));
+                  }
+                }}
+                className="pop-focus mt-0.5 h-9 w-full rounded-[10px] border-2 border-ink bg-paper px-3 text-xs font-bold"
+              />
+            </label>
+
+            <label className="mt-3 flex cursor-pointer items-center gap-2 rounded-[10px] border-2 border-ink bg-paper-muted px-3 py-2 text-xs font-black text-ink">
+              <input
+                type="checkbox"
+                checked={cancelNotifyWA}
+                onChange={(e) => setCancelNotifyWA(e.target.checked)}
+                className="h-4 w-4 accent-ink"
+              />
+              Kirim pesan pembatalan ke WhatsApp klien
+            </label>
+
+            {cancelNotifyWA && (
+              <label className="mt-3 block text-[11px] font-black uppercase text-ink">
+                Pesan yang akan dikirim ke klien
+                <textarea
+                  rows={5}
+                  value={cancelMessage}
+                  onChange={(e) => {
+                    setCancelMessageDirty(true);
+                    setCancelMessage(e.target.value);
+                  }}
+                  className="pop-focus mt-0.5 w-full rounded-[10px] border-2 border-ink bg-paper p-2.5 text-xs font-bold leading-relaxed"
+                />
+              </label>
+            )}
+
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={cancelling}
+                onClick={() => setCancelModalOpen(false)}
+                className="pop-btn bg-paper px-4 py-1.5 text-xs disabled:opacity-60"
+              >
+                Tutup
+              </button>
+              <button
+                type="submit"
+                disabled={cancelling}
+                className="pop-btn inline-flex items-center gap-1.5 bg-danger px-4 py-1.5 text-xs text-paper disabled:opacity-60"
+              >
+                <XCircle className="h-3.5 w-3.5" />
+                {cancelling
+                  ? 'Membatalkan…'
+                  : cancelNotifyWA
+                    ? 'Ya, Batalkan & Kirim Pesan'
+                    : 'Ya, Batalkan Pesanan'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

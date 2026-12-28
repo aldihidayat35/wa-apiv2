@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/projekgowa/app/internal/auth"
 	"github.com/projekgowa/app/internal/gateway"
+	"github.com/projekgowa/app/internal/ws"
 )
 
 func (s *Server) isAssignedWorker(ctx context.Context, orderID, userID uuid.UUID) bool {
@@ -495,6 +496,23 @@ func (s *Server) queueAndAttemptDelivery(ctx context.Context, orderID uuid.UUID)
 		`, uuid.New(), orderID, subID, f.sfID, recipientJID, f.sortOrd)
 	}
 
+	// Resolve conversation & submission version once so every delivered file is logged into messages
+	// (preventing AI from thinking a delivered file/revision is still in progress!).
+	var orderConvIDPtr *uuid.UUID
+	var orderCode, orderConvDev string
+	var subVer int
+	_ = s.pool.QueryRow(ctx, `
+		SELECT o.conversation_id, o.order_code, COALESCE(cv.gateway_device_id, ''),
+		       COALESCE((SELECT version FROM submissions WHERE id = $2), 1)
+		FROM orders o
+		LEFT JOIN conversations cv ON cv.id = o.conversation_id
+		WHERE o.id = $1
+	`, orderID, subID).Scan(&orderConvIDPtr, &orderCode, &orderConvDev, &subVer)
+	var orderConvID uuid.UUID
+	if orderConvIDPtr != nil {
+		orderConvID = *orderConvIDPtr
+	}
+
 	// Process queued or retryable failed rows sequentially (NEVER resend sent_gateway/delivered/needs_reconciliation!)
 	sentCount, failedCount, uncertainCount, queuedCount := 0, 0, 0, 0
 	for _, f := range files {
@@ -526,8 +544,20 @@ func (s *Server) queueAndAttemptDelivery(ctx context.Context, orderID uuid.UUID)
 		if uploadRoot == "" {
 			uploadRoot = ".local/uploads"
 		}
+		var sendDev string
+		_ = s.pool.QueryRow(ctx, `
+			SELECT COALESCE(cv.gateway_device_id, '')
+			FROM orders o
+			LEFT JOIN conversations cv ON cv.id = o.conversation_id
+			WHERE o.id = $1
+		`, orderID).Scan(&sendDev)
+		if live, ok := s.liveGOWA(); ok {
+			sendDev = s.resolveLiveSendDevice(ctx, live, sendDev)
+		}
+
 		resp, sendErr := s.gw.SendFile(ctx, gateway.SendFileRequest{
 			To:       recipientJID,
+			DeviceID: sendDev,
 			FilePath: filepath.Join(uploadRoot, f.key),
 			Filename: f.filename,
 			Caption:  f.caption,
@@ -548,6 +578,53 @@ func (s *Server) queueAndAttemptDelivery(ctx context.Context, orderID uuid.UUID)
 			UPDATE deliveries SET status='sent_gateway', gateway_message_id=$2, attempts=attempts+1, last_error='', sent_at=NOW(), updated_at=NOW()
 			WHERE id=$1
 		`, dID, resp.GatewayMessageID)
+
+		if orderConvID != uuid.Nil {
+			now := time.Now().UTC()
+			labelPrefix := fmt.Sprintf("[File Hasil v%d Terkirim: %s]", subVer, f.filename)
+			if subVer >= 2 {
+				labelPrefix = fmt.Sprintf("[File Revisi v%d Terkirim: %s]", subVer, f.filename)
+			}
+			msgBody := labelPrefix
+			if capTxt := strings.TrimSpace(f.caption); capTxt != "" {
+				msgBody = labelPrefix + "\n" + capTxt
+			}
+			contentType := "document"
+			if f.sendAs == "media" {
+				contentType = "image"
+			}
+			msgID := uuid.New()
+			acct := sendDev
+			if acct == "" {
+				acct = orderConvDev
+			}
+			_, _ = s.pool.Exec(ctx, `
+				INSERT INTO messages (id, conversation_id, gateway_account, gateway_message_id, direction, origin, content_type, body, delivery_status, sent_at)
+				VALUES ($1, $2, $3, NULLIF($4, ''), 'outbound', 'owner_ui', $5, $6, 'sent', $7)
+				ON CONFLICT (gateway_account, gateway_message_id) WHERE gateway_message_id IS NOT NULL DO NOTHING
+			`, msgID, orderConvID, acct, resp.GatewayMessageID, contentType, msgBody, now)
+			preview := msgBody
+			if len([]rune(preview)) > 90 {
+				preview = string([]rune(preview)[:90]) + "…"
+			}
+			_, _ = s.pool.Exec(ctx, `UPDATE conversations SET last_message_at=$2, last_message_preview=$3, updated_at=NOW() WHERE id=$1`, orderConvID, now, preview)
+			if acct != "" && recipientJID != "" {
+				upsertChatLastMessage(ctx, s.pool, chatLastMsgRow{
+					DeviceID:    acct,
+					ChatJID:     recipientJID,
+					MessageID:   resp.GatewayMessageID,
+					SenderName:  "Anda",
+					IsFromMe:    true,
+					Content:     msgBody,
+					MediaType:   contentType,
+					Filename:    f.filename,
+					MessageTime: now,
+				})
+			}
+			s.hub.BroadcastToRoles(ws.Event{Type: "inbox.message", Payload: map[string]any{
+				"conversation_id": orderConvID, "message_id": msgID, "origin": "owner_ui", "body": msgBody,
+			}}, "owner")
+		}
 		sentCount++
 	}
 

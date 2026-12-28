@@ -14,30 +14,36 @@ import (
 )
 
 type effectiveAIConfig struct {
-	GlobalEnabled bool
-	Mode          string
-	BaseURL       string
-	APIKey        string
-	Model         string
-	DebounceSec   int
-	SystemPrompt  string
+	GlobalEnabled           bool
+	Mode                    string
+	BaseURL                 string
+	APIKey                  string
+	Model                   string
+	SmartDebounceEnabled    bool
+	DebounceSec             int
+	IncompleteDetectEnabled bool
+	IncompleteExtraSec      int
+	SystemPrompt            string
 }
 
 func (s *Server) loadEffectiveAIConfig(ctx context.Context) effectiveAIConfig {
 	eff := effectiveAIConfig{
-		GlobalEnabled: s.cfg.AIGlobalEnabled,
-		Mode:          s.cfg.AIMode,
-		BaseURL:       s.cfg.AIBaseURL,
-		APIKey:        s.cfg.AIAPIKey,
-		Model:         s.cfg.AIModel,
-		DebounceSec:   s.cfg.AIDebounceSec,
-		SystemPrompt:  ai.DefaultGreetingSystemPrompt,
+		GlobalEnabled:           s.cfg.AIGlobalEnabled,
+		Mode:                    s.cfg.AIMode,
+		BaseURL:                 s.cfg.AIBaseURL,
+		APIKey:                  s.cfg.AIAPIKey,
+		Model:                   s.cfg.AIModel,
+		SmartDebounceEnabled:    true,
+		DebounceSec:             s.cfg.AIDebounceSec,
+		IncompleteDetectEnabled: true,
+		IncompleteExtraSec:      5,
+		SystemPrompt:            ai.DefaultGreetingSystemPrompt,
 	}
 	if eff.Mode == "" {
 		eff.Mode = "simulator"
 	}
 	if eff.DebounceSec <= 0 {
-		eff.DebounceSec = 5
+		eff.DebounceSec = 10
 	}
 	if strings.TrimSpace(eff.BaseURL) == "" {
 		eff.BaseURL = ai.DefaultSumoPodBaseURL
@@ -47,7 +53,11 @@ func (s *Server) loadEffectiveAIConfig(ctx context.Context) effectiveAIConfig {
 	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT key, value FROM app_settings
-		WHERE key IN ('ai_global_enabled','ai_mode','ai_base_url','ai_api_key','ai_model','ai_debounce_seconds','ai_system_prompt')
+		WHERE key IN (
+			'ai_global_enabled','ai_mode','ai_base_url','ai_api_key','ai_model',
+			'ai_smart_debounce_enabled','ai_debounce_seconds','ai_incomplete_detect_enabled','ai_incomplete_extra_seconds',
+			'ai_system_prompt'
+		)
 	`)
 	if err != nil {
 		return eff
@@ -85,10 +95,25 @@ func (s *Server) loadEffectiveAIConfig(ctx context.Context) effectiveAIConfig {
 			if json.Unmarshal(raw, &v) == nil && strings.TrimSpace(v) != "" {
 				eff.Model = strings.TrimSpace(v)
 			}
+		case "ai_smart_debounce_enabled":
+			var b bool
+			if json.Unmarshal(raw, &b) == nil {
+				eff.SmartDebounceEnabled = b
+			}
 		case "ai_debounce_seconds":
 			var n int
 			if json.Unmarshal(raw, &n) == nil && n >= 1 && n <= 60 {
 				eff.DebounceSec = n
+			}
+		case "ai_incomplete_detect_enabled":
+			var b bool
+			if json.Unmarshal(raw, &b) == nil {
+				eff.IncompleteDetectEnabled = b
+			}
+		case "ai_incomplete_extra_seconds":
+			var n int
+			if json.Unmarshal(raw, &n) == nil && n >= 1 && n <= 30 {
+				eff.IncompleteExtraSec = n
 			}
 		case "ai_system_prompt":
 			var v string
@@ -132,13 +157,13 @@ func (s *Server) handleGenerateAIDraft(w http.ResponseWriter, r *http.Request) {
 	_ = readJSON(r, &req)
 
 	ctx := r.Context()
-	var custID uuid.UUID
+	var custID, convBrandID uuid.UUID
 	var custName, waJID, aiMode string
 	var chatVersion int64
 	err = s.pool.QueryRow(ctx, `
-		SELECT cv.customer_id, c.name, c.wa_jid, cv.ai_mode, cv.chat_version
+		SELECT cv.brand_id, cv.customer_id, c.name, c.wa_jid, cv.ai_mode, cv.chat_version
 		FROM conversations cv JOIN customers c ON c.id = cv.customer_id WHERE cv.id = $1
-	`, convID).Scan(&custID, &custName, &waJID, &aiMode, &chatVersion)
+	`, convID).Scan(&convBrandID, &custID, &custName, &waJID, &aiMode, &chatVersion)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
@@ -159,13 +184,13 @@ func (s *Server) handleGenerateAIDraft(w http.ResponseWriter, r *http.Request) {
 		`, convID).Scan(&req.MessageText)
 	}
 
-	// Strictly scope context to THIS customer's orders only (no cross-customer data leak!)
+	// Strictly scope context to THIS brand & customer's orders only (no cross-customer/brand data leak!)
 	codes := make([]string, 0)
 	orows, err := s.pool.Query(ctx, `
 		SELECT order_code FROM orders
-		WHERE customer_id = $1 AND status IN ('draft','awaiting_initial_payment','active')
+		WHERE brand_id = $1 AND customer_id = $2 AND status IN ('draft','awaiting_initial_payment','active')
 		ORDER BY created_at DESC
-	`, custID)
+	`, convBrandID, custID)
 	if err == nil {
 		defer orows.Close()
 		for orows.Next() {
@@ -176,22 +201,30 @@ func (s *Server) handleGenerateAIDraft(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Knowledge base published entries & service catalog
+	// Knowledge base published entries, brand service catalog & budgeted Stage 2 history
 	kn := s.loadAIPublishedKnowledge(ctx)
-	catalog := s.loadAIServiceCatalog(ctx)
+	catalog := s.loadAIServiceCatalog(ctx, convBrandID)
+	histCtx := s.loadClientHistoryContext(ctx, convBrandID, custID, convID)
 
 	effAI := s.loadEffectiveAIConfig(ctx)
 	out, aiErr := s.aiProvider(ctx).GenerateDraft(ctx, ai.Request{
-		CustomerName:     custName,
-		MessageText:      req.MessageText,
-		ActiveOrderCodes: codes,
-		ActiveOrderCount: len(codes),
-		QuotedOrderCode:  req.QuotedOrderCode,
-		AttachmentMeta:   req.AttachmentMeta,
-		KnowledgeSnips:   kn,
-		ServiceCatalog:   catalog,
-		SystemPrompt:     effAI.SystemPrompt,
+		CustomerName:       custName,
+		OmitProfileName:    true,
+		MessageText:        req.MessageText,
+		ActiveOrderCodes:   codes,
+		ActiveOrderCount:   len(codes),
+		QuotedOrderCode:    req.QuotedOrderCode,
+		AttachmentMeta:     req.AttachmentMeta,
+		KnowledgeSnips:     kn,
+		ServiceCatalog:     catalog,
+		HistoryMessages:    histCtx.Messages,
+		PastOrders:         histCtx.PastOrders,
+		HistoryUnavailable: histCtx.HistoryUnavailable,
+		SystemPrompt:       effAI.SystemPrompt,
 	})
+	if aiErr == nil {
+		out.DraftReply = sanitizeNoProfileName(sanitizeReplyNoOwnerNumber(ctx, s, out.DraftReply), custName)
+	}
 	runID := uuid.New()
 	if aiErr != nil {
 		_, _ = s.pool.Exec(ctx, `
@@ -363,27 +396,33 @@ func maskSecretKey(k string) string {
 func (s *Server) handleGetAISettings(w http.ResponseWriter, r *http.Request) {
 	eff := s.loadEffectiveAIConfig(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ai_global_enabled": eff.GlobalEnabled,
-		"ai_mode":           eff.Mode,
-		"ai_base_url":       eff.BaseURL,
-		"ai_model":          eff.Model,
-		"debounce_seconds":  eff.DebounceSec,
-		"ai_system_prompt":  eff.SystemPrompt,
-		"ai_api_key_set":    eff.APIKey != "",
-		"ai_api_key_masked": maskSecretKey(eff.APIKey),
+		"ai_global_enabled":         eff.GlobalEnabled,
+		"ai_mode":                   eff.Mode,
+		"ai_base_url":               eff.BaseURL,
+		"ai_model":                  eff.Model,
+		"smart_debounce_enabled":    eff.SmartDebounceEnabled,
+		"debounce_seconds":          eff.DebounceSec,
+		"incomplete_detect_enabled": eff.IncompleteDetectEnabled,
+		"incomplete_extra_seconds":  eff.IncompleteExtraSec,
+		"ai_system_prompt":          eff.SystemPrompt,
+		"ai_api_key_set":            eff.APIKey != "",
+		"ai_api_key_masked":         maskSecretKey(eff.APIKey),
 	})
 }
 
 func (s *Server) handleUpdateAISettings(w http.ResponseWriter, r *http.Request) {
 	actor, _ := auth.PrincipalFromContext(r.Context())
 	var req struct {
-		AIGlobalEnabled *bool   `json:"ai_global_enabled"`
-		AIMode          *string `json:"ai_mode"`
-		AIBaseURL       *string `json:"ai_base_url"`
-		AIAPIKey        *string `json:"ai_api_key"`
-		AIModel         *string `json:"ai_model"`
-		DebounceSeconds *int    `json:"debounce_seconds"`
-		AISystemPrompt  *string `json:"ai_system_prompt"`
+		AIGlobalEnabled         *bool   `json:"ai_global_enabled"`
+		AIMode                  *string `json:"ai_mode"`
+		AIBaseURL               *string `json:"ai_base_url"`
+		AIAPIKey                *string `json:"ai_api_key"`
+		AIModel                 *string `json:"ai_model"`
+		SmartDebounceEnabled    *bool   `json:"smart_debounce_enabled"`
+		DebounceSeconds         *int    `json:"debounce_seconds"`
+		IncompleteDetectEnabled *bool   `json:"incomplete_detect_enabled"`
+		IncompleteExtraSeconds  *int    `json:"incomplete_extra_seconds"`
+		AISystemPrompt          *string `json:"ai_system_prompt"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
@@ -420,6 +459,10 @@ func (s *Server) handleUpdateAISettings(w http.ResponseWriter, r *http.Request) 
 		upsert("ai_model", v)
 		changed["ai_model"] = v
 	}
+	if req.SmartDebounceEnabled != nil {
+		upsert("ai_smart_debounce_enabled", *req.SmartDebounceEnabled)
+		changed["smart_debounce_enabled"] = *req.SmartDebounceEnabled
+	}
 	if req.DebounceSeconds != nil {
 		n := *req.DebounceSeconds
 		if n < 1 {
@@ -430,6 +473,20 @@ func (s *Server) handleUpdateAISettings(w http.ResponseWriter, r *http.Request) 
 		upsert("ai_debounce_seconds", n)
 		changed["debounce_seconds"] = n
 	}
+	if req.IncompleteDetectEnabled != nil {
+		upsert("ai_incomplete_detect_enabled", *req.IncompleteDetectEnabled)
+		changed["incomplete_detect_enabled"] = *req.IncompleteDetectEnabled
+	}
+	if req.IncompleteExtraSeconds != nil {
+		n := *req.IncompleteExtraSeconds
+		if n < 1 {
+			n = 1
+		} else if n > 30 {
+			n = 30
+		}
+		upsert("ai_incomplete_extra_seconds", n)
+		changed["incomplete_extra_seconds"] = n
+	}
 	if req.AISystemPrompt != nil && strings.TrimSpace(*req.AISystemPrompt) != "" {
 		v := strings.TrimSpace(*req.AISystemPrompt)
 		upsert("ai_system_prompt", v)
@@ -438,14 +495,17 @@ func (s *Server) handleUpdateAISettings(w http.ResponseWriter, r *http.Request) 
 	s.audit(r.Context(), actor, "ai.settings_updated", "setting", "ai", changed)
 	eff := s.loadEffectiveAIConfig(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ai_global_enabled": eff.GlobalEnabled,
-		"ai_mode":           eff.Mode,
-		"ai_base_url":       eff.BaseURL,
-		"ai_model":          eff.Model,
-		"debounce_seconds":  eff.DebounceSec,
-		"ai_system_prompt":  eff.SystemPrompt,
-		"ai_api_key_set":    eff.APIKey != "",
-		"ai_api_key_masked": maskSecretKey(eff.APIKey),
+		"ai_global_enabled":         eff.GlobalEnabled,
+		"ai_mode":                   eff.Mode,
+		"ai_base_url":               eff.BaseURL,
+		"ai_model":                  eff.Model,
+		"smart_debounce_enabled":    eff.SmartDebounceEnabled,
+		"debounce_seconds":          eff.DebounceSec,
+		"incomplete_detect_enabled": eff.IncompleteDetectEnabled,
+		"incomplete_extra_seconds":  eff.IncompleteExtraSec,
+		"ai_system_prompt":          eff.SystemPrompt,
+		"ai_api_key_set":            eff.APIKey != "",
+		"ai_api_key_masked":         maskSecretKey(eff.APIKey),
 	})
 }
 

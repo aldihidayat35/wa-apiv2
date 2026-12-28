@@ -61,7 +61,7 @@ func defaultGlobalSettings() globalSettingsDTO {
 		DefaultWorkingHours:        "Sen-Sab 08:00-21:00 WIB",
 		DefaultCommissionFirstBps:  1000,
 		DefaultCommissionRepeatBps: 500,
-		EscalationTriggers:         []string{"nego", "complaint", "refund", "payment_dispute", "out_of_policy", "fallback_owner"},
+		EscalationTriggers:         []string{"complaint", "refund", "payment_dispute", "out_of_policy", "fallback_owner"},
 		EscalationMaxRetries:       1,
 	}
 }

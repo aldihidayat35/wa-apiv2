@@ -66,12 +66,13 @@ func main() {
 	authSvc := auth.NewService(pool, cfg.SessionTTL, cfg.CookieSecure)
 	hub := ws.NewHub()
 	handler := httpapi.NewServer(cfg, pool, authSvc, gw, hub)
+	handler.RecoverPendingDebounceBuffers(ctx)
 
 	srv := &http.Server{
 		Addr:              cfg.Addr(),
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
-		WriteTimeout:      30 * time.Second,
+		WriteTimeout:      90 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 

@@ -273,8 +273,14 @@ func (s *Server) handleSendInvoiceWA(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if msg == "" {
-			msg = fmt.Sprintf("Halo Kak %s, berikut tagihan (%s) untuk pesanan %s:\nInvoice: %s\nNominal: %s\n\nSilakan scan gambar QRIS di atas — nominal sudah terisi otomatis. Setelah transfer, mohon kirimkan bukti pembayarannya ya, Kak. Terima kasih!",
-				custName, strings.ToUpper(invType), orderCode, invCode, formatRupiahID(amount))
+			switch strings.ToLower(strings.TrimSpace(invType)) {
+			case "settlement", "addon":
+				msg = fmt.Sprintf("Silakan Kak payment sisanya sebesar %s ya 😊 Setelah terkonfirmasi, file hasilnya akan otomatis terkirim.", formatRupiahID(amount))
+			case "dp":
+				msg = fmt.Sprintf("Silakan Kak untuk DP sebesar %s ya 😊 Kalau sudah transfer, kabari kami saja.", formatRupiahID(amount))
+			default:
+				msg = fmt.Sprintf("Silakan Kak untuk pembayaran sebesar %s ya 😊 Kalau sudah transfer, kabari kami saja.", formatRupiahID(amount))
+			}
 		}
 		filename := fmt.Sprintf("QRIS-%s.png", invCode)
 		var gwMsgID string
@@ -344,7 +350,17 @@ func (s *Server) handleSendInvoiceWA(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if msg == "" {
-		msg = fmt.Sprintf("Halo Kak %s, berikut rincian tagihan (%s) untuk pesanan %s:\nInvoice: %s\nNominal: Rp%d\nTautan: %s\n\nTerima kasih!", custName, strings.ToUpper(invType), orderCode, invCode, amount, payURL)
+		switch strings.ToLower(strings.TrimSpace(invType)) {
+		case "settlement", "addon":
+			msg = fmt.Sprintf("Silakan Kak payment sisanya sebesar %s ya 😊 Setelah terkonfirmasi, file hasilnya akan otomatis terkirim.", formatRupiahID(amount))
+		case "dp":
+			msg = fmt.Sprintf("Silakan Kak untuk DP sebesar %s ya 😊 Kalau sudah transfer, kabari kami saja.", formatRupiahID(amount))
+		default:
+			msg = fmt.Sprintf("Silakan Kak untuk pembayaran sebesar %s ya 😊 Kalau sudah transfer, kabari kami saja.", formatRupiahID(amount))
+		}
+		if strings.TrimSpace(payURL) != "" {
+			msg += "\n\nTautan: " + strings.TrimSpace(payURL)
+		}
 	}
 	resp, gwErr := s.gw.SendText(r.Context(), gateway.SendTextRequest{To: waJID, Body: msg})
 	if gwErr != nil {
