@@ -19,11 +19,21 @@ type effectiveAIConfig struct {
 	BaseURL                 string
 	APIKey                  string
 	Model                   string
+	ReasoningEffort         string
 	SmartDebounceEnabled    bool
 	DebounceSec             int
 	IncompleteDetectEnabled bool
 	IncompleteExtraSec      int
 	SystemPrompt            string
+}
+
+func normalizeReasoningEffort(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "auto", "low", "medium", "high":
+		return strings.ToLower(strings.TrimSpace(v))
+	default:
+		return "high"
+	}
 }
 
 func (s *Server) loadEffectiveAIConfig(ctx context.Context) effectiveAIConfig {
@@ -33,6 +43,7 @@ func (s *Server) loadEffectiveAIConfig(ctx context.Context) effectiveAIConfig {
 		BaseURL:                 s.cfg.AIBaseURL,
 		APIKey:                  s.cfg.AIAPIKey,
 		Model:                   s.cfg.AIModel,
+		ReasoningEffort:         "high",
 		SmartDebounceEnabled:    true,
 		DebounceSec:             s.cfg.AIDebounceSec,
 		IncompleteDetectEnabled: true,
@@ -54,7 +65,7 @@ func (s *Server) loadEffectiveAIConfig(ctx context.Context) effectiveAIConfig {
 	rows, err := s.pool.Query(ctx, `
 		SELECT key, value FROM app_settings
 		WHERE key IN (
-			'ai_global_enabled','ai_mode','ai_base_url','ai_api_key','ai_model',
+			'ai_global_enabled','ai_mode','ai_base_url','ai_api_key','ai_model','ai_reasoning_effort',
 			'ai_smart_debounce_enabled','ai_debounce_seconds','ai_incomplete_detect_enabled','ai_incomplete_extra_seconds',
 			'ai_system_prompt'
 		)
@@ -94,6 +105,11 @@ func (s *Server) loadEffectiveAIConfig(ctx context.Context) effectiveAIConfig {
 			var v string
 			if json.Unmarshal(raw, &v) == nil && strings.TrimSpace(v) != "" {
 				eff.Model = strings.TrimSpace(v)
+			}
+		case "ai_reasoning_effort":
+			var v string
+			if json.Unmarshal(raw, &v) == nil && strings.TrimSpace(v) != "" {
+				eff.ReasoningEffort = normalizeReasoningEffort(v)
 			}
 		case "ai_smart_debounce_enabled":
 			var b bool
@@ -221,6 +237,7 @@ func (s *Server) handleGenerateAIDraft(w http.ResponseWriter, r *http.Request) {
 		PastOrders:         histCtx.PastOrders,
 		HistoryUnavailable: histCtx.HistoryUnavailable,
 		SystemPrompt:       effAI.SystemPrompt,
+		ReasoningEffort:    effAI.ReasoningEffort,
 	})
 	if aiErr == nil {
 		out.DraftReply = sanitizeNoProfileName(sanitizeReplyNoOwnerNumber(ctx, s, out.DraftReply), custName)
@@ -400,6 +417,7 @@ func (s *Server) handleGetAISettings(w http.ResponseWriter, r *http.Request) {
 		"ai_mode":                   eff.Mode,
 		"ai_base_url":               eff.BaseURL,
 		"ai_model":                  eff.Model,
+		"ai_reasoning_effort":       eff.ReasoningEffort,
 		"smart_debounce_enabled":    eff.SmartDebounceEnabled,
 		"debounce_seconds":          eff.DebounceSec,
 		"incomplete_detect_enabled": eff.IncompleteDetectEnabled,
@@ -418,6 +436,7 @@ func (s *Server) handleUpdateAISettings(w http.ResponseWriter, r *http.Request) 
 		AIBaseURL               *string `json:"ai_base_url"`
 		AIAPIKey                *string `json:"ai_api_key"`
 		AIModel                 *string `json:"ai_model"`
+		AIReasoningEffort       *string `json:"ai_reasoning_effort"`
 		SmartDebounceEnabled    *bool   `json:"smart_debounce_enabled"`
 		DebounceSeconds         *int    `json:"debounce_seconds"`
 		IncompleteDetectEnabled *bool   `json:"incomplete_detect_enabled"`
@@ -459,6 +478,11 @@ func (s *Server) handleUpdateAISettings(w http.ResponseWriter, r *http.Request) 
 		upsert("ai_model", v)
 		changed["ai_model"] = v
 	}
+	if req.AIReasoningEffort != nil && strings.TrimSpace(*req.AIReasoningEffort) != "" {
+		v := normalizeReasoningEffort(*req.AIReasoningEffort)
+		upsert("ai_reasoning_effort", v)
+		changed["ai_reasoning_effort"] = v
+	}
 	if req.SmartDebounceEnabled != nil {
 		upsert("ai_smart_debounce_enabled", *req.SmartDebounceEnabled)
 		changed["smart_debounce_enabled"] = *req.SmartDebounceEnabled
@@ -499,6 +523,7 @@ func (s *Server) handleUpdateAISettings(w http.ResponseWriter, r *http.Request) 
 		"ai_mode":                   eff.Mode,
 		"ai_base_url":               eff.BaseURL,
 		"ai_model":                  eff.Model,
+		"ai_reasoning_effort":       eff.ReasoningEffort,
 		"smart_debounce_enabled":    eff.SmartDebounceEnabled,
 		"debounce_seconds":          eff.DebounceSec,
 		"incomplete_detect_enabled": eff.IncompleteDetectEnabled,
@@ -535,8 +560,9 @@ func (s *Server) handleTestAIReply(w http.ResponseWriter, r *http.Request) {
 		CustomerName:   custName,
 		MessageText:    strings.TrimSpace(req.MessageText),
 		KnowledgeSnips: s.loadAIPublishedKnowledge(ctx),
-		ServiceCatalog: s.loadAIServiceCatalog(ctx),
-		SystemPrompt:   sysPrompt,
+		ServiceCatalog:  s.loadAIServiceCatalog(ctx),
+		SystemPrompt:    sysPrompt,
+		ReasoningEffort: eff.ReasoningEffort,
 	})
 	latencyMS := time.Since(start).Milliseconds()
 	if err != nil {

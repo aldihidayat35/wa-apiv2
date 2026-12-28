@@ -289,7 +289,7 @@ export function AITrainingPage() {
     setPDesc(selectedAgent.description);
     setPText(selectedAgent.personality);
     setPModel(selectedAgent.model_override || '');
-    setPTemp(String(selectedAgent.temperature ?? 0.4));
+    setPTemp(String(selectedAgent.temperature ?? 0.2));
     setPMaxTok(String(selectedAgent.max_tokens ?? 1024));
     setSimTurns([]);
     void loadAgentDetails(selectedAgent.id);
@@ -335,7 +335,7 @@ export function AITrainingPage() {
           description: pDesc.trim(),
           personality: pText.trim(),
           model_override: pModel,
-          temperature: Number(pTemp) || 0.4,
+          temperature: Number(pTemp) || 0.2,
           max_tokens: Number(pMaxTok) || 1024,
         }),
       });

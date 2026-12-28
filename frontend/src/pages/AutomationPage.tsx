@@ -29,6 +29,7 @@ interface AISettings {
   ai_mode: 'simulator' | 'live';
   ai_base_url: string;
   ai_model: string;
+  ai_reasoning_effort: 'auto' | 'low' | 'medium' | 'high';
   smart_debounce_enabled: boolean;
   debounce_seconds: number;
   incomplete_detect_enabled: boolean;
@@ -84,6 +85,7 @@ export function AutomationPage() {
     ai_mode: 'simulator',
     ai_base_url: 'https://ai.sumopod.com/v1',
     ai_model: 'glm-5.3-flash',
+    ai_reasoning_effort: 'high',
     smart_debounce_enabled: true,
     debounce_seconds: 10,
     incomplete_detect_enabled: true,
@@ -195,6 +197,7 @@ export function AutomationPage() {
           ai_mode: settings.ai_mode,
           ai_base_url: settings.ai_base_url,
           ai_model: settings.ai_model,
+          ai_reasoning_effort: settings.ai_reasoning_effort,
           smart_debounce_enabled: settings.smart_debounce_enabled,
           debounce_seconds: Number(settings.debounce_seconds) || 10,
           incomplete_detect_enabled: settings.incomplete_detect_enabled,
@@ -328,6 +331,22 @@ export function AutomationPage() {
           <label className="text-[11px] font-black uppercase">
             Model ID
             <input value={settings.ai_model} onChange={(e) => setSettings({ ...settings, ai_model: e.target.value })} className="pop-focus mt-0.5 h-9 w-full rounded-[8px] border-2 border-ink bg-paper px-2.5 text-xs font-bold" />
+          </label>
+          <label className="text-[11px] font-black uppercase">
+            Tingkat Analisis (Reasoning Effort)
+            <PopSelect
+              value={settings.ai_reasoning_effort || 'high'}
+              onChange={(v) => setSettings({ ...settings, ai_reasoning_effort: v as AISettings['ai_reasoning_effort'] })}
+              className="mt-0.5"
+              buttonClassName="rounded-[8px]"
+              ariaLabel="Tingkat analisis reasoning effort"
+              options={[
+                { value: 'high', label: 'Tinggi (High · Analisis Mendalam — Disarankan)' },
+                { value: 'medium', label: 'Sedang (Medium · Seimbang)' },
+                { value: 'low', label: 'Rendah (Low · Cepat)' },
+                { value: 'auto', label: 'Bawaan Model (Auto)' },
+              ]}
+            />
           </label>
         </div>
 

@@ -98,3 +98,78 @@ func TestSumoPodTestConnectionAndFencedDraft(t *testing.T) {
 		t.Fatalf("unexpected GenerateDraft output: %+v", draft)
 	}
 }
+
+func TestSumoPodReasoningEffortAnalysisAnd400Fallback(t *testing.T) {
+	var seenAttempts []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		seenAttempts = append(seenAttempts, body)
+		w.Header().Set("Content-Type", "application/json")
+		if _, hasRE := body["reasoning_effort"]; hasRE && r.Header.Get("X-Reject-RE") == "1" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"unsupported parameter: reasoning_effort"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{
+			"model": "glm-5.3-flash",
+			"choices": [{"message": {"content": "{\"analysis\":{\"client_goal\":\"tanya kompatibilitas tugas\",\"topic_order_state\":\"belum ada order aktif\",\"verified_facts\":[\"file UAS 4 esai terbaca\"],\"assumptions_blocked\":[\"jangan bilang diteruskan ke tim pengerja\"],\"decision\":\"jawab bisa dan tawarkan lanjut order\"},\"intent\":\"ask_capability\",\"draft_reply\":\"Bisa, Kak 😊 Mau lanjut dibuatkan ordernya?\"}"}}],
+			"usage": {"prompt_tokens": 200, "completion_tokens": 80}
+		}`))
+	}))
+	defer srv.Close()
+
+	// 1. Default temperature=0.2, reasoning_effort="high", and structured analysis parsed before draft_reply
+	p := NewSumoPodProvider(srv.URL, "sk-test", "glm-5.3-flash")
+	out, err := p.GenerateDraft(context.Background(), Request{
+		MessageText:     "Kalau tugas tadi disesuaikan dengan skripsi saya bisa?",
+		ReasoningEffort: "high",
+	})
+	if err != nil {
+		t.Fatalf("GenerateDraft failed: %v", err)
+	}
+	if len(seenAttempts) != 1 {
+		t.Fatalf("expected 1 HTTP attempt, got %d", len(seenAttempts))
+	}
+	if gotTemp, _ := seenAttempts[0]["temperature"].(float64); gotTemp != 0.2 {
+		t.Fatalf("expected default temperature=0.2, got %v", seenAttempts[0]["temperature"])
+	}
+	if gotRE, _ := seenAttempts[0]["reasoning_effort"].(string); gotRE != "high" {
+		t.Fatalf("expected reasoning_effort=high, got %v", seenAttempts[0]["reasoning_effort"])
+	}
+	if out.Analysis == nil || out.Analysis.TopicOrderState != "belum ada order aktif" || len(out.Analysis.VerifiedFacts) != 1 {
+		t.Fatalf("expected parsed structured analysis, got %+v", out.Analysis)
+	}
+
+	// 2. HTTP 400 rejecting reasoning_effort gracefully retries without it
+	seenAttempts = nil
+	srvReject := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		seenAttempts = append(seenAttempts, body)
+		w.Header().Set("Content-Type", "application/json")
+		if _, hasRE := body["reasoning_effort"]; hasRE {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"reasoning_effort not supported"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{
+			"model": "glm-5.3-flash",
+			"choices": [{"message": {"content": "{\"intent\":\"greeting\",\"draft_reply\":\"Halo, Kak!\"}"}}],
+			"usage": {"prompt_tokens": 90, "completion_tokens": 15}
+		}`))
+	}))
+	defer srvReject.Close()
+
+	p2 := NewSumoPodProvider(srvReject.URL, "sk-test", "glm-5.3-flash")
+	out2, err := p2.GenerateDraft(context.Background(), Request{
+		MessageText:     "Halo",
+		ReasoningEffort: "high",
+	})
+	if err != nil {
+		t.Fatalf("expected 400 fallback to succeed, got %v", err)
+	}
+	if len(seenAttempts) != 2 || out2.DraftReply != "Halo, Kak!" || out2.Analysis != nil {
+		t.Fatalf("expected 2 attempts with backwards-compatible nil Analysis, got attempts=%d out=%+v", len(seenAttempts), out2)
+	}
+}

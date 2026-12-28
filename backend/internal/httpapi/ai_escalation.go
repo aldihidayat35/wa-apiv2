@@ -544,6 +544,7 @@ func (s *Server) polishOwnerGuidanceForClient(
 		SystemPrompt:    personality,
 		Temperature:     agent.Temperature,
 		MaxTokens:       agent.MaxTokens,
+		ReasoningEffort: eff.ReasoningEffort,
 		StageContext: map[string]any{
 			"action":              "polish_owner_guidance",
 			"owner_guidance":      guidance,

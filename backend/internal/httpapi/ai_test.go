@@ -121,12 +121,18 @@ func TestAIConnectionEndpoint(t *testing.T) {
 		t.Fatalf("unexpected test connection response: %+v", out)
 	}
 
-	// 3. Saved key in app_settings -> 200 OK with empty body
-	sres := doReq(http.MethodPut, "/api/v1/ai/settings", `{"ai_base_url":"`+mockSumoPod.URL+`/v1","ai_api_key":"sk-test-ok","ai_model":"glm-5.3-flash"}`)
+	// 3. Saved key + ai_reasoning_effort in app_settings -> 200 OK with empty body
+	sres := doReq(http.MethodPut, "/api/v1/ai/settings", `{"ai_base_url":"`+mockSumoPod.URL+`/v1","ai_api_key":"sk-test-ok","ai_model":"glm-5.3-flash","ai_reasoning_effort":"medium"}`)
 	if sres.StatusCode != http.StatusOK {
 		t.Fatalf("save ai settings failed: %d", sres.StatusCode)
 	}
+	var saved map[string]any
+	_ = json.NewDecoder(sres.Body).Decode(&saved)
 	sres.Body.Close()
+	if saved["ai_reasoning_effort"] != "medium" {
+		t.Fatalf("expected ai_reasoning_effort='medium' round-trip, got %+v", saved["ai_reasoning_effort"])
+	}
+	_, _ = pool.Exec(context.Background(), `DELETE FROM app_settings WHERE key='ai_reasoning_effort'`)
 
 	r3 := doReq(http.MethodPost, "/api/v1/ai/test-connection", `{}`)
 	if r3.StatusCode != http.StatusOK {

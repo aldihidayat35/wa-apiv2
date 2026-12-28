@@ -89,7 +89,7 @@ func (s *Server) ensureDefaultAIAgent(ctx context.Context) (uuid.UUID, error) {
 
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO ai_agents (id, slug, name, brand_label, description, personality, model_override, temperature, max_tokens, is_default, is_active)
-		VALUES ($1, 'akademik', 'Akademik', 'Brand A · Akademik', 'AI Agent utama untuk layanan jasa akademik (makalah, PPT, animasi, web).', $2, '', 0.4, 1024, TRUE, TRUE)
+		VALUES ($1, 'akademik', 'Akademik', 'Brand A · Akademik', 'AI Agent utama untuk layanan jasa akademik (makalah, PPT, animasi, web).', $2, '', 0.2, 8192, TRUE, TRUE)
 		ON CONFLICT (id) DO NOTHING
 	`, defaultAIAgentID, defaultPersonality)
 	if err != nil {
@@ -263,7 +263,7 @@ func (s *Server) handleCreateAIAgent(w http.ResponseWriter, r *http.Request) {
 	if personality == "" {
 		personality = ai.DefaultGreetingSystemPrompt
 	}
-	temp := 0.4
+	temp := 0.2
 	if req.Temperature != nil && *req.Temperature > 0 && *req.Temperature <= 1.5 {
 		temp = *req.Temperature
 	}
@@ -1598,6 +1598,7 @@ func (s *Server) handleSimulateAIAgent(w http.ResponseWriter, r *http.Request) {
 		SystemPrompt:       personality,
 		Temperature:        agent.Temperature,
 		MaxTokens:          agent.MaxTokens,
+		ReasoningEffort:    eff.ReasoningEffort,
 	})
 	if genErr == nil {
 		out.DraftReply = sanitizeNoProfileName(sanitizeReplyNoOwnerNumber(ctx, s, out.DraftReply), custName)

@@ -150,6 +150,7 @@ func (s *Server) summarizeRevisionFromHistory(
 		SystemPrompt:    sys,
 		Temperature:     0.2,
 		MaxTokens:       8192,
+		ReasoningEffort: eff.ReasoningEffort,
 		StageContext: map[string]any{
 			"order_code":  orderCode,
 			"order_title": orderTitle,

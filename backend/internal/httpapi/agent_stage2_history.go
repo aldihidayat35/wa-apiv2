@@ -16,11 +16,11 @@ import (
 )
 
 const (
-	stage2MaxOrders     = 15
-	stage2MaxMessages   = 80
-	stage2MaxMsgRunes   = 1200
+	stage2MaxOrders     = 10
+	stage2MaxMessages   = 24
+	stage2MaxMsgRunes   = 600
 	stage2MaxSpecsRunes = 800
-	stage2MaxTotalRunes = 32000
+	stage2MaxTotalRunes = 12000
 )
 
 var (
@@ -149,7 +149,7 @@ func (s *Server) loadClientHistoryContextExcluding(ctx context.Context, brandID,
 			JOIN conversations cv ON cv.id = m.conversation_id
 			WHERE m.conversation_id = $1 AND cv.brand_id = $2 AND cv.customer_id = $3
 			ORDER BY m.sent_at DESC
-			LIMIT 80
+			LIMIT 24
 		`, convID, brandID, custID)
 		if err != nil {
 			slog.Warn("stage2 load messages failed", "brand_id", brandID, "conv_id", convID, "err", err)

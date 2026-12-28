@@ -731,6 +731,7 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 		SystemPrompt:        personality,
 		Temperature:         agent.Temperature,
 		MaxTokens:           agent.MaxTokens,
+		ReasoningEffort:     eff.ReasoningEffort,
 	})
 	if aiErr == nil && len(fileAnalysis.Attachments) > 0 {
 		s.recordAttachmentModelMetrics(ctx, convBrandID, convID, fileAnalysis.Attachments, fileAnalysis.AIContexts, 1, out.TokensIn, out.TokensOut)

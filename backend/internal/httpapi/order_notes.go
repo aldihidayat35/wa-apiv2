@@ -166,6 +166,7 @@ func (s *Server) summarizeOrderBriefFromHistory(ctx context.Context, orderID uui
 			SystemPrompt:    sys,
 			Temperature:     0.2,
 			MaxTokens:       8192,
+			ReasoningEffort: eff.ReasoningEffort,
 			StageContext:    stageMeta,
 		})
 		if llmErr == nil && strings.TrimSpace(out.DraftReply) != "" {

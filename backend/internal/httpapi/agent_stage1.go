@@ -3188,6 +3188,7 @@ func (s *Server) composeStageReplyWithAI(
 		SystemPrompt:       personality,
 		Temperature:        agent.Temperature,
 		MaxTokens:          agent.MaxTokens,
+		ReasoningEffort:    eff.ReasoningEffort,
 		StageContext:       stageCtx,
 	})
 	if err != nil || strings.TrimSpace(out.DraftReply) == "" {
