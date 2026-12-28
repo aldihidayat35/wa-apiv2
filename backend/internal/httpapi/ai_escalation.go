@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -23,6 +24,10 @@ type escalationParams struct {
 	OrderCode      string
 	AIRunID        *uuid.UUID
 	DeviceID       string
+	CustomerName   string
+	CustomerPhone  string
+	CustomerWAJID  string
+	ClientMessage  string
 	IdempotencyKey string
 	ReasonCategory string
 	Summary        string
@@ -82,6 +87,8 @@ func shouldEscalateAIOutput(out ai.StructuredResponse, msgText string, triggers 
 		return true, "nego", "Berapa penawaran harga khusus yang dapat diberikan?"
 	case (intent == "payment_dispute" || out.SecurityFlag != "") && allow["payment_dispute"]:
 		return true, "payment_dispute", "Mohon verifikasi status pembayaran atau permintaan pelanggan ini."
+	case intent == "unknown_info" || intent == "unknown":
+		return true, "unknown_info", "AI belum memiliki data untuk menjawab pesan klien ini. Mohon dicek langsung ya."
 	case intent == "fallback_owner" && allow["fallback_owner"]:
 		return true, "fallback_owner", "Mohon arahan untuk pesan pelanggan ini."
 	case intent == "out_of_policy" && allow["out_of_policy"]:
@@ -223,11 +230,55 @@ func (s *Server) triggerAIEscalation(ctx context.Context, p escalationParams) (e
 	internalLink := baseURL + "/inbox"
 	if p.OrderID != nil {
 		internalLink = fmt.Sprintf("%s/orders/%s", baseURL, p.OrderID.String())
+	} else if strings.TrimSpace(p.CustomerWAJID) != "" {
+		internalLink = fmt.Sprintf("%s/inbox?jid=%s", baseURL, url.QueryEscape(strings.TrimSpace(p.CustomerWAJID)))
 	} else if p.ConversationID != nil {
 		internalLink = fmt.Sprintf("%s/inbox?conv=%s", baseURL, p.ConversationID.String())
 	}
-	msgText := fmt.Sprintf("%s • %s. %s %s Buka percakapan di Ping! untuk meninjau (perlu login): %s",
-		brandName, refLabel, strings.TrimSpace(p.Summary), strings.TrimSpace(p.Question), internalLink)
+
+	var msgText string
+	if strings.TrimSpace(p.ClientMessage) != "" || strings.TrimSpace(p.CustomerName) != "" || strings.TrimSpace(p.CustomerPhone) != "" {
+		devLabel := strings.TrimSpace(p.DeviceID)
+		if devLabel == "" {
+			devLabel = "-"
+		}
+		cName := strings.TrimSpace(p.CustomerName)
+		cPhone := strings.TrimSpace(p.CustomerPhone)
+		if cPhone == "" && strings.TrimSpace(p.CustomerWAJID) != "" {
+			cPhone = strings.Split(strings.TrimSpace(p.CustomerWAJID), "@")[0]
+		}
+		clientLabel := cName
+		if cPhone != "" && cPhone != cName {
+			if clientLabel != "" {
+				clientLabel += " (" + cPhone + ")"
+			} else {
+				clientLabel = cPhone
+			}
+		}
+		if clientLabel == "" {
+			clientLabel = "Pelanggan"
+		}
+		quote := strings.TrimSpace(p.ClientMessage)
+		if len(quote) > 400 {
+			quote = quote[:400] + "…"
+		}
+		reasonLine := strings.TrimSpace(p.Summary)
+		if reasonLine == "" {
+			reasonLine = "Perlu dicek langsung oleh owner"
+		}
+		msgText = fmt.Sprintf("🔔 [%s] Perlu Cek Owner (Sesi: %s)\nKlien: %s\nAlasan: %s",
+			brandName, devLabel, clientLabel, reasonLine)
+		if quote != "" {
+			msgText += fmt.Sprintf("\n\nPesan klien:\n\"%s\"", quote)
+		}
+		if q := strings.TrimSpace(p.Question); q != "" {
+			msgText += "\n\nCatatan: " + q
+		}
+		msgText += "\n\nBuka chat di Ping!: " + internalLink
+	} else {
+		msgText = fmt.Sprintf("%s • %s. %s %s Buka percakapan di Ping! untuk meninjau (perlu login): %s",
+			brandName, refLabel, strings.TrimSpace(p.Summary), strings.TrimSpace(p.Question), internalLink)
+	}
 
 	ownerJID := ownerPhone + "@s.whatsapp.net"
 	dev := strings.TrimSpace(p.DeviceID)

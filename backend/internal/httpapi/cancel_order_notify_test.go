@@ -63,7 +63,7 @@ func TestCancelOrderSendsWhatsAppNoticeAndRBAC(t *testing.T) {
 	if err != nil || pool.Ping(ctx) != nil {
 		t.Skip("postgres test db unavailable")
 	}
-	defer pool.Close()
+	t.Cleanup(func() { pool.Close() })
 	_, _ = migrate.Run(ctx, pool, "../../migrations")
 	_ = seed.Run(ctx, pool)
 
@@ -122,6 +122,7 @@ func TestCancelOrderSendsWhatsAppNoticeAndRBAC(t *testing.T) {
 		_, _ = pool.Exec(c, `DELETE FROM order_change_history WHERE order_id = ANY($1::uuid[])`, []uuid.UUID{ord1ID, ord2ID, ord3ID})
 		_, _ = pool.Exec(c, `DELETE FROM orders WHERE id = ANY($1::uuid[])`, []uuid.UUID{ord1ID, ord2ID, ord3ID})
 		_, _ = pool.Exec(c, `DELETE FROM customers WHERE id = $1`, custID)
+		_, _ = pool.Exec(c, `DELETE FROM audit_events WHERE actor_id = ANY($1::uuid[])`, []uuid.UUID{csWorkerID, nonCSWorkerID})
 		_, _ = pool.Exec(c, `DELETE FROM users WHERE id = ANY($1::uuid[])`, []uuid.UUID{csWorkerID, nonCSWorkerID})
 		_, _ = pool.Exec(c, `DELETE FROM brand_devices WHERE device_id = $1`, devID)
 	})
