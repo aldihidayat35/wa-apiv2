@@ -454,7 +454,52 @@ func computeVideoAnimationPrice(seconds int) (price int64, ratePerMin int64) {
 	return price, ratePerMin
 }
 
-var parafrasePagesRe = regexp.MustCompile(`(?i)\b(\d{2,4})\s*(?:halaman|hlm|hal)\b`)
+// computeReferenceSearchPrice calculates total and per-reference rate for reference search service.
+// < 20 refs: Rp2.000/ref. >= 20 refs: Rp1.500/ref.
+func computeReferenceSearchPrice(count int) (total int64, perRef int64) {
+	if count <= 0 {
+		return 0, 0
+	}
+	perRef = 2000
+	if count >= 20 {
+		perRef = 1500
+	}
+	return int64(count) * perRef, perRef
+}
+
+var (
+	parafrasePagesRe = regexp.MustCompile(`(?i)\b(\d{2,4})\s*(?:halaman|hlm|hal)\b`)
+	refSearchCountRe = regexp.MustCompile(`(?i)\b(\d{1,4})\s*(?:referensi|ref|jurnal)\b`)
+)
+
+func isReferenceSearchPhrase(low string) bool {
+	for _, kw := range []string{
+		"pencarian referensi",
+		"cari referensi",
+		"carikan referensi",
+		"joki referensi",
+		"referensi jurnal",
+		"referensi skripsi",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveReferenceSearchTargetCode(low string) string {
+	maxCnt := 0
+	for _, m := range refSearchCountRe.FindAllStringSubmatch(low, -1) {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > maxCnt {
+			maxCnt = n
+		}
+	}
+	if maxCnt >= 20 || strings.Contains(low, "di atas 20") || strings.Contains(low, "20 ke atas") || strings.Contains(low, "≥ 20") || strings.Contains(low, "≥20") || strings.Contains(low, ">= 20") || strings.Contains(low, ">=20") {
+		return "TKT-REF-L"
+	}
+	return "TKT-REF-S"
+}
 
 func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.UUID, msg string) (uuid.UUID, string, string, int64, ServiceFormConfig, bool) {
 	cleaned := stripNegatedServiceMentions(msg)
@@ -489,6 +534,21 @@ func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.U
 				_ = json.Unmarshal(rawFC, &c.fc)
 			}
 			cands = append(cands, c)
+		}
+	}
+
+	// Reference search phrase check FIRST so "cari referensi jurnal" never collides with TKT-JURNAL or TKT-CJR.
+	if isReferenceSearchPhrase(low) {
+		targetCode := resolveReferenceSearchTargetCode(low)
+		for _, c := range cands {
+			if strings.EqualFold(c.code, targetCode) {
+				return c.id, c.code, c.name, c.price, c.fc, true
+			}
+		}
+		for _, c := range cands {
+			if strings.EqualFold(c.code, "TKT-REF-S") || strings.EqualFold(c.code, "TKT-REF-L") {
+				return c.id, c.code, c.name, c.price, c.fc, true
+			}
 		}
 	}
 
@@ -653,6 +713,15 @@ func (s *Server) matchInactiveBrandServiceForMessage(ctx context.Context, brandI
 	}
 
 	var picked *inactiveCand
+	if isReferenceSearchPhrase(low) {
+		targetCode := resolveReferenceSearchTargetCode(low)
+		for i := range cands {
+			if strings.EqualFold(cands[i].code, targetCode) {
+				picked = &cands[i]
+				break
+			}
+		}
+	}
 	keywordToCode := [][2]string{
 		{"cek ithenticate", "CEK-ITHENTICATE"},
 		{"ithenticate", "CEK-ITHENTICATE"},
@@ -668,6 +737,9 @@ func (s *Server) matchInactiveBrandServiceForMessage(ctx context.Context, brandI
 		{"jurnal ilmiah", "TKT-JURNAL"},
 	}
 	for _, pair := range keywordToCode {
+		if picked != nil {
+			break
+		}
 		if !strings.Contains(low, pair[0]) {
 			continue
 		}

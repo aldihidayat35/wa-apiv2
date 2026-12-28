@@ -137,10 +137,14 @@ func matchStage3CatalogByKeyword(catalog []stage3CatalogService, kw string) (sta
 	}
 	// Canonical code map next (prevents generic legacy names from shadowing canonical TKT-* services)
 	codeMap := map[string]string{
-		"makalah":          "TKT-MAKALAH",
-		"artikel":          "TKT-ARTIKEL",
-		"jurnal":           "TKT-JURNAL",
-		"pembuatan jurnal": "TKT-JURNAL",
+		"makalah":              "TKT-MAKALAH",
+		"artikel":              "TKT-ARTIKEL",
+		"jurnal":               "TKT-JURNAL",
+		"pembuatan jurnal":     "TKT-JURNAL",
+		"pencarian referensi":  "TKT-REF-S",
+		"cari referensi":       "TKT-REF-S",
+		"referensi jurnal":     "TKT-REF-S",
+		"referensi skripsi":    "TKT-REF-S",
 		"ppt":              "TKT-PPT",
 		"presentasi":       "TKT-PPT",
 		"cjr":              "TKT-CJR",
