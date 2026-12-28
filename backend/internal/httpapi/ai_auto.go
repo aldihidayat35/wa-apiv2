@@ -51,13 +51,15 @@ func (s *Server) loadAIServiceCatalog(ctx context.Context, brandID ...uuid.UUID)
 				continue
 			}
 			priceText := formatRupiahID(price) + "/" + unit
+			flexNote := ""
 			if !isFixed {
 				priceText = "mulai dari " + priceText
+				flexNote = " [HARGA FLEKSIBEL - WAJIB CEK HARGA & DP KE TIM/OWNER SEBELUM DEAL]"
 			}
 			if desc != "" {
-				out = append(out, fmt.Sprintf("[%s] %s — %s (%s)", cat, name, priceText, desc))
+				out = append(out, fmt.Sprintf("[%s] %s — %s (%s)%s", cat, name, priceText, desc, flexNote))
 			} else {
-				out = append(out, fmt.Sprintf("[%s] %s — %s", cat, name, priceText))
+				out = append(out, fmt.Sprintf("[%s] %s — %s%s", cat, name, priceText, flexNote))
 			}
 		}
 	}

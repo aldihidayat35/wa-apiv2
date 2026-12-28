@@ -31,6 +31,7 @@ const (
 	StageMenungguForm            = "MENUNGGU_FORM"
 	StageValidasiForm            = "VALIDASI_FORM"
 	StageGaliKebutuhan           = "GALI_KEBUTUHAN"
+	StageMenungguHargaOwner      = "MENUNGGU_HARGA_OWNER"
 	StageMenungguSetujuDP        = "MENUNGGU_SETUJU_DP"
 	StageMenungguBayarDP         = "MENUNGGU_BAYAR_DP"
 	StageMenungguVerifikasiOwner = "MENUNGGU_VERIFIKASI_OWNER"
@@ -2123,10 +2124,11 @@ func (s *Server) runStage1Turn(
 	// Check if conversation has an active Stage 1 order strictly within this brand & conversation.
 	var (
 		orderID        uuid.UUID
-		svcID          *uuid.UUID
-		svcCode        string
-		svcNameLookup  string
-		dpPercent      int
+		svcID           *uuid.UUID
+		svcCode         string
+		svcNameLookup   string
+		svcIsFixedPrice bool
+		dpPercent       int
 		orderCode      string
 		orderTitle     string
 		orderStage     string
@@ -2145,7 +2147,7 @@ func (s *Server) runStage1Turn(
 		dpQRISSentAt   *time.Time
 	)
 	err := s.pool.QueryRow(ctx, `
-		SELECT o.id, o.service_id, COALESCE(sv.code, ''), COALESCE(sv.name, ''), o.dp_percent,
+		SELECT o.id, o.service_id, COALESCE(sv.code, ''), COALESCE(sv.name, ''), COALESCE(sv.is_fixed_price, TRUE), o.dp_percent,
 		       o.order_code, o.title, o.agent_stage, o.net_amount,
 		       o.form_data, o.missing_fields, o.open_questions, o.brief_notes,
 		       o.last_question_type, o.last_question_key, o.summary_text, o.summary_version,
@@ -2158,7 +2160,7 @@ func (s *Server) runStage1Turn(
 		ORDER BY o.updated_at DESC
 		LIMIT 1
 	`, brandID, convID, StageDiproses).Scan(
-		&orderID, &svcID, &svcCode, &svcNameLookup, &dpPercent,
+		&orderID, &svcID, &svcCode, &svcNameLookup, &svcIsFixedPrice, &dpPercent,
 		&orderCode, &orderTitle, &orderStage, &netAmt,
 		&rawFormData, &rawMissing, &rawOpenQs, &rawNotes,
 		&lastQType, &lastQKey, &summaryText, &summaryVer,
@@ -2682,7 +2684,7 @@ func (s *Server) runStage1Turn(
 		`, convID).Scan(&prevOutbound)
 		prevLower := strings.ToLower(prevOutbound)
 		prevOfferedDP := lastQType == "confirm_dp" || (strings.Contains(prevLower, "dp") && (strings.Contains(prevLower, "lanjut dp") || strings.Contains(prevLower, "mau dp") || strings.Contains(prevLower, "ok dp") || strings.Contains(prevLower, "rp")))
-		if prevOfferedDP && dpQRISSentAt == nil {
+		if prevOfferedDP && dpQRISSentAt == nil && svcIsFixedPrice {
 			// Guard against stale DB service/price: if the AI's preceding summary explicitly names
 			// a different active catalog service, synchronize the order before calculating DP!
 			if sm := summaryServiceRe.FindStringSubmatch(prevOutbound); len(sm) >= 2 {
@@ -2840,6 +2842,17 @@ func (s *Server) runStage1Turn(
 
 	case StageGaliKebutuhan:
 		goto galiKebutuhan
+
+	case StageMenungguHargaOwner:
+		reply := "Sebentar ya Kak, biayanya masih kami cek ke tim dulu biar pas sesuai detail tugasnya."
+		if autoSend {
+			_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+		}
+		markEvent(orderID, "stage1_waiting_owner_price")
+		res.Stage = StageMenungguHargaOwner
+		res.ReplyText = reply
+		res.Intent = "stage1_waiting_owner_price"
+		return res, nil
 
 	case StageMenungguSetujuDP:
 		// If client adds a new requirement/change before agreeing to DP -> invalidate confirmation & go back to GALI_KEBUTUHAN!
@@ -3408,17 +3421,21 @@ func (s *Server) attemptAtomicDPOffer(
 		confirmedVer *int
 		dpOfferedAt  *time.Time
 		totalAmt     int64
+		oSvcID       *uuid.UUID
 		svcCode      string
 		svcName      string
+		isFixedPrice bool
+		summaryText  string
 	)
 	if err := tx.QueryRow(ctx, `
 		SELECT o.agent_stage, o.missing_fields, o.open_questions, o.summary_version,
 		       o.client_confirmed_summary_version, o.dp_offered_at, o.net_amount,
-		       COALESCE(sv.code, ''), COALESCE(sv.name, '')
+		       o.service_id, COALESCE(sv.code, ''), COALESCE(sv.name, ''), COALESCE(sv.is_fixed_price, TRUE),
+		       COALESCE(o.summary_text, '')
 		FROM orders o
 		LEFT JOIN services sv ON sv.id = o.service_id
 		WHERE o.id = $1 FOR UPDATE OF o
-	`, orderID).Scan(&stage, &rawMissing, &rawOpenQs, &sumVer, &confirmedVer, &dpOfferedAt, &totalAmt, &svcCode, &svcName); err != nil {
+	`, orderID).Scan(&stage, &rawMissing, &rawOpenQs, &sumVer, &confirmedVer, &dpOfferedAt, &totalAmt, &oSvcID, &svcCode, &svcName, &isFixedPrice, &summaryText); err != nil {
 		return res, err
 	}
 	missing := make([]string, 0)
@@ -3429,6 +3446,56 @@ func (s *Server) attemptAtomicDPOffer(
 	// Hard application gate BEFORE calling DP offer logic!
 	if !canOfferDP(stage, missing, openQs, sumVer, confirmedVer, dpOfferedAt) {
 		res.Stage = stage
+		return res, nil
+	}
+
+	// Flexible-price service (is_fixed_price = FALSE): NEVER offer DP from "mulai dari" base price!
+	// Hold order in MENUNGGU_HARGA_OWNER, notify client briefly, and escalate to Owner WA for fixed price & DP.
+	if oSvcID != nil && !isFixedPrice {
+		_, err = tx.Exec(ctx, `
+			UPDATE orders
+			SET agent_stage = $2, status = 'draft', updated_at = NOW()
+			WHERE id = $1 AND dp_offered_at IS NULL
+		`, orderID, StageMenungguHargaOwner)
+		if err != nil {
+			return res, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return res, err
+		}
+		briefSummary := strings.TrimSpace(summaryText)
+		if briefSummary == "" {
+			briefSummary = fmt.Sprintf("Layanan: %s (Pesanan %s)", svcName, orderCode)
+		}
+		oID := orderID
+		cID := convID
+		_, _ = s.triggerAIEscalation(ctx, escalationParams{
+			BrandID:        brandID,
+			ConversationID: &cID,
+			OrderID:        &oID,
+			OrderCode:      orderCode,
+			DeviceID:       deviceID,
+			IdempotencyKey: fmt.Sprintf("flexprice:%s:%d", orderID, sumVer),
+			ReasonCategory: "needs_owner_price",
+			Summary:        fmt.Sprintf("Penentuan Harga Fleksibel • %s (%s)", svcName, orderCode),
+			Question:       fmt.Sprintf("%s\n\nBerapa harga fix & DP untuk pesanan ini? Balas langsung pesan ini (mis: 150k dp 50k, 150k lunas, atau cukup 150k untuk DP otomatis 20–30%%).", briefSummary),
+		})
+		reply := "Siap Kak, detailnya sudah kami catat, sebentar kami cek biayanya ke tim ya."
+		if autoSend {
+			_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+		}
+		if strings.TrimSpace(eventID) != "" {
+			_, _ = s.pool.Exec(ctx, `
+				UPDATE agent_inbound_events SET order_id = $3, action_taken = 'stage1_waiting_owner_price'
+				WHERE gateway_account = $1 AND gateway_message_id = $2
+			`, deviceID, eventID, orderID)
+		}
+		res.Stage = StageMenungguHargaOwner
+		res.ReplyText = reply
+		res.Intent = "stage1_waiting_owner_price"
+		res.NeedsEscalation = true
+		res.EscalationReason = "needs_owner_price"
+		res.EscalationQuestion = briefSummary
 		return res, nil
 	}
 

@@ -494,7 +494,7 @@ export function CatalogPage() {
                             s.is_fixed_price ? 'bg-mint-soft' : 'bg-lemon-soft'
                           )}
                         >
-                          {s.is_fixed_price ? 'Harga Tetap' : 'Mulai Dari'}
+                          {s.is_fixed_price ? 'Harga Tetap' : 'Harga Fleksibel'}
                         </span>
                       </div>
 
@@ -780,7 +780,7 @@ export function CatalogPage() {
                   checked={form.is_fixed_price}
                   onChange={(e) => setForm((f) => ({ ...f, is_fixed_price: e.target.checked }))}
                 />
-                Harga tetap (matikan untuk harga "mulai dari")
+                Harga tetap (matikan untuk "Harga Fleksibel" — AI wajib cek harga fix & DP ke Owner sebelum deal)
               </label>
               {modalMode === 'edit' && (
                 <label className="inline-flex items-center gap-2">

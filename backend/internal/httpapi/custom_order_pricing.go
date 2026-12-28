@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"regexp"
@@ -125,6 +126,80 @@ func parseCustomPriceAndDP(texts ...string) (totalAmt int64, dpAmt int64, ok boo
 		totalAmt = dpAmt
 	}
 	return totalAmt, dpAmt, true
+}
+
+// parseOwnerFlexiblePricing parses Owner's reply for a flexible-price service:
+// - If Owner specifies both total & DP (e.g. "150k dp 50k" or "harga 150k dp 50k"), uses Owner's exact numbers (autoDP=false).
+// - If Owner specifies "150k lunas" / "lunas 150k", uses full upfront payment (autoDP=false).
+// - If Owner specifies ONLY a total price (e.g. "150k" or "Rp200.000"), auto-calculates a rounded 20–30% DP (autoDP=true).
+func parseOwnerFlexiblePricing(ownerGuidance, polished string, paySettings json.RawMessage) (totalAmt int64, dpAmt int64, autoDP bool, ok bool) {
+	raw := strings.TrimSpace(ownerGuidance)
+	lowRaw := strings.ToLower(raw)
+
+	// Extract explicit labeled total/dp from ownerGuidance or polished first.
+	if raw != "" {
+		if m := customTotalPriceRe.FindStringSubmatch(raw); len(m) == 2 {
+			totalAmt = parseIndonesianMoneyToken(m[1])
+		}
+		if m := customDPNominalRe.FindStringSubmatch(raw); len(m) == 2 {
+			dpAmt = parseIndonesianMoneyToken(m[1])
+		}
+		// Shorthand "150k dp 50k" (unlabeled leading total before "dp"): take first money token if it differs from dpAmt.
+		if totalAmt == 0 {
+			for _, tok := range customMoneyAnyRe.FindAllString(raw, 4) {
+				val := parseIndonesianMoneyToken(tok)
+				if val >= 1000 && val != dpAmt {
+					totalAmt = val
+					break
+				}
+			}
+		}
+		// Shorthand "150k lunas" / "lunas 150k"
+		if dpAmt == 0 && (strings.Contains(lowRaw, "lunas") || strings.Contains(lowRaw, "full")) && totalAmt >= 1000 {
+			return totalAmt, totalAmt, false, true
+		}
+		// Explicit DP percent in ownerGuidance (e.g. "150k dp 30%")
+		if dpAmt == 0 && totalAmt >= 1000 {
+			if m := customDPPercentRe.FindStringSubmatch(raw); len(m) == 2 {
+				if p, err := strconv.ParseInt(m[1], 10, 64); err == nil && p > 0 && p <= 100 {
+					dpAmt = int64(math.Round(float64(totalAmt) * float64(p) / 100.0))
+					if dpAmt >= 1000 {
+						return totalAmt, dpAmt, false, true
+					}
+				}
+			}
+		}
+		if totalAmt >= 1000 && dpAmt >= 1000 {
+			if totalAmt < dpAmt {
+				totalAmt = dpAmt
+			}
+			return totalAmt, dpAmt, false, true
+		}
+	}
+
+	// Fallback to existing labeled parser across both ownerGuidance and polished.
+	if tot, dp, exactOK := parseCustomPriceAndDP(ownerGuidance, polished); exactOK && dp >= 1000 {
+		if totalAmt > tot {
+			tot = totalAmt
+		}
+		return tot, dp, false, true
+	}
+
+	// Total only (no DP mentioned) -> auto-calculate rounded 20–30% DP.
+	if totalAmt < 1000 {
+		return 0, 0, false, false
+	}
+	dp, _, needsDecision, _ := selectDPAmountInRange(totalAmt, paySettings)
+	if needsDecision || dp <= 0 {
+		dp = int64(math.Round(float64(totalAmt)*0.25/5000.0)) * 5000
+		if dp < 1000 {
+			dp = int64(math.Round(float64(totalAmt)*0.25/1000.0)) * 1000
+		}
+		if dp <= 0 || dp > totalAmt {
+			dp = totalAmt
+		}
+	}
+	return totalAmt, dp, true, true
 }
 
 // isOutboundDPOfferMessage verifies an outbound message is an ACTUAL price/DP offer

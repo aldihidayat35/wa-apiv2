@@ -598,6 +598,7 @@ func (s *Server) tryHandleOwnerEscalationReply(ctx context.Context, p waHookPayl
 		custID       uuid.UUID
 		summary      string
 		question     string
+		escReason    string
 		escStatus    string
 		convDeviceID string
 		convAIMode   string
@@ -607,7 +608,7 @@ func (s *Server) tryHandleOwnerEscalationReply(ctx context.Context, p waHookPayl
 	)
 	if quotedID != "" {
 		err := s.pool.QueryRow(ctx, `
-			SELECT e.id, e.brand_id, e.conversation_id, e.summary, e.question, e.status,
+			SELECT e.id, e.brand_id, e.conversation_id, e.summary, e.question, COALESCE(e.reason_category, ''), e.status,
 			       COALESCE(c.gateway_device_id, ''), COALESCE(c.ai_mode, 'auto'), c.customer_id,
 			       COALESCE(cu.wa_jid, ''), COALESCE(cu.name, ''), COALESCE(cu.phone, '')
 			FROM ai_escalations e
@@ -617,7 +618,7 @@ func (s *Server) tryHandleOwnerEscalationReply(ctx context.Context, p waHookPayl
 			ORDER BY e.created_at DESC
 			LIMIT 1
 		`, quotedID).Scan(
-			&escID, &brandID, &convID, &summary, &question, &escStatus,
+			&escID, &brandID, &convID, &summary, &question, &escReason, &escStatus,
 			&convDeviceID, &convAIMode, &custID,
 			&clientWAJID, &clientName, &clientPhone,
 		)
@@ -634,6 +635,7 @@ func (s *Server) tryHandleOwnerEscalationReply(ctx context.Context, p waHookPayl
 			custID       uuid.UUID
 			summary      string
 			question     string
+			reason       string
 			status       string
 			convDeviceID string
 			convAIMode   string
@@ -642,7 +644,7 @@ func (s *Server) tryHandleOwnerEscalationReply(ctx context.Context, p waHookPayl
 			clientPhone  string
 		}
 		rows, qerr := s.pool.Query(ctx, `
-			SELECT e.id, e.brand_id, e.conversation_id, e.summary, e.question, e.status,
+			SELECT e.id, e.brand_id, e.conversation_id, e.summary, e.question, COALESCE(e.reason_category, ''), e.status,
 			       COALESCE(c.gateway_device_id, ''), COALESCE(c.ai_mode, 'auto'), c.customer_id,
 			       COALESCE(cu.wa_jid, ''), COALESCE(cu.name, ''), COALESCE(cu.phone, '')
 			FROM ai_escalations e
@@ -659,7 +661,7 @@ func (s *Server) tryHandleOwnerEscalationReply(ctx context.Context, p waHookPayl
 		distinctConvs := make(map[uuid.UUID]bool)
 		for rows.Next() {
 			var r openEscRow
-			if rows.Scan(&r.id, &r.brandID, &r.convID, &r.summary, &r.question, &r.status,
+			if rows.Scan(&r.id, &r.brandID, &r.convID, &r.summary, &r.question, &r.reason, &r.status,
 				&r.convDeviceID, &r.convAIMode, &r.custID, &r.clientWAJID, &r.clientName, &r.clientPhone) == nil {
 				openRows = append(openRows, r)
 				distinctConvs[r.convID] = true
@@ -681,6 +683,7 @@ func (s *Server) tryHandleOwnerEscalationReply(ctx context.Context, p waHookPayl
 		custID = top.custID
 		summary = top.summary
 		question = top.question
+		escReason = top.reason
 		escStatus = top.status
 		convDeviceID = top.convDeviceID
 		convAIMode = top.convAIMode
@@ -717,6 +720,28 @@ func (s *Server) tryHandleOwnerEscalationReply(ctx context.Context, p waHookPayl
 		return true, map[string]any{"status": "owner_escalation_polish_failed", "escalation_id": escID, "error": perr.Error()}, http.StatusOK
 	}
 
+	// Parse Owner pricing BEFORE sending to client so auto-calculated DP (when Owner gives total only)
+	// is included cleanly in the message delivered to the client.
+	var (
+		hasPricing bool
+		totalAmt   int64
+		dpAmt      int64
+		autoDP     bool
+	)
+	if escReason == "needs_owner_price" {
+		var brandPaySettings []byte
+		_ = s.pool.QueryRow(ctx, `SELECT payment_settings FROM brands WHERE id = $1`, brandID).Scan(&brandPaySettings)
+		totalAmt, dpAmt, autoDP, hasPricing = parseOwnerFlexiblePricing(ownerGuidance, polished, brandPaySettings)
+		if hasPricing && autoDP {
+			pLow := strings.ToLower(polished)
+			if !strings.Contains(pLow, "dp") && !strings.Contains(pLow, "lunas") {
+				polished = strings.TrimSpace(polished) + fmt.Sprintf("\n\nUntuk DP-nya %s ya Kak, sisanya setelah selesai. Kalau oke, langsung kami kirim QRIS-nya.", formatRupiahID(dpAmt))
+			}
+		}
+	} else {
+		totalAmt, dpAmt, hasPricing = parseCustomPriceAndDP(ownerGuidance, polished)
+	}
+
 	sendOrigin := "ai"
 	if convAIMode == "manual" {
 		sendOrigin = "owner_ui"
@@ -740,17 +765,21 @@ func (s *Server) tryHandleOwnerEscalationReply(ctx context.Context, p waHookPayl
 		WHERE conversation_id = $1 AND status = 'sent'
 	`, convID)
 
-	// If Owner's reply sets a custom price & DP, stage the custom order immediately in MENUNGGU_SETUJU_DP
-	// so client approval sends a real Dynamic QRIS card instead of plain text.
+	// Stage the order immediately in MENUNGGU_SETUJU_DP with Owner's fixed price & DP
+	// so client approval emits a real Dynamic QRIS card with the verified amount.
 	orderNote := ""
-	if totalAmt, dpAmt, hasPricing := parseCustomPriceAndDP(ownerGuidance, polished); hasPricing && dpAmt > 0 {
+	if hasPricing && dpAmt > 0 {
 		customTitle := deriveCustomOrderTitle(question, polished, summary)
 		if _, _, cNum, oerr := s.upsertCustomOrderForDPOffer(ctx, brandID, convID, custID, customTitle, totalAmt, dpAmt, question); oerr == nil {
 			ordLabel := formatClientOrderLabel(cNum, customTitle, "")
 			if ordLabel == "" {
 				ordLabel = customTitle
 			}
-			orderNote = fmt.Sprintf("\n📋 Order custom disiapkan (%s • Total %s • DP %s). Jika klien setuju, QRIS DP otomatis terkirim.", ordLabel, formatRupiahID(totalAmt), formatRupiahID(dpAmt))
+			dpTag := ""
+			if autoDP {
+				dpTag = " (DP otomatis 20–30%)"
+			}
+			orderNote = fmt.Sprintf("\n📋 Harga difixkan (%s • Total %s • DP %s%s). Jika klien setuju, QRIS DP otomatis terkirim.", ordLabel, formatRupiahID(totalAmt), formatRupiahID(dpAmt), dpTag)
 		} else {
 			slog.Warn("custom order upsert from owner reply failed", "escalation_id", escID, "conv_id", convID, "err", oerr)
 		}
