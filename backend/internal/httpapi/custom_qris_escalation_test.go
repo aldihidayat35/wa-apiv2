@@ -72,6 +72,19 @@ func TestParseCustomPriceAndDP(t *testing.T) {
 			}
 		})
 	}
+
+	if isDPApprovalAnswer("Baik kak terimakasih") || isDPApprovalAnswer("Oke makasih kak") {
+		t.Fatalf("thank-you messages must NEVER be classified as DP approval")
+	}
+	if isOutboundDPOfferMessage("Terima kasih, Kak 😊 Pembayaran DP Rp10.000-nya kami cek dulu ya") {
+		t.Fatalf("payment-check notice must NEVER be treated as a DP offer")
+	}
+	if isOutboundDPOfferMessage("Ini QRIS untuk DP Rp10.000, Kak.") {
+		t.Fatalf("QRIS image caption must NEVER be treated as a DP offer")
+	}
+	if !isOutboundDPOfferMessage("Untuk tugas UAS-nya biayanya Rp100.000 ya, Kak. Boleh DP Rp10.000 dulu.") {
+		t.Fatalf("actual custom price/DP offer must return true")
+	}
 }
 
 func TestCustomOrderPricingAndQRISFlow(t *testing.T) {
@@ -381,5 +394,75 @@ func TestCustomOrderPricingAndQRISFlow(t *testing.T) {
 	mu.Unlock()
 	if imgCount != 1 {
 		t.Fatalf("expected 1 Dynamic QRIS PNG image from fallback history quote, got %d (%+v)", imgCount, sent)
+	}
+
+	// --- Case C: Regression (21:51-21:52 live incident): "Baik kak terimakasih" after DP confirmed MUST NOT send duplicate QRIS ---
+	custJIDC := fmt.Sprintf("628555%d@s.whatsapp.net", time.Now().UnixNano()%100000000)
+	custIDC, convIDC, _, err := srv.ensureCustomerForJIDWithDevice(ctx, devID, custJIDC, "Klien Custom C")
+	if err != nil {
+		t.Fatalf("seed client C: %v", err)
+	}
+	convIDs = append(convIDs, convIDC)
+	custIDs = append(custIDs, custIDC)
+	_, _ = pool.Exec(ctx, `UPDATE conversations SET ai_mode='auto' WHERE id=$1`, convIDC)
+	_, _ = pool.Exec(ctx, `
+		INSERT INTO orders (id, brand_id, conversation_id, order_code, client_order_number, customer_id, title, status, payment_status,
+			total_amount, discount_amount, net_amount, dp_percent, dp_amount, paid_amount, remaining_amount, agent_stage, dp_qris_sent_at)
+		VALUES ($1,$2,$3,$4,1,$5,'Tugas UAS','active','dp_paid',100000,0,100000,10,10000,10000,90000,'DIPROSES',NOW() - interval '1 minute')
+	`, uuid.New(), brandID, convIDC, "ORD-CQC-"+uuid.NewString()[:4], custIDC)
+	now := time.Now().UTC()
+	for i, m := range []struct {
+		ct, body string
+	}{
+		{"image", "Ini QRIS untuk DP Rp10.000, Kak. Kalau sudah bayar, kabari kami, ya."},
+		{"text", "Terima kasih, Kak 😊 Pembayaran DP Rp10.000-nya kami cek dulu ya, begitu terkonfirmasi langsung kami kabari, Kak."},
+		{"text", "Oke, Kak. Pembayaran DP-nya sudah berhasil. Pesanannya kami proses, ya."},
+	} {
+		_, _ = pool.Exec(ctx, `
+			INSERT INTO messages (id, conversation_id, gateway_account, gateway_message_id, direction, origin, content_type, body, delivery_status, sent_at)
+			VALUES ($1,$2,$3,$4,'outbound','ai',$5,$6,'sent',$7)
+		`, uuid.New(), convIDC, devID, fmt.Sprintf("OUT-C-%d", i), m.ct, m.body, now.Add(time.Duration(i-5)*time.Second))
+	}
+
+	mu.Lock()
+	sent = nil
+	mu.Unlock()
+	err = srv.processDebouncedInboundBatch(ctx, debouncedBatch{
+		BatchID:          uuid.New(),
+		BufferKey:        devID + ":" + convIDC.String(),
+		ConvID:           convIDC,
+		DeviceID:         devID,
+		ChatJID:          custJIDC,
+		CombinedBody:     "Baik kak terimakasih",
+		LastGatewayMsgID: "CLI-CQC-THX",
+		Messages:         []debouncedMessage{{ID: uuid.New(), GatewayMessageID: "CLI-CQC-THX", Body: "Baik kak terimakasih"}},
+	})
+	if err != nil {
+		t.Fatalf("thank-you batch failed: %v", err)
+	}
+	mu.Lock()
+	var cImgCnt int
+	var cTxt string
+	for _, m := range sent {
+		if m.Phone == custJIDC {
+			if m.Kind == "image" {
+				cImgCnt++
+			} else {
+				cTxt = m.Message
+			}
+		}
+	}
+	mu.Unlock()
+	if cImgCnt != 0 {
+		t.Fatalf("thank-you after DP confirmed MUST send 0 QRIS images, got %d (%+v)", cImgCnt, sent)
+	}
+	if !strings.Contains(strings.ToLower(cTxt), "sama-sama") {
+		t.Fatalf("expected warm Sama-sama reply, got %q", cTxt)
+	}
+	var cOrdCnt, cInvCnt int
+	_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM orders WHERE conversation_id=$1`, convIDC).Scan(&cOrdCnt)
+	_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM invoices WHERE order_id IN (SELECT id FROM orders WHERE conversation_id=$1)`, convIDC).Scan(&cInvCnt)
+	if cOrdCnt != 1 || cInvCnt != 0 {
+		t.Fatalf("thank-you must NOT create phantom orders or invoices, got orders=%d invoices=%d", cOrdCnt, cInvCnt)
 	}
 }

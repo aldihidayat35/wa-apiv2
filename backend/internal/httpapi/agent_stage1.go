@@ -334,6 +334,13 @@ func isDPApprovalAnswer(msg string) bool {
 		return false
 	}
 	isPayDest := isPaymentDestinationRequest(low)
+	if !isPayDest {
+		for _, thanks := range []string{"terima kasih", "terimakasih", "makasih", "makasi", "thanks", "trims", "tq", "thx", "mks", "mksh", "sama-sama"} {
+			if strings.Contains(low, thanks) {
+				return false
+			}
+		}
+	}
 	if strings.Contains(low, "?") && !isPayDest {
 		return false
 	}
@@ -1820,36 +1827,45 @@ func (s *Server) runStage1Turn(
 		&confirmedVer, &dpOfferedAmt, &dpOfferedAt, &dpQRISSentAt,
 	)
 
-	// Fallback: if no active Stage 1 order exists yet, check recent outbound quote messages (last 2 hours)
-	// when client approves DP / asks payment destination so custom Owner quotes always emit real Dynamic QRIS.
+	// Fallback: if no active Stage 1 order exists yet, check ONLY the single MOST RECENT outbound text message
+	// (within 2 hours) when client approves DP / asks payment destination so custom Owner quotes emit real Dynamic QRIS
+	// WITHOUT ever re-triggering on thank-you replies or past payment-check / confirmation messages.
 	customOrderMaterialized := false
 	if err != nil && (isDPApprovalAnswer(trimmed) || isPaymentDestinationRequest(trimmed)) {
-		qRows, qerr := s.pool.Query(ctx, `
-			SELECT COALESCE(body, '') FROM messages
-			WHERE conversation_id = $1 AND direction = 'outbound' AND sent_at >= NOW() - interval '2 hours'
-			ORDER BY sent_at DESC LIMIT 3
-		`, convID)
-		if qerr == nil {
-			var recentOut []string
-			for qRows.Next() {
-				var b string
-				if qRows.Scan(&b) == nil && strings.TrimSpace(b) != "" {
-					recentOut = append(recentOut, b)
-				}
-			}
-			qRows.Close()
-			if totalAmt, dpAmt, okPrice := parseCustomPriceAndDP(recentOut...); okPrice && dpAmt > 0 {
-				title := deriveCustomOrderTitle(recentOut...)
-				if oID, oCode, _, uerr := s.upsertCustomOrderForDPOffer(ctx, brandID, convID, custID, title, totalAmt, dpAmt, strings.Join(recentOut, " ")); uerr == nil {
-					orderID = oID
-					orderCode = oCode
-					orderTitle = title
-					orderStage = StageMenungguSetujuDP
-					netAmt = totalAmt
-					dp := dpAmt
-					dpOfferedAmt = &dp
-					lastQType = "confirm_dp"
-					customOrderMaterialized = true
+		var lastOutBody string
+		var lastOutAt time.Time
+		qerr := s.pool.QueryRow(ctx, `
+			SELECT COALESCE(body, ''), sent_at
+			FROM messages
+			WHERE conversation_id = $1 AND direction = 'outbound' AND content_type = 'text'
+			  AND sent_at >= NOW() - interval '2 hours'
+			ORDER BY sent_at DESC
+			LIMIT 1
+		`, convID).Scan(&lastOutBody, &lastOutAt)
+		if qerr == nil && isOutboundDPOfferMessage(lastOutBody) {
+			var noLaterOrder bool
+			_ = s.pool.QueryRow(ctx, `
+				SELECT NOT EXISTS(
+					SELECT 1 FROM orders
+					WHERE brand_id = $1 AND conversation_id = $2
+					  AND status <> 'cancelled'
+					  AND (created_at >= $3 OR (dp_qris_sent_at IS NOT NULL AND dp_qris_sent_at >= $3))
+				)
+			`, brandID, convID, lastOutAt).Scan(&noLaterOrder)
+			if noLaterOrder {
+				if totalAmt, dpAmt, okPrice := parseCustomPriceAndDP(lastOutBody); okPrice && dpAmt > 0 {
+					title := deriveCustomOrderTitle(lastOutBody)
+					if oID, oCode, _, uerr := s.upsertCustomOrderForDPOffer(ctx, brandID, convID, custID, title, totalAmt, dpAmt, lastOutBody); uerr == nil {
+						orderID = oID
+						orderCode = oCode
+						orderTitle = title
+						orderStage = StageMenungguSetujuDP
+						netAmt = totalAmt
+						dp := dpAmt
+						dpOfferedAmt = &dp
+						lastQType = "confirm_dp"
+						customOrderMaterialized = true
+					}
 				}
 			}
 		}

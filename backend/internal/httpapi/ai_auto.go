@@ -427,6 +427,58 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 	if hasActivePaymentStage {
 		skipOrderEngines = false
 	}
+	// Reply warmly to pure thank-you / tiny ack messages right away when an order is already DIPROSES
+	// and no pre-DIPROSES Stage 1 order is awaiting confirmation/payment (prevents Stage 1 fallback misreads!).
+	if !hasActivePaymentStage && len(fileAnalysis.Attachments) == 0 {
+		if ackReply, isAck := isTinyEmojiOrThanksAck(combinedInbound); isAck {
+			var hasDiproses, hasPendingPreDiproses bool
+			_ = s.pool.QueryRow(ctx, `
+				SELECT EXISTS(
+					SELECT 1 FROM orders
+					WHERE brand_id = $1 AND customer_id = $2 AND status = 'active' AND COALESCE(agent_stage, '') = 'DIPROSES'
+				)
+			`, convBrandID, custID).Scan(&hasDiproses)
+			_ = s.pool.QueryRow(ctx, `
+				SELECT EXISTS(
+					SELECT 1 FROM orders
+					WHERE brand_id = $1 AND conversation_id = $2
+					  AND status NOT IN ('cancelled', 'closed')
+					  AND agent_stage IS NOT NULL AND agent_stage <> 'DIPROSES'
+				)
+			`, convBrandID, convID).Scan(&hasPendingPreDiproses)
+			if hasDiproses && !hasPendingPreDiproses {
+				if isSuperseded() {
+					return context.Canceled
+				}
+				runID := uuid.New()
+				sOut := ai.StructuredResponse{
+					Intent:              "tiny_ack_fastpath",
+					CandidateOrderCodes: codes,
+					DraftReply:          ackReply,
+					ModelID:             "ack-fastpath",
+				}
+				sb, _ := json.Marshal(sOut)
+				if aiMode == "auto" {
+					if _, serr := s.sendOutboundStageText(ctx, convBrandID, convID, deviceID, waJID, ackReply, "ai"); serr == nil {
+						_, _ = s.pool.Exec(ctx, `
+							INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+							VALUES ($1,$2,$3,$4,'ack-fastpath','ack-fastpath-v1','tiny_ack_fastpath',$5,$6,'sent')
+						`, runID, convBrandID, convID, chatVersion, ackReply, sb)
+						return nil
+					}
+				} else {
+					_, _ = s.pool.Exec(ctx, `
+						INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+						VALUES ($1,$2,$3,$4,'ack-fastpath','ack-fastpath-v1','tiny_ack_fastpath',$5,$6,'drafted')
+					`, runID, convBrandID, convID, chatVersion, ackReply, sb)
+					s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+						"event": "ai.draft", "device_id": deviceID, "chat_jid": waJID, "ai_run_id": runID,
+					}}, "owner")
+					return nil
+				}
+			}
+		}
+	}
 	if !skipOrderEngines && !isPureConsultationNoOrderIntent(combinedInbound) {
 		if s3Res, s3Err := s.tryHandleStage3MultiOrderTurn(ctx, convBrandID, convID, custID, deviceID, waJID, custName, batch, aiMode == "auto"); s3Err != nil {
 			if ctx.Err() == context.Canceled {

@@ -127,6 +127,41 @@ func parseCustomPriceAndDP(texts ...string) (totalAmt int64, dpAmt int64, ok boo
 	return totalAmt, dpAmt, true
 }
 
+// isOutboundDPOfferMessage verifies an outbound message is an ACTUAL price/DP offer
+// (never a QRIS image caption, payment-check notice, payment confirmation, or completion status).
+func isOutboundDPOfferMessage(body string) bool {
+	low := strings.ToLower(strings.TrimSpace(body))
+	if low == "" {
+		return false
+	}
+	for _, reject := range []string{
+		"ini qris",
+		"pembayaran dp",
+		"kami cek dulu pembayarannya",
+		"sudah berhasil",
+		"kami proses",
+		"sudah selesai",
+		"sudah lunas",
+		"terkonfirmasi",
+	} {
+		if strings.Contains(low, reject) {
+			return false
+		}
+	}
+	hasQuoteCue := false
+	for _, cue := range []string{"biaya", "harga", "total", "tarif", "dp", "lunas"} {
+		if strings.Contains(low, cue) {
+			hasQuoteCue = true
+			break
+		}
+	}
+	if !hasQuoteCue {
+		return false
+	}
+	_, dpAmt, ok := parseCustomPriceAndDP(body)
+	return ok && dpAmt >= 1000
+}
+
 func deriveCustomOrderTitle(texts ...string) string {
 	for _, txt := range texts {
 		t := strings.TrimSpace(txt)
