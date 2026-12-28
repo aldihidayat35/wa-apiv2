@@ -22,15 +22,14 @@ func (s *Server) loadAIServiceCatalog(ctx context.Context, brandID ...uuid.UUID)
 	var err error
 	if len(brandID) > 0 && brandID[0] != uuid.Nil {
 		rows, err = s.pool.Query(ctx, `
-			SELECT name, category, unit, base_price, is_fixed_price, description FROM services
-			WHERE is_active = TRUE AND brand_id = $1
-			ORDER BY category ASC, created_at ASC, name ASC LIMIT 50
+			SELECT name, category, unit, base_price, is_fixed_price, description, is_active, COALESCE(inactive_reason, '') FROM services
+			WHERE brand_id = $1
+			ORDER BY is_active DESC, category ASC, created_at ASC, name ASC LIMIT 60
 		`, brandID[0])
 	} else {
 		rows, err = s.pool.Query(ctx, `
-			SELECT name, category, unit, base_price, is_fixed_price, description FROM services
-			WHERE is_active = TRUE
-			ORDER BY category ASC, created_at ASC, name ASC LIMIT 50
+			SELECT name, category, unit, base_price, is_fixed_price, description, is_active, COALESCE(inactive_reason, '') FROM services
+			ORDER BY is_active DESC, category ASC, created_at ASC, name ASC LIMIT 60
 		`)
 	}
 	if err != nil {
@@ -39,10 +38,18 @@ func (s *Server) loadAIServiceCatalog(ctx context.Context, brandID ...uuid.UUID)
 	defer rows.Close()
 	out := make([]string, 0)
 	for rows.Next() {
-		var name, cat, unit, desc string
+		var name, cat, unit, desc, inactiveReason string
 		var price int64
-		var isFixed bool
-		if rows.Scan(&name, &cat, &unit, &price, &isFixed, &desc) == nil {
+		var isFixed, isActive bool
+		if rows.Scan(&name, &cat, &unit, &price, &isFixed, &desc, &isActive, &inactiveReason) == nil {
+			if !isActive {
+				reasonPart := ""
+				if strings.TrimSpace(inactiveReason) != "" {
+					reasonPart = " (Alasan: " + strings.TrimSpace(inactiveReason) + ")"
+				}
+				out = append(out, fmt.Sprintf("[STOK KOSONG / NONAKTIF - JANGAN TERIMA ORDER BARU] [%s] %s — SEDANG KOSONG SEMENTARA%s", cat, name, reasonPart))
+				continue
+			}
 			priceText := formatRupiahID(price) + "/" + unit
 			if !isFixed {
 				priceText = "mulai dari " + priceText

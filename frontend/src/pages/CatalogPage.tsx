@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, Clock, Edit3, History, Package, Plus, RotateCcw, Search, Trash2, X } from 'lucide-react';
+import { CheckCircle2, Clock, Edit3, History, Package, Plus, Power, RotateCcw, Search, Trash2, X } from 'lucide-react';
 import { apiFetch, ApiError } from '../lib/api';
 import { cn, formatDateTimeID, formatRupiah } from '../lib/utils';
 import { useAuth } from '../context/AuthContext';
@@ -35,6 +35,7 @@ interface ServiceItem {
   revision_limit: number;
   is_fixed_price: boolean;
   is_active: boolean;
+  inactive_reason?: string;
   description: string;
   form_config?: FormConfig;
 }
@@ -59,6 +60,7 @@ interface FormState {
   description: string;
   is_fixed_price: boolean;
   is_active: boolean;
+  inactive_reason: string;
   form_template_code: string;
   form_required_labels: string;
   form_text: string;
@@ -77,6 +79,7 @@ const EMPTY_FORM = (brandId: string): FormState => ({
   description: '',
   is_fixed_price: true,
   is_active: true,
+  inactive_reason: '',
   form_template_code: '',
   form_required_labels: '',
   form_text: '',
@@ -97,6 +100,8 @@ export function CatalogPage() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
+  const [togglingId, setTogglingId] = useState<string | null>(null);
   const [priceHist, setPriceHist] = useState<Record<string, PriceVer[] | undefined>>({});
 
   // Create / Edit modal state
@@ -142,6 +147,8 @@ export function CatalogPage() {
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return services.filter((s) => {
+      if (statusFilter === 'active' && !s.is_active) return false;
+      if (statusFilter === 'inactive' && s.is_active) return false;
       if (selectedCategory !== 'all' && (s.category || 'Umum') !== selectedCategory) return false;
       if (!q) return true;
       return (
@@ -149,10 +156,11 @@ export function CatalogPage() {
         s.code.toLowerCase().includes(q) ||
         (s.category || '').toLowerCase().includes(q) ||
         (s.skill_required || '').toLowerCase().includes(q) ||
-        (s.description || '').toLowerCase().includes(q)
+        (s.description || '').toLowerCase().includes(q) ||
+        (s.inactive_reason || '').toLowerCase().includes(q)
       );
     });
-  }, [services, search, selectedCategory]);
+  }, [services, search, selectedCategory, statusFilter]);
 
   const grouped = useMemo(() => {
     const map = new Map<string, ServiceItem[]>();
@@ -166,6 +174,28 @@ export function CatalogPage() {
   }, [filtered]);
 
   const activeCount = useMemo(() => services.filter((s) => s.is_active).length, [services]);
+  const inactiveCount = useMemo(() => services.filter((s) => !s.is_active).length, [services]);
+
+  const handleToggleActive = async (svc: ServiceItem) => {
+    setTogglingId(svc.id);
+    try {
+      const nextActive = !svc.is_active;
+      await apiFetch(`/api/v1/services/${svc.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ is_active: nextActive }),
+      });
+      toast.success(
+        nextActive
+          ? `Layanan "${svc.name}" diaktifkan kembali.`
+          : `Layanan "${svc.name}" dinonaktifkan (stok kosong). AI otomatis tahu.`
+      );
+      await load();
+    } catch (e2) {
+      toast.error(e2 instanceof ApiError ? e2.message : 'Gagal mengubah status layanan.');
+    } finally {
+      setTogglingId(null);
+    }
+  };
 
   const openCreateModal = () => {
     requireSingleBrand((pickedBrandId) => {
@@ -194,6 +224,7 @@ export function CatalogPage() {
       description: svc.description || '',
       is_fixed_price: svc.is_fixed_price,
       is_active: svc.is_active,
+      inactive_reason: svc.inactive_reason || '',
       form_template_code: svc.form_config?.template_code || '',
       form_required_labels: reqLabels,
       form_text: svc.form_config?.form_text || '',
@@ -242,6 +273,7 @@ export function CatalogPage() {
             revision_limit: Number(form.revision_limit) || 0,
             description: form.description.trim(),
             is_fixed_price: form.is_fixed_price,
+            inactive_reason: form.inactive_reason.trim(),
             form_config,
           }),
         });
@@ -260,6 +292,7 @@ export function CatalogPage() {
             description: form.description.trim(),
             is_fixed_price: form.is_fixed_price,
             is_active: form.is_active,
+            inactive_reason: form.inactive_reason.trim(),
             form_config,
           }),
         });
@@ -339,20 +372,45 @@ export function CatalogPage() {
           Aktif: <span className="rounded-full border border-ink bg-success-bg px-2 py-0.5 text-[11px] text-success">{activeCount}</span>
         </div>
         <div className="inline-flex items-center gap-2 rounded-full border-2 border-ink bg-paper px-3.5 py-1.5 text-xs font-black shadow-pop-sm">
+          <Power className="h-3.5 w-3.5 text-danger" />
+          Kosong: <span className="rounded-full border border-ink bg-danger-bg px-2 py-0.5 text-[11px] text-danger">{inactiveCount}</span>
+        </div>
+        <div className="inline-flex items-center gap-2 rounded-full border-2 border-ink bg-paper px-3.5 py-1.5 text-xs font-black shadow-pop-sm">
           Kategori: <span className="rounded-full border border-ink bg-lilac-soft px-2 py-0.5 text-[11px]">{categories.length}</span>
         </div>
       </div>
 
-      {/* Search + Category Filter Pills */}
+      {/* Search + Status & Category Filter Pills */}
       <div className="pop-card space-y-3 bg-paper p-4">
-        <div className="relative w-full max-w-md">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink/60" />
-          <input
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Cari layanan, kode, kategori, atau catatan…"
-            className="pop-focus h-10 w-full rounded-[10px] border-2 border-ink bg-paper-muted/50 pl-9 pr-3 text-xs font-bold"
-          />
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="relative w-full max-w-md">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink/60" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Cari layanan, kode, kategori, atau catatan…"
+              className="pop-focus h-10 w-full rounded-[10px] border-2 border-ink bg-paper-muted/50 pl-9 pr-3 text-xs font-bold"
+            />
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {([
+              { id: 'all', label: `Semua (${services.length})`, activeCls: 'bg-mint shadow-pop-sm' },
+              { id: 'active', label: `Aktif (${activeCount})`, activeCls: 'bg-success-bg text-success shadow-pop-sm' },
+              { id: 'inactive', label: `Kosong (${inactiveCount})`, activeCls: 'bg-danger-bg text-danger shadow-pop-sm' },
+            ] as const).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setStatusFilter(tab.id)}
+                className={cn(
+                  'rounded-full border-2 border-ink px-3 py-1 text-[11px] font-black transition-colors',
+                  statusFilter === tab.id ? tab.activeCls : 'bg-paper hover:bg-paper-muted'
+                )}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
         </div>
         <div className="flex flex-wrap gap-1.5">
           <button
@@ -428,7 +486,7 @@ export function CatalogPage() {
                             s.is_active ? 'bg-success-bg text-success' : 'bg-danger-bg text-danger'
                           )}
                         >
-                          {s.is_active ? 'Aktif' : 'Nonaktif'}
+                          {s.is_active ? 'Aktif' : 'Kosong / Nonaktif'}
                         </span>
                         <span
                           className={cn(
@@ -459,6 +517,12 @@ export function CatalogPage() {
                         </p>
                       )}
 
+                      {!s.is_active && s.inactive_reason && (
+                        <div className="mt-2 rounded-[8px] border border-danger/50 bg-danger-bg px-2.5 py-1.5 text-[11px] font-bold text-danger">
+                          Alasan kosong: {s.inactive_reason}
+                        </div>
+                      )}
+
                       {/* Meta */}
                       <div className="mt-2.5 flex flex-wrap items-center gap-3 text-[11px] font-bold text-ink/70">
                         <span className="inline-flex items-center gap-1">
@@ -479,7 +543,19 @@ export function CatalogPage() {
                       >
                         <History className="h-3.5 w-3.5" /> Riwayat Harga
                       </button>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={togglingId === s.id}
+                          onClick={() => void handleToggleActive(s)}
+                          className={cn(
+                            'pop-btn inline-flex items-center gap-1 px-2.5 py-1 text-[11px] disabled:opacity-60',
+                            s.is_active ? 'bg-danger-bg text-danger' : 'bg-mint text-ink'
+                          )}
+                        >
+                          <Power className="h-3.5 w-3.5" />
+                          {togglingId === s.id ? 'Menyimpan…' : s.is_active ? 'Nonaktifkan' : 'Aktifkan'}
+                        </button>
                         <button
                           type="button"
                           onClick={() => openEditModal(s)}
@@ -683,6 +759,18 @@ export function CatalogPage() {
                   />
                 </label>
               </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3">
+              <label className="block text-[11px] font-black uppercase text-ink">
+                Catatan Nonaktif / Alasan Kosong (Opsional)
+                <input
+                  placeholder="Mis. slot habis sampai besok / maintenance (opsional)"
+                  value={form.inactive_reason}
+                  onChange={(e) => setForm((f) => ({ ...f, inactive_reason: e.target.value }))}
+                  className="pop-focus mt-0.5 h-9 w-full rounded-[8px] border-2 border-ink bg-paper px-3 text-xs font-bold"
+                />
+              </label>
             </div>
 
             <div className="flex flex-wrap items-center gap-4 pt-1 text-xs font-bold">

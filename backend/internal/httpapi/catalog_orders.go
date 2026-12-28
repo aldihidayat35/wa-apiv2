@@ -28,14 +28,14 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 	var err error
 	if brandFilter != nil {
 		rows, err = s.pool.Query(r.Context(), `
-			SELECT s.id, s.brand_id, b.name, b.color_token, s.code, s.name, s.category, s.skill_required, s.unit, s.base_price, s.duration_days, s.revision_limit, s.is_fixed_price, s.is_active, s.description, s.form_config, s.effective_from, s.updated_at
+			SELECT s.id, s.brand_id, b.name, b.color_token, s.code, s.name, s.category, s.skill_required, s.unit, s.base_price, s.duration_days, s.revision_limit, s.is_fixed_price, s.is_active, COALESCE(s.inactive_reason, ''), s.description, s.form_config, s.effective_from, s.updated_at
 			FROM services s JOIN brands b ON b.id = s.brand_id
 			WHERE s.brand_id = $1
 			ORDER BY s.category ASC, s.created_at ASC, s.name ASC
 		`, *brandFilter)
 	} else {
 		rows, err = s.pool.Query(r.Context(), `
-			SELECT s.id, s.brand_id, b.name, b.color_token, s.code, s.name, s.category, s.skill_required, s.unit, s.base_price, s.duration_days, s.revision_limit, s.is_fixed_price, s.is_active, s.description, s.form_config, s.effective_from, s.updated_at
+			SELECT s.id, s.brand_id, b.name, b.color_token, s.code, s.name, s.category, s.skill_required, s.unit, s.base_price, s.duration_days, s.revision_limit, s.is_fixed_price, s.is_active, COALESCE(s.inactive_reason, ''), s.description, s.form_config, s.effective_from, s.updated_at
 			FROM services s JOIN brands b ON b.id = s.brand_id
 			ORDER BY b.name ASC, s.category ASC, s.created_at ASC, s.name ASC
 		`)
@@ -46,29 +46,30 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 	type svc struct {
-		ID            uuid.UUID       `json:"id"`
-		BrandID       uuid.UUID       `json:"brand_id"`
-		BrandName     string          `json:"brand_name"`
-		BrandColor    string          `json:"brand_color"`
-		Code          string          `json:"code"`
-		Name          string          `json:"name"`
-		Category      string          `json:"category"`
-		SkillRequired string          `json:"skill_required"`
-		Unit          string          `json:"unit"`
-		BasePrice     int64           `json:"base_price"`
-		DurationDays  int             `json:"duration_days"`
-		RevisionLimit int             `json:"revision_limit"`
-		IsFixedPrice  bool            `json:"is_fixed_price"`
-		IsActive      bool            `json:"is_active"`
-		Description   string          `json:"description"`
-		FormConfig    json.RawMessage `json:"form_config"`
-		EffectiveFrom time.Time       `json:"effective_from"`
-		UpdatedAt     time.Time       `json:"updated_at"`
+		ID             uuid.UUID       `json:"id"`
+		BrandID        uuid.UUID       `json:"brand_id"`
+		BrandName      string          `json:"brand_name"`
+		BrandColor     string          `json:"brand_color"`
+		Code           string          `json:"code"`
+		Name           string          `json:"name"`
+		Category       string          `json:"category"`
+		SkillRequired  string          `json:"skill_required"`
+		Unit           string          `json:"unit"`
+		BasePrice      int64           `json:"base_price"`
+		DurationDays   int             `json:"duration_days"`
+		RevisionLimit  int             `json:"revision_limit"`
+		IsFixedPrice   bool            `json:"is_fixed_price"`
+		IsActive       bool            `json:"is_active"`
+		InactiveReason string          `json:"inactive_reason"`
+		Description    string          `json:"description"`
+		FormConfig     json.RawMessage `json:"form_config"`
+		EffectiveFrom  time.Time       `json:"effective_from"`
+		UpdatedAt      time.Time       `json:"updated_at"`
 	}
 	out := make([]svc, 0)
 	for rows.Next() {
 		var it svc
-		if err := rows.Scan(&it.ID, &it.BrandID, &it.BrandName, &it.BrandColor, &it.Code, &it.Name, &it.Category, &it.SkillRequired, &it.Unit, &it.BasePrice, &it.DurationDays, &it.RevisionLimit, &it.IsFixedPrice, &it.IsActive, &it.Description, &it.FormConfig, &it.EffectiveFrom, &it.UpdatedAt); err == nil {
+		if err := rows.Scan(&it.ID, &it.BrandID, &it.BrandName, &it.BrandColor, &it.Code, &it.Name, &it.Category, &it.SkillRequired, &it.Unit, &it.BasePrice, &it.DurationDays, &it.RevisionLimit, &it.IsFixedPrice, &it.IsActive, &it.InactiveReason, &it.Description, &it.FormConfig, &it.EffectiveFrom, &it.UpdatedAt); err == nil {
 			out = append(out, it)
 		}
 	}
@@ -87,9 +88,10 @@ func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
 		BasePrice     int64      `json:"base_price"`
 		DurationDays  int        `json:"duration_days"`
 		RevisionLimit int        `json:"revision_limit"`
-		IsFixedPrice  *bool           `json:"is_fixed_price"`
-		Description   string          `json:"description"`
-		FormConfig    json.RawMessage `json:"form_config"`
+		IsFixedPrice   *bool           `json:"is_fixed_price"`
+		InactiveReason string          `json:"inactive_reason"`
+		Description    string          `json:"description"`
+		FormConfig     json.RawMessage `json:"form_config"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
@@ -106,6 +108,7 @@ func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
 	cat := strings.TrimSpace(req.Category)
 	unit := strings.TrimSpace(req.Unit)
 	desc := strings.TrimSpace(req.Description)
+	inactiveReason := strings.TrimSpace(req.InactiveReason)
 	formCfg := req.FormConfig
 	if len(formCfg) == 0 || string(formCfg) == "null" {
 		formCfg = json.RawMessage(`{}`)
@@ -143,9 +146,9 @@ func (s *Server) handleCreateService(w http.ResponseWriter, r *http.Request) {
 
 	svcID := uuid.New()
 	_, err = tx.Exec(r.Context(), `
-		INSERT INTO services (id, brand_id, code, name, category, skill_required, unit, base_price, duration_days, revision_limit, is_fixed_price, is_active, description, form_config)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,TRUE,$12,$13)
-	`, svcID, brandID, code, name, cat, skill, unit, req.BasePrice, req.DurationDays, req.RevisionLimit, fixed, desc, formCfg)
+		INSERT INTO services (id, brand_id, code, name, category, skill_required, unit, base_price, duration_days, revision_limit, is_fixed_price, is_active, inactive_reason, description, form_config)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,TRUE,$12,$13,$14)
+	`, svcID, brandID, code, name, cat, skill, unit, req.BasePrice, req.DurationDays, req.RevisionLimit, fixed, inactiveReason, desc, formCfg)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "service_exists", "message": "Kode layanan sudah ada di brand ini atau data tidak valid"})
 		return
@@ -189,9 +192,10 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 		BasePrice     *int64  `json:"base_price"`
 		DurationDays  *int    `json:"duration_days"`
 		RevisionLimit *int    `json:"revision_limit"`
-		IsFixedPrice  *bool           `json:"is_fixed_price"`
-		IsActive      *bool           `json:"is_active"`
-		FormConfig    json.RawMessage `json:"form_config"`
+		IsFixedPrice   *bool           `json:"is_fixed_price"`
+		IsActive       *bool           `json:"is_active"`
+		InactiveReason *string         `json:"inactive_reason"`
+		FormConfig     json.RawMessage `json:"form_config"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json"})
@@ -204,15 +208,15 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 
-	var name, code, cat, skill, unit, desc string
+	var name, code, cat, skill, unit, desc, inactiveReason string
 	var price int64
 	var dur, rev int
 	var fixed, active bool
 	var curFormCfg []byte
 	err = tx.QueryRow(r.Context(), `
-		SELECT name, code, category, skill_required, unit, description, form_config, base_price, duration_days, revision_limit, is_fixed_price, is_active
+		SELECT name, code, category, skill_required, unit, description, COALESCE(inactive_reason, ''), form_config, base_price, duration_days, revision_limit, is_fixed_price, is_active
 		FROM services WHERE id = $1 FOR UPDATE
-	`, id).Scan(&name, &code, &cat, &skill, &unit, &desc, &curFormCfg, &price, &dur, &rev, &fixed, &active)
+	`, id).Scan(&name, &code, &cat, &skill, &unit, &desc, &inactiveReason, &curFormCfg, &price, &dur, &rev, &fixed, &active)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
@@ -251,11 +255,14 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 	if req.IsActive != nil {
 		active = *req.IsActive
 	}
+	if req.InactiveReason != nil {
+		inactiveReason = strings.TrimSpace(*req.InactiveReason)
+	}
 
 	_, err = tx.Exec(r.Context(), `
-		UPDATE services SET name=$2, category=$3, skill_required=$4, unit=$5, description=$6, form_config=$7, base_price=$8, duration_days=$9, revision_limit=$10, is_fixed_price=$11, is_active=$12, updated_at=NOW()
+		UPDATE services SET name=$2, category=$3, skill_required=$4, unit=$5, description=$6, form_config=$7, base_price=$8, duration_days=$9, revision_limit=$10, is_fixed_price=$11, is_active=$12, inactive_reason=$13, updated_at=NOW()
 		WHERE id=$1
-	`, id, name, cat, skill, unit, desc, curFormCfg, price, dur, rev, fixed, active)
+	`, id, name, cat, skill, unit, desc, curFormCfg, price, dur, rev, fixed, active, inactiveReason)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "db_error"})
 		return
@@ -283,7 +290,7 @@ func (s *Server) handleUpdateService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r.Context(), actor, "catalog.price_version_created", "service", id.String(), map[string]any{"version": nextVer, "old_price": oldPrice, "new_price": price})
-	writeJSON(w, http.StatusOK, map[string]any{"id": id, "base_price": price, "price_version": nextVer, "price_version_id": pvID})
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "base_price": price, "price_version": nextVer, "price_version_id": pvID, "is_active": active, "inactive_reason": inactiveReason})
 }
 
 func (s *Server) handleDeleteService(w http.ResponseWriter, r *http.Request) {

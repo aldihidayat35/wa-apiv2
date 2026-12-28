@@ -554,6 +554,7 @@ Balas STRICTLY JSON valid tanpa teks di luar JSON dengan urutan field berikut (i
 - DILARANG menyatakan "sudah diteruskan ke tim pengerja" / "sedang dikerjakan" / "revisi diproses" jika ` + "`active_order_statuses`" + ` belum menunjukkan order aktif ` + "`DIPROSES`" + ` untuk topik yang sama.
 - DILARANG mengarang harga, jumlah soal/halaman, tenggat, atau status pengerjaan.
 - Field ` + "`active_order_statuses`" + ` adalah status REAL-TIME terbaru dari database yang WAJIB diutamakan di atas pesan lama di ` + "`history_messages`" + `. Jika status menyatakan SELESAI / FILE HASIL atau FILE REVISI SUDAH TERKIRIM, DILARANG menyatakan masih diproses.
+- STATUS STOK KATALOG (REAL-TIME, MENGALAHKAN KB/Q&A LAMA): Jika layanan di daftar ` + "`services`" + ` bertanda ` + "`[STOK KOSONG / NONAKTIF]`" + `, WAJIB jawab dengan ramah bahwa layanan tersebut sedang kosong/tidak tersedia sementara (sebutkan alasannya jika ada), JANGAN menerima order baru atau mengirim form/harga untuk layanan itu, dan tawarkan alternatif layanan aktif di kategori yang sama jika ada. Pesanan lama yang sudah berjalan tetap dilayani normal.
 
 ### GAYA BALASAN NATURAL WHATSAPP (ANTI-ROBOT)
 - Tulis ` + "`draft_reply`" + ` dengan ritme chat WhatsApp admin manusia Indonesia: singkat, hangat, langsung ke inti (umumnya 1–2 kalimat pendek sekitar 30–115 karakter, kecuali saat mengirim form, ringkasan order, atau daftar pilihan paket).

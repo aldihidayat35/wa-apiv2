@@ -3,11 +3,13 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -104,7 +106,7 @@ func TestSOP15MigrationCatalogKBAndFullUpfrontFlow(t *testing.T) {
 
 	// Setup device + customer + conversation for e2e CEK-ITHENTICATE upfront payment flow.
 	dev := "dev-sop15-" + uuid.NewString()[:4]
-	custPhone := "6287700001515"
+	custPhone := fmt.Sprintf("62877%07d", time.Now().UnixNano()%10000000)
 	custJID := custPhone + "@s.whatsapp.net"
 	custID, convID := uuid.New(), uuid.New()
 	_, _ = pool.Exec(ctx, `INSERT INTO brand_devices (device_id, brand_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, dev, brandID)
@@ -121,7 +123,8 @@ func TestSOP15MigrationCatalogKBAndFullUpfrontFlow(t *testing.T) {
 	t.Cleanup(func() {
 		_, _ = pool.Exec(ctx, `DELETE FROM dp_verification_requests WHERE conversation_id=$1`, convID)
 		_, _ = pool.Exec(ctx, `DELETE FROM agent_inbound_events WHERE conversation_id=$1`, convID)
-		_, _ = pool.Exec(ctx, `DELETE FROM payments WHERE invoice_id IN (SELECT id FROM invoices WHERE order_id IN (SELECT id FROM orders WHERE conversation_id=$1))`, convID)
+		_, _ = pool.Exec(ctx, `DELETE FROM allocations WHERE payment_id IN (SELECT id FROM payments WHERE order_id IN (SELECT id FROM orders WHERE conversation_id=$1))`, convID)
+		_, _ = pool.Exec(ctx, `DELETE FROM payments WHERE order_id IN (SELECT id FROM orders WHERE conversation_id=$1)`, convID)
 		_, _ = pool.Exec(ctx, `DELETE FROM invoices WHERE order_id IN (SELECT id FROM orders WHERE conversation_id=$1)`, convID)
 		_, _ = pool.Exec(ctx, `DELETE FROM messages WHERE conversation_id=$1`, convID)
 		_, _ = pool.Exec(ctx, `DELETE FROM orders WHERE conversation_id=$1`, convID)

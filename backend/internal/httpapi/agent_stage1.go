@@ -615,6 +615,144 @@ func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.U
 	return uuid.Nil, "", "", 0, ServiceFormConfig{}, false
 }
 
+// matchInactiveBrandServiceForMessage checks whether a client's message specifically mentions a service
+// that is currently deactivated (out of stock), returning its reason and up to 3 active alternatives in the same category.
+func (s *Server) matchInactiveBrandServiceForMessage(ctx context.Context, brandID uuid.UUID, msg string) (name, category, reason string, alternatives []string, matched bool) {
+	cleaned := stripNegatedServiceMentions(msg)
+	if cleaned == "" {
+		return "", "", "", nil, false
+	}
+	low := strings.ToLower(cleaned)
+	type inactiveCand struct {
+		id       uuid.UUID
+		code     string
+		name     string
+		category string
+		skill    string
+		reason   string
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, code, name, category, skill_required, COALESCE(inactive_reason, '')
+		FROM services
+		WHERE brand_id = $1 AND is_active = FALSE
+		ORDER BY length(name) DESC, created_at ASC
+	`, brandID)
+	if err != nil {
+		return "", "", "", nil, false
+	}
+	defer rows.Close()
+	cands := make([]inactiveCand, 0)
+	for rows.Next() {
+		var c inactiveCand
+		if rows.Scan(&c.id, &c.code, &c.name, &c.category, &c.skill, &c.reason) == nil {
+			cands = append(cands, c)
+		}
+	}
+	if len(cands) == 0 {
+		return "", "", "", nil, false
+	}
+
+	var picked *inactiveCand
+	keywordToCode := [][2]string{
+		{"cek ithenticate", "CEK-ITHENTICATE"},
+		{"ithenticate", "CEK-ITHENTICATE"},
+		{"review jurnal", "TKT-CJR"},
+		{"mereview jurnal", "TKT-CJR"},
+		{"cjr", "TKT-CJR"},
+		{"review buku", "TKT-CBR"},
+		{"mereview buku", "TKT-CBR"},
+		{"cbr", "TKT-CBR"},
+		{"pembuatan jurnal", "TKT-JURNAL"},
+		{"buat jurnal", "TKT-JURNAL"},
+		{"bikin jurnal", "TKT-JURNAL"},
+		{"jurnal ilmiah", "TKT-JURNAL"},
+	}
+	for _, pair := range keywordToCode {
+		if !strings.Contains(low, pair[0]) {
+			continue
+		}
+		for i := range cands {
+			if strings.EqualFold(cands[i].code, pair[1]) {
+				picked = &cands[i]
+				break
+			}
+		}
+		if picked != nil {
+			break
+		}
+	}
+	if picked == nil {
+		for i := range cands {
+			if strings.Contains(low, strings.ToLower(cands[i].name)) || (len(cands[i].code) >= 3 && strings.Contains(low, strings.ToLower(cands[i].code))) {
+				picked = &cands[i]
+				break
+			}
+		}
+	}
+	if picked == nil {
+		generalKwToCode := [][2]string{
+			{"jurnal", "TKT-JURNAL"},
+			{"artikel", "TKT-ARTIKEL"},
+			{"makalah", "TKT-MAKALAH"},
+			{"presentasi", "TKT-PPT"},
+			{"ppt", "TKT-PPT"},
+			{"gptzero", "CEK-AI-GPTZERO"},
+			{"cek ai", "CEK-AI-GPTZERO"},
+			{"turnitin", "CEK-TURNITIN"},
+			{"parafrase", "PRF-20"},
+			{"video animasi", "VID-ANIM-S"},
+			{"animasi", "VID-ANIM-S"},
+			{"video editing", "VID-EDIT"},
+			{"editing video", "VID-EDIT"},
+			{"desain grafis", "DES-GRAFIS"},
+			{"3d modeling", "DES-3D"},
+			{"bab 4", "SKR-BAB4"},
+			{"proposal", "PROP-FULL-1X"},
+		}
+		for _, pair := range generalKwToCode {
+			if !strings.Contains(low, pair[0]) {
+				continue
+			}
+			for i := range cands {
+				if strings.EqualFold(cands[i].code, pair[1]) || strings.Contains(strings.ToLower(cands[i].name), pair[0]) {
+					picked = &cands[i]
+					break
+				}
+			}
+			if picked != nil {
+				break
+			}
+		}
+	}
+	if picked == nil {
+		return "", "", "", nil, false
+	}
+
+	altRows, aerr := s.pool.Query(ctx, `
+		SELECT name, base_price, unit, is_fixed_price
+		FROM services
+		WHERE brand_id = $1 AND is_active = TRUE AND LOWER(category) = LOWER($2)
+		ORDER BY base_price ASC, created_at ASC
+		LIMIT 3
+	`, brandID, picked.category)
+	if aerr == nil {
+		defer altRows.Close()
+		for altRows.Next() {
+			var aName, aUnit string
+			var aPrice int64
+			var aFixed bool
+			if altRows.Scan(&aName, &aPrice, &aUnit, &aFixed) == nil {
+				priceLabel := formatRupiahID(aPrice)
+				if !aFixed {
+					priceLabel = "mulai " + priceLabel
+				}
+				alternatives = append(alternatives, fmt.Sprintf("%s (%s)", aName, priceLabel))
+			}
+		}
+	}
+	return picked.name, picked.category, strings.TrimSpace(picked.reason), alternatives, true
+}
+
 func (s *Server) resolveServiceFormConfig(ctx context.Context, brandID, svcID uuid.UUID, rawFC json.RawMessage) ServiceFormConfig {
 	var fc ServiceFormConfig
 	if len(rawFC) > 0 && string(rawFC) != "null" && string(rawFC) != "{}" {
@@ -2231,7 +2369,40 @@ func (s *Server) runStage1Turn(
 			return res, nil
 		}
 
-		if !ok || isNonOrderConfusionOrComplaint(trimmed) {
+		if !ok {
+			if inactName, inactCat, inactReason, alts, inactMatched := s.matchInactiveBrandServiceForMessage(ctx, brandID, trimmed); inactMatched && !isNonOrderConfusionOrComplaint(trimmed) {
+				fallback := fmt.Sprintf("Maaf Kak, %s sedang kosong sementara ya.", inactName)
+				if inactReason != "" {
+					fallback = fmt.Sprintf("Maaf Kak, %s sedang kosong sementara ya (%s).", inactName, inactReason)
+				}
+				if len(alts) > 0 {
+					fallback += fmt.Sprintf(" Kalau mau, %s sedang ready, mau pakai itu Kak?", strings.Join(alts, " atau "))
+				}
+				reply := s1Reply(map[string]any{
+					"stage":               StageSapaanAwal,
+					"action":              "service_out_of_stock",
+					"service_name":        inactName,
+					"category":            inactCat,
+					"inactive_reason":     inactReason,
+					"active_alternatives": alts,
+					"forbid_dp_or_qris":   true,
+					"instruction":         "Sampaikan dengan ramah bahwa service_name sedang kosong sementara (sebut inactive_reason jika ada). DILARANG menerima order baru, mengirim form, atau mengutip harga untuk layanan yang kosong. Jika active_alternatives ada, tawarkan dengan singkat.",
+				}, fallback)
+				if autoSend {
+					_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+				}
+				markEvent(uuid.Nil, "stage1_service_out_of_stock")
+				res.Handled = true
+				res.Intent = "service_out_of_stock"
+				res.ReplyText = reply
+				return res, nil
+			}
+			if strings.TrimSpace(inboundMsgID) != "" {
+				_, _ = s.pool.Exec(ctx, `DELETE FROM agent_inbound_events WHERE gateway_account=$1 AND gateway_message_id=$2`, deviceID, inboundMsgID)
+			}
+			return res, nil
+		}
+		if isNonOrderConfusionOrComplaint(trimmed) {
 			if strings.TrimSpace(inboundMsgID) != "" {
 				_, _ = s.pool.Exec(ctx, `DELETE FROM agent_inbound_events WHERE gateway_account=$1 AND gateway_message_id=$2`, deviceID, inboundMsgID)
 			}

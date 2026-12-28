@@ -1076,6 +1076,15 @@ func (s *Server) tryHandleStage3MultiOrderTurn(
 		baseTime = batch.Messages[0].ReceivedAt
 	}
 
+	// Yield to Stage 1 out-of-stock guard when client asks solely for a deactivated service.
+	if len(activeOrders) == 0 {
+		if _, _, _, _, inactMatched := s.matchInactiveBrandServiceForMessage(ctx, brandID, batch.CombinedBody); inactMatched {
+			if _, _, _, _, _, activeOK := s.matchBrandServiceForMessage(ctx, brandID, batch.CombinedBody); !activeOK {
+				return res, nil
+			}
+		}
+	}
+
 	plan, matched := s.buildPlanLocally(ctx, brandID, custID, convID, batch.CombinedBody, baseTime, batch.QuotedGatewayIDs, activeOrders, allOrders, catalog, lastList)
 	if !matched {
 		return res, nil
