@@ -45,6 +45,8 @@ type Server struct {
 	historyLoaderOverride func(ctx context.Context, brandID, custID, convID uuid.UUID) ClientHistoryContext
 	attachmentFetcher     func(ctx context.Context, deviceID, chatJID, gwMsgID, sourcePath string) ([]byte, error)
 	attachmentWaitMax     time.Duration
+	fileAckMu             sync.Mutex
+	fileAckLastSent       map[uuid.UUID]time.Time
 }
 
 func NewServer(cfg *config.Config, pool *pgxpool.Pool, authSvc *auth.Service, gw gateway.WhatsAppGateway, hub *ws.Hub) *Server {

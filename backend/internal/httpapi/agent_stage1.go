@@ -1001,12 +1001,16 @@ func splitLongWAProse(text string) []string {
 	return bubbles
 }
 
-func (s *Server) sendOutboundStageText(ctx context.Context, brandID uuid.UUID, convID uuid.UUID, deviceID, waJID, text, origin string) (string, error) {
+func (s *Server) sendOutboundStageText(ctx context.Context, brandID uuid.UUID, convID uuid.UUID, deviceID, waJID, text, origin string, replyToGWMsgID ...string) (string, error) {
 	if strings.TrimSpace(text) == "" {
 		return "", nil
 	}
 	if origin == "" {
 		origin = "ai"
+	}
+	replyGWID := ""
+	if len(replyToGWMsgID) > 0 {
+		replyGWID = strings.TrimSpace(replyToGWMsgID[0])
 	}
 	cleanText := formatListSpacing(text)
 	if origin == "ai" {
@@ -1039,6 +1043,14 @@ func (s *Server) sendOutboundStageText(ctx context.Context, brandID uuid.UUID, c
 		dev = s.cfg.GowaDeviceID
 	}
 
+	var localQuotedID *uuid.UUID
+	if replyGWID != "" && s.pool != nil && convID != uuid.Nil {
+		var qid uuid.UUID
+		if qerr := s.pool.QueryRow(ctx, `SELECT id FROM messages WHERE conversation_id=$1 AND gateway_message_id=$2 LIMIT 1`, convID, replyGWID).Scan(&qid); qerr == nil {
+			localQuotedID = &qid
+		}
+	}
+
 	var lastGWMsgID string
 	for idx, bubble := range bubbles {
 		if idx > 0 && isLiveGW {
@@ -1046,10 +1058,14 @@ func (s *Server) sendOutboundStageText(ctx context.Context, brandID uuid.UUID, c
 		}
 		var gwMsgID string
 		if isLiveGW {
-			code, raw, err := live.ProxyJSON(ctx, http.MethodPost, "/send/message", dev, map[string]any{
+			payload := map[string]any{
 				"phone":   waJID,
 				"message": bubble,
-			})
+			}
+			if idx == 0 && replyGWID != "" {
+				payload["reply_message_id"] = replyGWID
+			}
+			code, raw, err := live.ProxyJSON(ctx, http.MethodPost, "/send/message", dev, payload)
 			if err != nil {
 				return lastGWMsgID, err
 			}
@@ -1064,7 +1080,11 @@ func (s *Server) sendOutboundStageText(ctx context.Context, brandID uuid.UUID, c
 			_ = json.Unmarshal(raw, &parsed)
 			gwMsgID = parsed.Results.MessageID
 		} else {
-			resp, err := s.gw.SendText(ctx, gateway.SendTextRequest{To: waJID, Body: bubble})
+			simReq := gateway.SendTextRequest{To: waJID, Body: bubble}
+			if idx == 0 && replyGWID != "" {
+				simReq.QuotedMessageID = replyGWID
+			}
+			resp, err := s.gw.SendText(ctx, simReq)
 			if err != nil {
 				return lastGWMsgID, err
 			}
@@ -1079,12 +1099,16 @@ func (s *Server) sendOutboundStageText(ctx context.Context, brandID uuid.UUID, c
 			g := gwMsgID
 			gwPtr = &g
 		}
+		var qPtr *uuid.UUID
+		if idx == 0 {
+			qPtr = localQuotedID
+		}
 		if convID != uuid.Nil {
 			_, _ = s.pool.Exec(ctx, `
-				INSERT INTO messages (id, conversation_id, gateway_account, gateway_message_id, direction, origin, content_type, body, delivery_status, sent_at)
-				VALUES ($1,$2,$3,$4,'outbound',$5,'text',$6,'sent',$7)
+				INSERT INTO messages (id, conversation_id, gateway_account, gateway_message_id, direction, origin, content_type, body, quoted_message_id, delivery_status, sent_at)
+				VALUES ($1,$2,$3,$4,'outbound',$5,'text',$6,$7,'sent',$8)
 				ON CONFLICT (gateway_account, gateway_message_id) WHERE gateway_message_id IS NOT NULL DO NOTHING
-			`, msgID, convID, dev, gwPtr, origin, bubble, now)
+			`, msgID, convID, dev, gwPtr, origin, bubble, qPtr, now)
 			preview := bubble
 			if len(preview) > 120 {
 				preview = preview[:120] + "…"

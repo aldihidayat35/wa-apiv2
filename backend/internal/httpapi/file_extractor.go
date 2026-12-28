@@ -28,6 +28,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/projekgowa/app/internal/ws"
 )
 
 const (
@@ -35,6 +36,7 @@ const (
 	maxAttachmentExtractBytes = 25 << 20 // 25 MB
 	docxCharsPerLogicalPage   = 2500
 	maxOCRPagesPerPDF         = 3
+	fileReadingAckMessage     = "Kami cek dulu file nya ya Kak"
 )
 
 type AttachmentSection struct {
@@ -943,6 +945,79 @@ func (s *Server) downloadAndReadGowaAttachment(ctx context.Context, deviceID, ch
 	return io.ReadAll(io.LimitReader(resp.Body, maxAttachmentExtractBytes+1))
 }
 
+// sendFileReadingAckIfEligible sends a single short quoted reply ("Kami cek dulu file nya ya Kak")
+// directly replying to the client's file message when AI begins reading it in auto mode.
+// Skips groups, manual/copilot conversations, payment-proof images during active payment wait,
+// and deduplicates concurrent/burst uploads within 30 seconds per conversation.
+func (s *Server) sendFileReadingAckIfEligible(ctx context.Context, brandID, convID uuid.UUID, deviceID, chatJID, gwMsgID, mediaType string) {
+	if s.pool == nil || convID == uuid.Nil || strings.TrimSpace(gwMsgID) == "" {
+		return
+	}
+	if mediaType != "document" && mediaType != "image" {
+		return
+	}
+	if strings.HasSuffix(chatJID, "@g.us") {
+		return
+	}
+	eff := s.loadEffectiveAIConfig(ctx)
+	if !eff.GlobalEnabled {
+		return
+	}
+	var aiMode string
+	if err := s.pool.QueryRow(ctx, `SELECT ai_mode FROM conversations WHERE id=$1`, convID).Scan(&aiMode); err != nil || aiMode != "auto" {
+		return
+	}
+	if mediaType == "image" {
+		var awaitingPay bool
+		_ = s.pool.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM orders
+				WHERE brand_id=$1 AND conversation_id=$2
+				  AND (status IN ('awaiting_initial_payment','awaiting_final_payment')
+				       OR agent_stage IN ('MENUNGGU_BAYAR_DP','MENUNGGU_VERIFIKASI_OWNER'))
+			)
+		`, brandID, convID).Scan(&awaitingPay)
+		if awaitingPay {
+			return
+		}
+	}
+
+	s.fileAckMu.Lock()
+	if s.fileAckLastSent == nil {
+		s.fileAckLastSent = make(map[uuid.UUID]time.Time)
+	}
+	if last, ok := s.fileAckLastSent[convID]; ok && time.Since(last) < 30*time.Second {
+		s.fileAckMu.Unlock()
+		return
+	}
+	var recentDB bool
+	_ = s.pool.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM messages
+			WHERE conversation_id=$1 AND origin='ai' AND body=$2 AND sent_at >= NOW() - interval '30 seconds'
+		)
+	`, convID, fileReadingAckMessage).Scan(&recentDB)
+	if recentDB {
+		s.fileAckLastSent[convID] = time.Now()
+		s.fileAckMu.Unlock()
+		return
+	}
+	// Reserve slot immediately so concurrent multi-file uploads send only one ack.
+	s.fileAckLastSent[convID] = time.Now()
+	s.fileAckMu.Unlock()
+
+	outGWID, err := s.sendOutboundStageText(ctx, brandID, convID, deviceID, chatJID, fileReadingAckMessage, "ai", gwMsgID)
+	if err != nil {
+		slog.Warn("stage4.file_reading_ack_failed", "device_id", deviceID, "conversation_id", convID, "err", err)
+		return
+	}
+	if s.hub != nil {
+		s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+			"event": "message", "device_id": deviceID, "chat_jid": chatJID, "message_id": outGWID, "origin": "ai",
+		}}, "owner")
+	}
+}
+
 // processInboundChatAttachment runs local extraction asynchronously WITHOUT resetting Smart Debounce.
 // Reuses cached extraction strictly within the same (brand_id, customer_id, sha256, extraction_version).
 func (s *Server) processInboundChatAttachment(
@@ -950,12 +1025,13 @@ func (s *Server) processInboundChatAttachment(
 	attID, brandID uuid.UUID,
 	deviceID string,
 	convID, custID uuid.UUID,
-	chatJID, gwMsgID, sourcePath, filename, mimeType string,
+	chatJID, gwMsgID, sourcePath, filename, mimeType, mediaType string,
 ) {
 	ctx, cancel := context.WithTimeout(parentCtx, 45*time.Second)
 	defer cancel()
 
 	_, _ = s.pool.Exec(ctx, `UPDATE chat_attachments SET processing_status='reading', updated_at=NOW() WHERE id=$1`, attID)
+	s.sendFileReadingAckIfEligible(ctx, brandID, convID, deviceID, chatJID, gwMsgID, mediaType)
 
 	raw, err := s.downloadAndReadGowaAttachment(ctx, deviceID, chatJID, gwMsgID, sourcePath)
 	if err != nil {

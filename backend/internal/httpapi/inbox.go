@@ -249,7 +249,7 @@ func (s *Server) processNativeGowaWebhook(ctx context.Context, event, deviceID s
 							contentType, mFilename, mMime, mSize, mPath, msgBody)
 						if aerr == nil && tag.RowsAffected() > 0 {
 							// Asynchronous download & local extraction — intentionally does NOT reset Smart Debounce timer.
-							go s.processInboundChatAttachment(context.Background(), attID, convBrandID, deviceID, cid, custID, chatJID, mp.ID, mPath, mFilename, mMime)
+							go s.processInboundChatAttachment(context.Background(), attID, convBrandID, deviceID, cid, custID, chatJID, mp.ID, mPath, mFilename, mMime, contentType)
 						}
 					}
 				}

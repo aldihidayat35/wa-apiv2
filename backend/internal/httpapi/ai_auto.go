@@ -310,6 +310,16 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 			return werr
 		}
 		if !ready && pendingCnt > 0 {
+			var ackSentRecently bool
+			_ = s.pool.QueryRow(ctx, `
+				SELECT EXISTS(
+					SELECT 1 FROM messages
+					WHERE conversation_id=$1 AND origin='ai' AND body=$2 AND sent_at >= NOW() - interval '60 seconds'
+				)
+			`, convID, fileReadingAckMessage).Scan(&ackSentRecently)
+			if ackSentRecently {
+				return nil
+			}
 			holdingMsg := "File-nya sudah kami terima dan masih sedang dibaca ya, Kak. Sebentar ya 😊"
 			runID := uuid.New()
 			hOut := ai.StructuredResponse{

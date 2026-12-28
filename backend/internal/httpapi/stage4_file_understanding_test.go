@@ -723,7 +723,7 @@ func TestStage4FileUnderstandingAndAcceptanceScenarios(t *testing.T) {
 			if err != nil {
 				t.Fatalf("insert att %s: %v", gwID, err)
 			}
-			env.srv.processInboundChatAttachment(ctx, attID, env.brandID, env.devID, convID, custID, jid, gwID, "", fn, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+			env.srv.processInboundChatAttachment(ctx, attID, env.brandID, env.devID, convID, custID, jid, gwID, "", fn, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "document")
 			return env.waitForAttachmentStatus(t, gwID, true)
 		}
 
@@ -842,7 +842,7 @@ func TestStage4FileUnderstandingAndAcceptanceScenarios(t *testing.T) {
 					media_type, filename, mime_type, processing_status)
 				VALUES ($1,$2,$3,$4,$5,$6,'document','tugas_sama.docx','application/vnd.openxmlformats-officedocument.wordprocessingml.document','received')
 			`, attID, env.brandID, env.devID, it.cvID, it.cID, it.gw)
-			env.srv.processInboundChatAttachment(ctx, attID, env.brandID, env.devID, it.cvID, it.cID, it.jid, it.gw, "", "tugas_sama.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+			env.srv.processInboundChatAttachment(ctx, attID, env.brandID, env.devID, it.cvID, it.cID, it.jid, it.gw, "", "tugas_sama.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "document")
 		}
 		a2 := env.waitForAttachmentStatus(t, gw2, true)
 		var reused bool
@@ -1011,6 +1011,76 @@ func TestStage4FileUnderstandingAndAcceptanceScenarios(t *testing.T) {
 		if canStatus != "cancelled" {
 			t.Fatalf("cancelled order must remain cancelled, got %q", canStatus)
 		}
+	})
+
+	// -------------------------------------------------------------------------
+	// 16. Immediate quoted file-reading ack:
+	//     "Kami cek dulu file nya ya Kak" quoting the file message in auto mode,
+	//     deduped within 30s for burst multi-file uploads, and suppressed in manual mode.
+	// -------------------------------------------------------------------------
+	t.Run("FileReadingAck_RepliesToFile_DedupesMultiFile_RespectsManualMode", func(t *testing.T) {
+		_, convAuto, jidAuto := env.newSyntheticClient(t, "628990000113", "Klien Ack Auto")
+		_, convManual, jidManual := env.newSyntheticClient(t, "628990000114", "Klien Ack Manual")
+		_, _ = env.pool.Exec(ctx, `UPDATE conversations SET ai_mode='manual' WHERE id=$1`, convManual)
+
+		gwAuto1 := "S4-ACK-1-" + uuid.NewString()[:6]
+		gwAuto2 := "S4-ACK-2-" + uuid.NewString()[:6]
+		gwManual := "S4-ACK-M-" + uuid.NewString()[:6]
+		doc := buildSyntheticDocx(t, []string{"Soal uji ack singkat."}, nil)
+
+		env.mu.Lock()
+		env.fileData[gwAuto1] = doc
+		env.fileData[gwAuto2] = doc
+		env.fileData[gwManual] = doc
+		env.sentWA = nil
+		env.mu.Unlock()
+
+		sendDoc := func(gwID, jid string) {
+			payload, _ := json.Marshal(map[string]any{
+				"id": gwID, "chat_id": jid, "from": jid, "is_from_me": false,
+				"document": map[string]any{"file_name": "soal.docx", "mime_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+			})
+			_, _ = env.srv.processNativeGowaWebhook(ctx, "message", env.devID, payload)
+		}
+
+		// Auto client sends 1st file -> MUST send quoted ack replying directly to gwAuto1.
+		sendDoc(gwAuto1, jidAuto)
+		env.waitForAttachmentStatus(t, gwAuto1, true)
+		// Send 2nd file immediately -> MUST be deduped (still only 1 ack!).
+		sendDoc(gwAuto2, jidAuto)
+		env.waitForAttachmentStatus(t, gwAuto2, true)
+		// Manual client sends file -> ZERO ack sent.
+		sendDoc(gwManual, jidManual)
+		env.waitForAttachmentStatus(t, gwManual, true)
+
+		env.mu.Lock()
+		var acks []map[string]any
+		for _, m := range env.sentWA {
+			if msg, _ := m["message"].(string); msg == fileReadingAckMessage {
+				acks = append(acks, m)
+			}
+		}
+		env.mu.Unlock()
+
+		if len(acks) != 1 {
+			t.Fatalf("expected exactly 1 quoted file-reading ack across burst+manual, got %d (%+v)", len(acks), acks)
+		}
+		if gotPhone, _ := acks[0]["phone"].(string); gotPhone != jidAuto {
+			t.Fatalf("expected ack to %s, got %s", jidAuto, gotPhone)
+		}
+		if gotReplyID, _ := acks[0]["reply_message_id"].(string); gotReplyID != gwAuto1 {
+			t.Fatalf("expected reply_message_id=%s, got %q", gwAuto1, gotReplyID)
+		}
+
+		// Verify quoted_message_id persisted in local messages table pointing to the file row.
+		var fileMsgID uuid.UUID
+		_ = env.pool.QueryRow(ctx, `SELECT id FROM messages WHERE conversation_id=$1 AND gateway_message_id=$2`, convAuto, gwAuto1).Scan(&fileMsgID)
+		var outQuoted *uuid.UUID
+		_ = env.pool.QueryRow(ctx, `SELECT quoted_message_id FROM messages WHERE conversation_id=$1 AND origin='ai' AND body=$2 ORDER BY sent_at DESC LIMIT 1`, convAuto, fileReadingAckMessage).Scan(&outQuoted)
+		if outQuoted == nil || *outQuoted != fileMsgID {
+			t.Fatalf("expected outbound ack quoted_message_id=%s, got %v", fileMsgID, outQuoted)
+		}
+		_ = convManual
 	})
 }
 
