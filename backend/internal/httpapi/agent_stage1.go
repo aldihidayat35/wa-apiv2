@@ -82,6 +82,7 @@ type stageInboundAttachment struct {
 	SizeBytes  int64
 	BodyBase64 string
 	StorageKey string
+	AIContexts []ai.AttachmentContext
 }
 
 type stageTurnResult struct {
@@ -1684,7 +1685,11 @@ func (s *Server) runStage1Turn(
 
 	// Handle client reply using /ai-training LLM in live mode while enforcing hard backend invariants.
 	s1Reply := func(stageCtx map[string]any, fallback string) string {
-		return s.composeStageReplyWithAI(ctx, brandID, convID, custID, deviceID, waJID, custName, trimmed, stageCtx, fallback)
+		var s4Atts []ai.AttachmentContext
+		if att != nil && len(att.AIContexts) > 0 {
+			s4Atts = att.AIContexts
+		}
+		return s.composeStageReplyWithAI(ctx, brandID, convID, custID, deviceID, waJID, custName, trimmed, stageCtx, fallback, s4Atts...)
 	}
 
 	// Stage 2 §7 / Security guard: treat manipulative payment/status instructions strictly as untrusted data.
@@ -1755,7 +1760,9 @@ func (s *Server) runStage1Turn(
 		       last_question_type, last_question_key, summary_text, summary_version,
 		       client_confirmed_summary_version, dp_offered_amount, dp_offered_at, dp_qris_sent_at
 		FROM orders
-		WHERE brand_id = $1 AND conversation_id = $2 AND agent_stage IS NOT NULL AND agent_stage <> $3
+		WHERE brand_id = $1 AND conversation_id = $2
+		  AND status NOT IN ('cancelled', 'closed')
+		  AND agent_stage IS NOT NULL AND agent_stage <> $3
 		ORDER BY updated_at DESC
 		LIMIT 1
 	`, brandID, convID, StageDiproses).Scan(
@@ -3009,6 +3016,7 @@ func (s *Server) composeStageReplyWithAI(
 	deviceID, waJID, custName, userMsg string,
 	stageCtx map[string]any,
 	fallbackReply string,
+	stage4Attachments ...ai.AttachmentContext,
 ) string {
 	safeFallback := sanitizeNoProfileName(sanitizeReplyNoOwnerNumber(ctx, s, fallbackReply), custName)
 	eff := s.loadEffectiveAIConfig(ctx)
@@ -3042,8 +3050,12 @@ func (s *Server) composeStageReplyWithAI(
 	}
 
 	histCtx := s.loadClientHistoryContext(ctx, brandID, custID, convID)
-	recentHistory := make([]string, 0, len(histCtx.Messages))
-	for _, m := range histCtx.Messages {
+	recentHistory := make([]string, 0, 6)
+	startIdx := len(histCtx.Messages) - 6
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	for _, m := range histCtx.Messages[startIdx:] {
 		recentHistory = append(recentHistory, fmt.Sprintf("[%s] %s: %s", m.Timestamp, m.Role, m.Body))
 	}
 	ret := s.retrieveAgentContext(ctx, agent.ID, waJID, userMsg, recentHistory)
@@ -3064,6 +3076,7 @@ func (s *Server) composeStageReplyWithAI(
 		CustomerName:       custName,
 		OmitProfileName:    true,
 		MessageText:        strings.TrimSpace(userMsg),
+		Attachments:        stage4Attachments,
 		SkillSnips:         ret.SkillSnips,
 		KnowledgeSnips:     ret.KnowledgeSnips,
 		CustomerMemories:   ret.CustomerMemories,

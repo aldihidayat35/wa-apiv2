@@ -407,8 +407,19 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 	}
 
 	// Stage 3 Multi-Order Management (many orders in one chat, permanent Orderan XX numbering, groups, multi-intent, clarifications).
-	// Skip Stage 3 & Stage 1 premature draft order creation when client is only consulting/sending files without order intent!
-	skipOrderEngines := len(fileAnalysis.Attachments) > 0 && fileAnalysis.Intent != "new_order" && fileAnalysis.Intent != "complete_order"
+	// Skip Stage 3 & Stage 1 premature draft order creation when client is only consulting/sending files without order intent,
+	// OR when client sends a generic task file ("Saya mau joki tugas ini kak") without naming a specific catalog service.
+	skipOrderEngines := false
+	if len(fileAnalysis.Attachments) > 0 {
+		if fileAnalysis.Intent != "new_order" && fileAnalysis.Intent != "complete_order" {
+			skipOrderEngines = true
+		} else if fileAnalysis.Intent == "new_order" {
+			_, _, _, _, _, svcMatched := s.matchBrandServiceForMessage(ctx, convBrandID, combinedInbound)
+			if !svcMatched {
+				skipOrderEngines = true
+			}
+		}
+	}
 	if !skipOrderEngines && !isPureConsultationNoOrderIntent(combinedInbound) {
 		if s3Res, s3Err := s.tryHandleStage3MultiOrderTurn(ctx, convBrandID, convID, custID, deviceID, waJID, custName, batch, aiMode == "auto"); s3Err != nil {
 			if ctx.Err() == context.Canceled {
@@ -440,7 +451,11 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 		}
 
 		// Stage 1 deterministic pipeline (Sapaan -> Form -> Gali Kebutuhan -> DP 20-30% -> QRIS -> Verifikasi Owner).
-		if s1Res, s1Err := s.runStage1Turn(ctx, convBrandID, convID, custID, deviceID, waJID, custName, lastInboundMsgID, combinedInbound, nil, aiMode == "auto"); s1Err != nil {
+		var stage1Att *stageInboundAttachment
+		if len(fileAnalysis.AIContexts) > 0 {
+			stage1Att = &stageInboundAttachment{AIContexts: fileAnalysis.AIContexts}
+		}
+		if s1Res, s1Err := s.runStage1Turn(ctx, convBrandID, convID, custID, deviceID, waJID, custName, lastInboundMsgID, combinedInbound, stage1Att, aiMode == "auto"); s1Err != nil {
 			if ctx.Err() == context.Canceled {
 				return context.Canceled
 			}

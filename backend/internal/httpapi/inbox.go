@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path"
+	"regexp"
 	"strings"
 	"time"
 
@@ -361,6 +363,8 @@ func (s *Server) processNativeGowaWebhook(ctx context.Context, event, deviceID s
 }
 
 // extractGowaWebhookMedia parses GOWA v10.9.0 nested media objects (document, image, video, audio, sticker).
+var gowaMediaPrefixRe = regexp.MustCompile(`^\d+-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}-`)
+
 func extractGowaWebhookMedia(rawPayload json.RawMessage) (mediaType, filename, mimeType, caption, mediaPath string, fileSize int64, hasMedia bool) {
 	var m map[string]any
 	if json.Unmarshal(rawPayload, &m) != nil {
@@ -403,6 +407,16 @@ func extractGowaWebhookMedia(rawPayload json.RawMessage) (mediaType, filename, m
 		mimeType = strOf(obj, "mime_type", "mimetype")
 		caption = strOf(obj, "caption")
 		mediaPath = strOf(obj, "media_path", "file_path", "url", "path")
+		if strings.HasPrefix(mediaPath, "statics/") {
+			mediaPath = "/" + mediaPath
+		}
+		if filename == "" && mediaPath != "" {
+			cleanPath := strings.SplitN(strings.ReplaceAll(mediaPath, `\`, "/"), "?", 2)[0]
+			base := path.Base(cleanPath)
+			if base != "" && base != "." && base != "/" {
+				filename = gowaMediaPrefixRe.ReplaceAllString(base, "")
+			}
+		}
 		fileSize = intOf(obj, "file_size", "size", "file_length")
 		hasMedia = true
 		return

@@ -883,6 +883,135 @@ func TestStage4FileUnderstandingAndAcceptanceScenarios(t *testing.T) {
 			t.Fatalf("legitimate document text must be preserved: %s", joined)
 		}
 	})
+
+	// -------------------------------------------------------------------------
+	// 15. Live Regression (admin 2 <-> Joki 35):
+	//     Cancelled order with agent_stage='VALIDASI_FORM' must NOT hijack turn into Stage 1.
+	//     GOWA v10.9.0 media_path without filename field derives clean filename.
+	//     Generic "Saya mau joki tugas ini kak" + DOCX routes to LLM with attachments_received_count=1,
+	//     no "attachment_meta":null, records ai_calls=1 & pages_sent_to_model>0, and creates 0 phantom orders.
+	// -------------------------------------------------------------------------
+	t.Run("LiveRegression_CancelledOrder_GowaMediaPathFilename_OrderWithDocx", func(t *testing.T) {
+		custID, convID, jid := env.newSyntheticClient(t, "628990000112", "Klien Live Uji")
+
+		// Seed a cancelled order with leftover agent_stage='VALIDASI_FORM' (exact production shape).
+		cancelledOrdID := uuid.New()
+		_, err := env.pool.Exec(ctx, `
+			INSERT INTO orders (id, brand_id, conversation_id, order_code, client_order_number, customer_id, title, topic, status, payment_status,
+				total_amount, discount_amount, net_amount, dp_percent, dp_amount, paid_amount, remaining_amount, agent_stage)
+			VALUES ($1,$2,$3,$4,1,$5,'Artikel Lama','Artikel','cancelled','unpaid',
+				65000,0,65000,0,0,0,65000,'VALIDASI_FORM')
+		`, cancelledOrdID, env.brandID, convID, "ORD-S4-CAN-"+uuid.NewString()[:4], custID)
+		if err != nil {
+			t.Fatalf("seed cancelled order: %v", err)
+		}
+
+		docxBytes := buildSyntheticDocx(t, []string{
+			"NASKAH UJIAN AKHIR SEMESTER",
+			"Mata Kuliah: Manajemen Strategis",
+			"Soal 1: Analisis faktor lingkungan eksternal menggunakan kerangka PESTEL.",
+			"Soal 2: Jelaskan perbedaan strategi diferensiasi dan cost leadership.",
+		}, nil)
+		gwDocID := "S4-LIVE-DOC-" + uuid.NewString()[:6]
+		env.mu.Lock()
+		env.fileData[gwDocID] = docxBytes
+		env.llmReqs = nil
+		env.sentWA = nil
+		env.mu.Unlock()
+
+		// Native GOWA v10.9.0 webhook payload WITHOUT `filename` field — only `media_path` (no leading slash).
+		docPayload, _ := json.Marshal(map[string]any{
+			"id":                  gwDocID,
+			"chat_id":             jid,
+			"from":                jid,
+			"sender_display_name": "Klien Live Uji",
+			"is_from_me":          false,
+			"document": map[string]any{
+				"media_path": "statics/media/1798466468-2ee59537-6cad-45b1-8a9d-0f27335737e9-Naskah_Ujian_Akhir_Semester.docx",
+				"caption":    "Saya mau joki tugas ini kak",
+			},
+		})
+		res, status := env.srv.processNativeGowaWebhook(ctx, "message", env.devID, docPayload)
+		if status != http.StatusOK {
+			t.Fatalf("expected 200 on live regression webhook, got %d (%v)", status, res)
+		}
+		att := env.waitForAttachmentStatus(t, gwDocID, true)
+		if att.Filename != "Naskah_Ujian_Akhir_Semester.docx" {
+			t.Fatalf("expected clean filename derived from media_path, got %q", att.Filename)
+		}
+		if att.DetectedKind != "docx" || att.ProcessingStatus != "complete" {
+			t.Fatalf("expected docx complete, got kind=%s status=%s err=%s", att.DetectedKind, att.ProcessingStatus, att.ProcessingError)
+		}
+
+		// Clear buffered debounce slot so we invoke processDebouncedInboundBatch deterministically.
+		env.srv.aiDebounceMu.Lock()
+		key := makeDebounceKey(env.devID, convID)
+		if sl, ok := env.srv.aiDebounceSlots[key]; ok {
+			if sl.timer != nil {
+				sl.timer.Stop()
+			}
+			if sl.cancelRun != nil {
+				sl.cancelRun()
+			}
+			delete(env.srv.aiDebounceSlots, key)
+		}
+		env.srv.aiDebounceMu.Unlock()
+		_, _ = env.pool.Exec(ctx, `DELETE FROM ai_debounce_buffers WHERE conversation_id=$1`, convID)
+
+		batch := debouncedBatch{
+			BatchID:          uuid.New(),
+			BufferKey:        key,
+			DeviceID:         env.devID,
+			ChatJID:          jid,
+			ConvID:           convID,
+			Messages:         []debouncedMessage{{ID: uuid.New(), GatewayMessageID: gwDocID, Body: "Saya mau joki tugas ini kak", AttachmentRef: att.Filename, ReceivedAt: time.Now()}},
+			CombinedBody:     "Saya mau joki tugas ini kak",
+			AttachmentRefs:   []string{att.Filename},
+			LastGatewayMsgID: gwDocID,
+			StartedAt:        time.Now(),
+		}
+		if err := env.srv.processDebouncedInboundBatch(ctx, batch); err != nil {
+			t.Fatalf("processDebouncedInboundBatch failed: %v", err)
+		}
+
+		env.mu.Lock()
+		llmCount := len(env.llmReqs)
+		lastReq := ""
+		if llmCount > 0 {
+			lastReq = env.llmReqs[llmCount-1]
+		}
+		env.mu.Unlock()
+		if llmCount != 1 {
+			t.Fatalf("expected 1 LLM call, got %d", llmCount)
+		}
+		if !strings.Contains(lastReq, `attachments_received_count`) || !strings.Contains(lastReq, "Naskah_Ujian_Akhir_Semester.docx") || !strings.Contains(lastReq, "PESTEL") {
+			t.Fatalf("expected LLM payload to include attachments_received_count, filename, and extracted exam text, got: %s", lastReq)
+		}
+		if strings.Contains(lastReq, `\"attachment_meta\":null`) || strings.Contains(lastReq, `"attachment_meta":null`) {
+			t.Fatalf("must NOT send attachment_meta:null to LLM: %s", lastReq)
+		}
+
+		var aiCalls, pagesSent int
+		_ = env.pool.QueryRow(ctx, `
+			SELECT COALESCE(MAX(ai_calls),0), COALESCE(MAX(pages_sent_to_model),0)
+			FROM attachment_extraction_metrics WHERE attachment_id=$1
+		`, att.ID).Scan(&aiCalls, &pagesSent)
+		if aiCalls != 1 || pagesSent <= 0 {
+			t.Fatalf("expected metrics ai_calls=1 and pages_sent_to_model>0, got ai_calls=%d pages_sent=%d", aiCalls, pagesSent)
+		}
+
+		// Cancelled order must remain untouched and no phantom order created.
+		var ordCount int
+		_ = env.pool.QueryRow(ctx, `SELECT COUNT(*) FROM orders WHERE conversation_id=$1`, convID).Scan(&ordCount)
+		if ordCount != 1 {
+			t.Fatalf("expected only the original cancelled order (1), got %d", ordCount)
+		}
+		var canStatus string
+		_ = env.pool.QueryRow(ctx, `SELECT status FROM orders WHERE id=$1`, cancelledOrdID).Scan(&canStatus)
+		if canStatus != "cancelled" {
+			t.Fatalf("cancelled order must remain cancelled, got %q", canStatus)
+		}
+	})
 }
 
 func eOr(s string) string { return s }

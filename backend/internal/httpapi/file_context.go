@@ -535,8 +535,8 @@ func buildSelectiveAttachmentContext(a chatAttachmentRow, combinedText, intent s
 		totalChars += len([]rune(p.Text))
 	}
 
-	// Case 1: Short document (<= 4 pages and <= 6,500 chars) -> include full sanitized content.
-	if a.PageCount <= 4 && totalChars <= 6500 {
+	// Case 1: Short document (<= 4 pages and <= 9,000 chars) -> include full sanitized content.
+	if a.PageCount <= 4 && totalChars <= 9000 {
 		sent := 0
 		for _, p := range a.Pages {
 			if strings.TrimSpace(p.Text) == "" {
