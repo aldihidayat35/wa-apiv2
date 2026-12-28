@@ -48,14 +48,18 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
   } else if (activeBrand === 'all') {
     brandHeaders['X-Brand-Scope'] = 'all';
   }
+  const isFormData = typeof FormData !== 'undefined' && init?.body instanceof FormData;
+  const headers: Record<string, string> = {
+    ...brandHeaders,
+    ...(init?.headers as Record<string, string> | undefined ?? {}),
+  };
+  if (!isFormData && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json';
+  }
   const res = await fetch(path, {
     credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      ...brandHeaders,
-      ...(init?.headers ?? {}),
-    },
     ...init,
+    headers,
   });
   const text = await res.text();
   const data = text ? JSON.parse(text) : {};

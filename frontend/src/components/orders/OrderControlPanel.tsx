@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -10,6 +10,7 @@ import {
   Edit3,
   ExternalLink,
   FileText,
+  ImagePlus,
   Lock,
   MessageSquare,
   Paperclip,
@@ -21,6 +22,7 @@ import {
   ShieldAlert,
   Sparkles,
   Upload,
+  X,
   XCircle,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
@@ -282,7 +284,60 @@ export function OrderControlPanel({
   const [invAddonAmt, setInvAddonAmt] = useState('');
   const [qrisEnabled, setQrisEnabled] = useState(false);
   const [sendingInv, setSendingInv] = useState<string | null>(null);
-  const [sendWAModal, setSendWAModal] = useState<{ inv: InvoiceRow; message: string; sendQris: boolean } | null>(null);
+const MAX_PREVIEW_IMAGES = 5;
+
+async function normalizeImageFileForUpload(file: File): Promise<File> {
+  if (file.type === 'image/png' || file.type === 'image/jpeg') {
+    const ext = file.type === 'image/jpeg' ? '.jpg' : '.png';
+    const name = file.name && file.name.trim() ? file.name : `screenshot-${Date.now()}${ext}`;
+    return file.name ? file : new File([file], name, { type: file.type });
+  }
+  return await new Promise<File>((resolve) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = img.naturalWidth || img.width;
+        canvas.height = img.naturalHeight || img.height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          URL.revokeObjectURL(url);
+          resolve(file);
+          return;
+        }
+        ctx.drawImage(img, 0, 0);
+        canvas.toBlob((blob) => {
+          URL.revokeObjectURL(url);
+          if (!blob) {
+            resolve(file);
+            return;
+          }
+          const stem = (file.name || `screenshot-${Date.now()}`).replace(/\.[^.]+$/, '');
+          resolve(new File([blob], `${stem}.png`, { type: 'image/png' }));
+        }, 'image/png');
+      } catch {
+        URL.revokeObjectURL(url);
+        resolve(file);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      resolve(file);
+    };
+    img.src = url;
+  });
+}
+
+  const [sendWAModal, setSendWAModal] = useState<{
+    inv: InvoiceRow;
+    message: string;
+    previewCaption: string;
+    sendQris: boolean;
+    previews: Array<{ id: string; file: File; url: string; name: string; size: number }>;
+  } | null>(null);
+  const previewInputRef = useRef<HTMLInputElement | null>(null);
+  const [dragOverSS, setDragOverSS] = useState(false);
   const [confirmPayModal, setConfirmPayModal] = useState<{ inv: InvoiceRow; amount: string; ref: string; notes: string } | null>(null);
 
   // Worker job publish form
@@ -496,33 +551,101 @@ export function OrderControlPanel({
     }
   };
 
+  const closeSendWAModal = useCallback(() => {
+    setSendWAModal((prev) => {
+      if (prev) {
+        prev.previews.forEach((p) => URL.revokeObjectURL(p.url));
+      }
+      return null;
+    });
+    setDragOverSS(false);
+  }, []);
+
+  const appendPreviewFiles = useCallback(async (rawFiles: File[], sourceLabel: string) => {
+    const imgs = rawFiles.filter((f) => f.type.startsWith('image/'));
+    if (imgs.length === 0) {
+      toast.error('File harus berupa gambar (PNG/JPG/WebP).');
+      return;
+    }
+    const normalized = await Promise.all(imgs.map((f) => normalizeImageFileForUpload(f)));
+    let added = 0;
+    let skippedLimit = false;
+    setSendWAModal((prev) => {
+      if (!prev) return prev;
+      const remaining = Math.max(0, MAX_PREVIEW_IMAGES - prev.previews.length);
+      if (remaining === 0) {
+        skippedLimit = true;
+        return prev;
+      }
+      const picked = normalized.slice(0, remaining);
+      if (normalized.length > remaining) skippedLimit = true;
+      added = picked.length;
+      const nextItems = picked.map((f) => ({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        file: f,
+        url: URL.createObjectURL(f),
+        name: f.name || 'screenshot.png',
+        size: f.size,
+      }));
+      return { ...prev, previews: [...prev.previews, ...nextItems] };
+    });
+    if (added > 0) {
+      toast.success(`${added} gambar SS ditambahkan (${sourceLabel}).`);
+    }
+    if (skippedLimit) {
+      toast.info(`Maksimal ${MAX_PREVIEW_IMAGES} gambar SS per pengiriman.`);
+    }
+  }, [toast]);
+
+  const removePreviewImage = (id: string) => {
+    setSendWAModal((prev) => {
+      if (!prev) return prev;
+      const found = prev.previews.find((p) => p.id === id);
+      if (found) URL.revokeObjectURL(found.url);
+      return { ...prev, previews: prev.previews.filter((p) => p.id !== id) };
+    });
+  };
+
+  useEffect(() => {
+    if (!sendWAModal) return;
+    const onPaste = (e: ClipboardEvent) => {
+      const items = Array.from(e.clipboardData?.items || []);
+      const imgFiles: File[] = [];
+      for (const item of items) {
+        if (item.type.startsWith('image/')) {
+          const f = item.getAsFile();
+          if (f) imgFiles.push(f);
+        }
+      }
+      if (imgFiles.length > 0) {
+        e.preventDefault();
+        void appendPreviewFiles(imgFiles, 'Ctrl+V');
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [Boolean(sendWAModal), appendPreviewFiles]);
+
   const openSendWAModal = (inv: InvoiceRow) => {
     if (!data) return;
-    const o = data.order;
-    const msg = qrisEnabled
-      ? `Halo Kak ${o.customer_name}, berikut tagihan (${inv.invoice_type.toUpperCase()}) untuk pesanan ${o.order_code}:\nInvoice: ${inv.invoice_code}\nNominal: ${formatRupiah(inv.amount)}\n\nSilakan scan gambar QRIS di atas — nominal sudah terisi otomatis. Setelah transfer, mohon kirimkan bukti pembayarannya ya, Kak. Terima kasih!`
-      : `Halo Kak ${o.customer_name}, berikut rincian tagihan (${inv.invoice_type.toUpperCase()}) untuk pesanan ${o.order_code}:\nInvoice: ${inv.invoice_code}\nNominal: ${formatRupiah(inv.amount)}\nTautan: ${inv.payment_url}\n\nTerima kasih!`;
-    setSendWAModal({ inv, message: msg, sendQris: qrisEnabled });
+    const invTypeLow = (inv.invoice_type || '').toLowerCase();
+    const isSettlement = invTypeLow === 'settlement' || invTypeLow === 'addon';
+    const msg = isSettlement
+      ? `Silakan Kak payment sisanya sebesar ${formatRupiah(inv.amount)} ya 😊 Setelah terkonfirmasi, file hasilnya akan otomatis terkirim.`
+      : invTypeLow === 'dp'
+        ? `Silakan Kak untuk DP sebesar ${formatRupiah(inv.amount)} ya 😊 Kalau sudah transfer, kabari kami saja.`
+        : `Silakan Kak untuk pembayaran sebesar ${formatRupiah(inv.amount)} ya 😊 Kalau sudah transfer, kabari kami saja.`;
+    const previewCaption = isSettlement
+      ? 'Tugasnya sudah selesai ya Kak 😊 Ini cuplikan/SS hasilnya.'
+      : 'Berikut cuplikan hasilnya ya Kak 😊';
+    setSendWAModal((prev) => {
+      if (prev) prev.previews.forEach((p) => URL.revokeObjectURL(p.url));
+      return { inv, message: msg, previewCaption, sendQris: qrisEnabled, previews: [] };
+    });
   };
 
   const sendInvoiceDirect = async (inv: InvoiceRow) => {
-    setSendingInv(inv.id);
-    try {
-      await apiFetch(`/api/v1/orders/${orderId}/invoices/${inv.id}/send-wa`, {
-        method: 'POST',
-        body: JSON.stringify({ send_qris: qrisEnabled, device_id: deviceId }),
-      });
-      toast.success(
-        qrisEnabled
-          ? `QRIS ${inv.invoice_type.toUpperCase()} (${formatRupiah(inv.amount)}) langsung terkirim ke WA!`
-          : `Invoice ${inv.invoice_code} terkirim ke WhatsApp pelanggan.`
-      );
-      await refresh();
-    } catch (e2) {
-      toast.error(e2 instanceof ApiError ? e2.message : 'Gagal mengirim tagihan ke WhatsApp.');
-    } finally {
-      setSendingInv(null);
-    }
+    openSendWAModal(inv);
   };
 
   const createAndSendInvoice = async (type: 'dp' | 'full' | 'settlement' | 'addon', addonAmt?: number) => {
@@ -534,38 +657,61 @@ export function OrderControlPanel({
         method: 'POST',
         body: JSON.stringify(payload),
       });
-      await apiFetch(`/api/v1/orders/${orderId}/invoices/${res.id}/send-wa`, {
-        method: 'POST',
-        body: JSON.stringify({ send_qris: qrisEnabled, device_id: deviceId }),
-      });
-      toast.success(
-        qrisEnabled
-          ? `QRIS ${type.toUpperCase()} (${formatRupiah(res.amount)}) langsung terkirim ke WA!`
-          : `Invoice ${res.invoice_code} (${formatRupiah(res.amount)}) terkirim ke WA.`
-      );
       setInvAddonAmt('');
       await refresh();
+      openSendWAModal({
+        id: res.id,
+        invoice_code: res.invoice_code,
+        invoice_type: type,
+        amount: res.amount,
+        status: 'pending',
+        payment_url: '',
+        expires_at: null,
+        paid_at: null,
+      });
     } catch (e2) {
-      toast.error(e2 instanceof ApiError ? e2.message : 'Gagal membuat & mengirim tagihan QRIS.');
+      toast.error(e2 instanceof ApiError ? e2.message : 'Gagal menyiapkan tagihan pelunasan.');
     } finally {
       setSendingInv(null);
     }
   };
 
   const handleConfirmSendWA = async () => {
-    if (!sendWAModal) return;
+    if (!sendWAModal || sendingInv) return;
     setSendingInv(sendWAModal.inv.id);
     try {
-      await apiFetch(`/api/v1/orders/${orderId}/invoices/${sendWAModal.inv.id}/send-wa`, {
-        method: 'POST',
-        body: JSON.stringify({ message: sendWAModal.message, send_qris: sendWAModal.sendQris, device_id: deviceId }),
-      });
+      let res: { preview_count?: number; with_qris?: boolean };
+      if (sendWAModal.previews.length > 0) {
+        const fd = new FormData();
+        fd.append('message', sendWAModal.message);
+        fd.append('preview_caption', sendWAModal.previewCaption);
+        fd.append('send_qris', sendWAModal.sendQris ? 'true' : 'false');
+        if (deviceId) fd.append('device_id', deviceId);
+        sendWAModal.previews.forEach((p) => fd.append('preview_images', p.file, p.name));
+        res = await apiFetch<{ preview_count?: number; with_qris?: boolean }>(
+          `/api/v1/orders/${orderId}/invoices/${sendWAModal.inv.id}/send-wa`,
+          { method: 'POST', body: fd }
+        );
+      } else {
+        res = await apiFetch<{ preview_count?: number; with_qris?: boolean }>(
+          `/api/v1/orders/${orderId}/invoices/${sendWAModal.inv.id}/send-wa`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              message: sendWAModal.message,
+              send_qris: sendWAModal.sendQris,
+              device_id: deviceId,
+            }),
+          }
+        );
+      }
+      const ssTxt = res.preview_count ? `${res.preview_count} gambar SS + ` : '';
       toast.success(
         sendWAModal.sendQris
-          ? `Invoice ${sendWAModal.inv.invoice_code} + QRIS (${formatRupiah(sendWAModal.inv.amount)}) terkirim ke WA.`
-          : `Invoice ${sendWAModal.inv.invoice_code} terkirim ke WhatsApp pelanggan.`
+          ? `${ssTxt}QRIS ${sendWAModal.inv.invoice_code} (${formatRupiah(sendWAModal.inv.amount)}) terkirim ke WA!`
+          : `${ssTxt}Invoice ${sendWAModal.inv.invoice_code} terkirim ke WhatsApp pelanggan.`
       );
-      setSendWAModal(null);
+      closeSendWAModal();
       await refresh();
     } catch (e2) {
       toast.error(e2 instanceof ApiError ? e2.message : 'Gagal mengirim invoice ke WhatsApp.');
@@ -2003,12 +2149,102 @@ export function OrderControlPanel({
         </div>
       )}
 
-      {/* Modal: Send Invoice to WA */}
+      {/* Modal: Send Invoice to WA (supports Ctrl+V paste multi-SS screenshots!) */}
       {sendWAModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink/45 p-4" role="dialog" aria-modal="true">
           <div className="pop-card max-h-[92vh] w-full max-w-lg overflow-y-auto p-5">
-            <h3 className="text-lg font-black">Pratinjau Kirim Invoice ke WhatsApp</h3>
-            <p className="mt-1 text-xs font-bold text-ink/70">Penerima: {order.customer_name} ({maskPhone(order.customer_phone)})</p>
+            <h3 className="text-lg font-black">Pratinjau Kirim Tagihan ke WhatsApp</h3>
+            <p className="mt-1 text-xs font-bold text-ink/70">
+              Penerima: {order.customer_name} ({maskPhone(order.customer_phone)}) · {sendWAModal.inv.invoice_code} ({formatRupiah(sendWAModal.inv.amount)})
+            </p>
+
+            {/* Lampiran Gambar SS Hasil (Multi + Paste Ctrl+V + Drag-Drop) */}
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragOverSS(true);
+              }}
+              onDragLeave={() => setDragOverSS(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragOverSS(false);
+                void appendPreviewFiles(Array.from(e.dataTransfer?.files || []), 'drop');
+              }}
+              className={cn(
+                'mt-3 space-y-2.5 rounded-[12px] border-2 border-dashed p-3 transition-colors',
+                dragOverSS ? 'border-ink bg-mint-soft' : 'border-ink/70 bg-paper-muted/70'
+              )}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-black text-ink">
+                  <ImagePlus className="h-4 w-4" />
+                  <span>Gambar SS Hasil (Opsional · {sendWAModal.previews.length}/{MAX_PREVIEW_IMAGES})</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <span className="rounded-full border border-ink bg-lemon-soft px-2 py-0.5 text-[10px] font-black text-ink">
+                    Ctrl+V untuk paste SS
+                  </span>
+                  <button
+                    type="button"
+                    disabled={sendWAModal.previews.length >= MAX_PREVIEW_IMAGES}
+                    onClick={() => previewInputRef.current?.click()}
+                    className="pop-btn bg-paper px-2.5 py-1 text-[10px] disabled:opacity-50"
+                  >
+                    Pilih Gambar SS
+                  </button>
+                  <input
+                    ref={previewInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => {
+                      const list = Array.from(e.target.files || []);
+                      if (list.length > 0) void appendPreviewFiles(list, 'file');
+                      e.target.value = '';
+                    }}
+                  />
+                </div>
+              </div>
+
+              {sendWAModal.previews.length === 0 ? (
+                <p className="text-[11px] font-semibold text-ink/65">
+                  Ambil screenshot hasil tugas lalu tekan <strong>Ctrl+V</strong> di mana saja pada jendela ini, seret gambar ke kotak ini, atau klik <strong>Pilih Gambar SS</strong>.
+                </p>
+              ) : (
+                <>
+                  <div className="grid grid-cols-3 gap-2 sm:grid-cols-5">
+                    {sendWAModal.previews.map((p, idx) => (
+                      <div key={p.id} className="group relative overflow-hidden rounded-[8px] border-2 border-ink bg-white" title={`${p.name} (${Math.max(1, Math.round(p.size / 1024))} KB)`}>
+                        <img src={p.url} alt={`SS ${idx + 1}`} className="h-16 w-full object-cover" />
+                        <span className="absolute left-1 top-1 rounded border border-ink bg-lemon px-1 text-[9px] font-black">#{idx + 1}</span>
+                        <button
+                          type="button"
+                          onClick={() => removePreviewImage(p.id)}
+                          aria-label={`Hapus SS ${idx + 1}`}
+                          className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full border border-ink bg-danger text-paper shadow-sm"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                  <label className="block text-[10px] font-black uppercase">
+                    Pesan Pengantar SS (dikirim pada gambar SS #1)
+                    <input
+                      type="text"
+                      value={sendWAModal.previewCaption}
+                      onChange={(e) => setSendWAModal({ ...sendWAModal, previewCaption: e.target.value })}
+                      className="pop-focus mt-0.5 h-8 w-full rounded-[8px] border-2 border-ink bg-paper px-2.5 text-xs font-bold"
+                    />
+                  </label>
+                  <div className="rounded-[8px] border border-ink bg-mint-soft/70 px-2.5 py-1 text-[10px] font-black text-ink">
+                    Urutan kirim: 1) {sendWAModal.previews.length} gambar SS hasil → 2) {sendWAModal.sendQris ? 'QRIS + Pesan Pelunasan' : 'Pesan Tagihan WA'}
+                  </div>
+                </>
+              )}
+            </div>
+
             {qrisEnabled && (
               <div className="mt-3 space-y-2 rounded-[12px] border-2 border-ink bg-mint-soft/60 p-3">
                 <label className="flex cursor-pointer items-center gap-2 text-xs font-black">
@@ -2032,13 +2268,19 @@ export function OrderControlPanel({
               </div>
             )}
             <label className="mt-3 block text-[11px] font-black uppercase">
-              Isi Pesan WhatsApp
-              <textarea rows={5} value={sendWAModal.message} onChange={(e) => setSendWAModal({ ...sendWAModal, message: e.target.value })} className="pop-focus mt-0.5 w-full rounded-[10px] border-2 border-ink bg-paper p-3 text-xs font-bold" />
+              Isi Pesan {sendWAModal.sendQris ? 'QRIS / Pelunasan' : 'WhatsApp'}
+              <textarea rows={4} value={sendWAModal.message} onChange={(e) => setSendWAModal({ ...sendWAModal, message: e.target.value })} className="pop-focus mt-0.5 w-full rounded-[10px] border-2 border-ink bg-paper p-3 text-xs font-bold" />
             </label>
             <div className="mt-4 flex justify-end gap-2">
-              <button type="button" onClick={() => setSendWAModal(null)} className="pop-btn bg-paper px-4 py-1.5 text-xs">Batal</button>
-              <button type="button" onClick={handleConfirmSendWA} className="pop-btn bg-mint px-4 py-1.5 text-xs">
-                {sendWAModal.sendQris ? 'Kirim QRIS + Pesan' : 'Kirim Sekarang'}
+              <button type="button" disabled={sendingInv !== null} onClick={closeSendWAModal} className="pop-btn bg-paper px-4 py-1.5 text-xs disabled:opacity-50">Batal</button>
+              <button type="button" disabled={sendingInv !== null} onClick={handleConfirmSendWA} className="pop-btn bg-mint px-4 py-1.5 text-xs disabled:opacity-60">
+                {sendingInv !== null
+                  ? 'Mengirim…'
+                  : sendWAModal.previews.length > 0
+                    ? `Kirim ${sendWAModal.previews.length} SS + ${sendWAModal.sendQris ? 'QRIS' : 'Pesan'}`
+                    : sendWAModal.sendQris
+                      ? 'Kirim QRIS + Pesan'
+                      : 'Kirim Sekarang'}
               </button>
             </div>
           </div>

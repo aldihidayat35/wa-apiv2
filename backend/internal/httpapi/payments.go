@@ -5,6 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	"image/png"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -215,6 +219,43 @@ func (s *Server) handleConfirmManualPayment(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, code, res)
 }
 
+const maxInvoicePreviewImages = 5
+const maxInvoicePreviewBytes = 10 << 20 // 10 MB per screenshot
+
+func normalizePreviewImageForGOWA(raw []byte, origName string) ([]byte, string, string, error) {
+	if len(raw) == 0 {
+		return nil, "", "", fmt.Errorf("file gambar kosong")
+	}
+	if len(raw) > maxInvoicePreviewBytes {
+		return nil, "", "", fmt.Errorf("ukuran gambar SS melebihi 10 MB")
+	}
+	base := strings.TrimSpace(filepath.Base(origName))
+	if base == "" || base == "." || base == "/" {
+		base = "screenshot"
+	}
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	if stem == "" {
+		stem = "screenshot"
+	}
+	mime := http.DetectContentType(raw)
+	switch mime {
+	case "image/png":
+		return raw, stem + ".png", "image/png", nil
+	case "image/jpeg":
+		return raw, stem + ".jpg", "image/jpeg", nil
+	}
+	// Decode GIF/BMP/other standard formats and convert cleanly to PNG so GOWA v10.9.0 accepts them.
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, "", "", fmt.Errorf("format gambar tidak didukung atau rusak (gunakan PNG/JPG/WebP)")
+	}
+	var out bytes.Buffer
+	if err := png.Encode(&out, img); err != nil {
+		return nil, "", "", fmt.Errorf("gagal mengonversi gambar SS ke PNG: %v", err)
+	}
+	return out.Bytes(), stem + ".png", "image/png", nil
+}
+
 func (s *Server) handleSendInvoiceWA(w http.ResponseWriter, r *http.Request) {
 	actor, _ := auth.PrincipalFromContext(r.Context())
 	orderID, err := uuid.Parse(chi.URLParam(r, "id"))
@@ -227,47 +268,220 @@ func (s *Server) handleSendInvoiceWA(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_invoice_id"})
 		return
 	}
-	var req struct {
-		Message  string `json:"message"`
-		SendQRIS *bool  `json:"send_qris"`
-		DeviceID string `json:"device_id"`
-	}
-	_ = readJSON(r, &req)
 
+	type previewImg struct {
+		data     []byte
+		filename string
+		mime     string
+	}
+	var (
+		msgInput       string
+		previewCaption string
+		sendQRISPtr    *bool
+		deviceIDInput  string
+		previewImages  []previewImg
+	)
+
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if perr := r.ParseMultipartForm(32 << 20); perr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_multipart", "message": "Format unggahan tidak valid."})
+			return
+		}
+		msgInput = r.FormValue("message")
+		previewCaption = strings.TrimSpace(r.FormValue("preview_caption"))
+		deviceIDInput = r.FormValue("device_id")
+		if sq := strings.ToLower(strings.TrimSpace(r.FormValue("send_qris"))); sq != "" {
+			b := sq == "true" || sq == "1" || sq == "yes"
+			sendQRISPtr = &b
+		}
+		if r.MultipartForm != nil {
+			files := r.MultipartForm.File["preview_images"]
+			if len(files) > maxInvoicePreviewImages {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "too_many_preview_images", "message": fmt.Sprintf("Maksimal %d gambar SS per pengiriman.", maxInvoicePreviewImages)})
+				return
+			}
+			for _, fh := range files {
+				f, oerr := fh.Open()
+				if oerr != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_preview_image", "message": "Gagal membaca file gambar SS."})
+					return
+				}
+				raw, rerr := io.ReadAll(io.LimitReader(f, maxInvoicePreviewBytes+1))
+				f.Close()
+				if rerr != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_preview_image", "message": "Gagal membaca isi file gambar SS."})
+					return
+				}
+				normBytes, normName, normMIME, nerr := normalizePreviewImageForGOWA(raw, fh.Filename)
+				if nerr != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_preview_image", "message": nerr.Error()})
+					return
+				}
+				previewImages = append(previewImages, previewImg{data: normBytes, filename: normName, mime: normMIME})
+			}
+		}
+	} else {
+		var req struct {
+			Message        string `json:"message"`
+			PreviewCaption string `json:"preview_caption"`
+			SendQRIS       *bool  `json:"send_qris"`
+			DeviceID       string `json:"device_id"`
+		}
+		_ = readJSON(r, &req)
+		msgInput = req.Message
+		previewCaption = strings.TrimSpace(req.PreviewCaption)
+		sendQRISPtr = req.SendQRIS
+		deviceIDInput = req.DeviceID
+	}
+
+	var orderBrandID uuid.UUID
 	var invCode, invType, payURL, orderCode, waJID, custName string
 	var amount int64
 	err = s.pool.QueryRow(r.Context(), `
-		SELECT i.invoice_code, i.invoice_type, i.amount, i.payment_url, o.order_code, c.wa_jid, c.name
+		SELECT o.brand_id, i.invoice_code, i.invoice_type, i.amount, i.payment_url, o.order_code, c.wa_jid, c.name
 		FROM invoices i
 		JOIN orders o ON o.id = i.order_id
 		JOIN customers c ON c.id = o.customer_id
 		WHERE i.id=$1 AND i.order_id=$2
-	`, invID, orderID).Scan(&invCode, &invType, &amount, &payURL, &orderCode, &waJID, &custName)
+	`, invID, orderID).Scan(&orderBrandID, &invCode, &invType, &amount, &payURL, &orderCode, &waJID, &custName)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "invoice_not_found"})
 		return
 	}
 
-	qrisCfg := s.loadQRISConfig(r.Context())
+	qrisBrandID := orderBrandID
+	qrisCfg := s.loadQRISConfig(r.Context(), orderBrandID)
+	if strings.TrimSpace(qrisCfg.StaticPayload) == "" {
+		qrisCfg = s.loadQRISConfig(r.Context())
+		qrisBrandID = uuid.Nil
+	}
 	qrisReady := qrisCfg.Enabled && strings.TrimSpace(qrisCfg.StaticPayload) != ""
 	useQRIS := qrisReady
-	if req.SendQRIS != nil {
-		if *req.SendQRIS && !qrisReady {
+	if sendQRISPtr != nil {
+		if *sendQRISPtr && !qrisReady {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "qris_not_configured", "message": "QRIS Dinamis belum diatur atau belum aktif di Pengaturan"})
 			return
 		}
-		useQRIS = *req.SendQRIS
+		useQRIS = *sendQRISPtr
 	}
 
-	dev := strings.TrimSpace(req.DeviceID)
-	if dev == "" {
+	dev := strings.TrimSpace(deviceIDInput)
+	live, isLiveGW := s.liveGOWA()
+	if isLiveGW {
+		dev = s.resolveLiveSendDevice(r.Context(), live, deviceIDInput)
+	} else if dev == "" {
 		dev = s.cfg.GowaDeviceID
 	}
 
-	msg := strings.TrimSpace(req.Message)
+	sendImageToWA := func(imgBytes []byte, filename, mimeType, caption string) (string, error) {
+		var gwMsgID string
+		if isLiveGW {
+			var buf bytes.Buffer
+			mw := multipart.NewWriter(&buf)
+			_ = mw.WriteField("phone", waJID)
+			if caption != "" {
+				_ = mw.WriteField("caption", caption)
+			}
+			part, perr := createMultipartFileWithMIME(mw, "image", filename, mimeType)
+			if perr != nil {
+				return "", perr
+			}
+			if _, perr := part.Write(imgBytes); perr != nil {
+				return "", perr
+			}
+			_ = mw.Close()
+			code, raw, gwErr := live.ProxyMultipart(r.Context(), "/send/image", dev, mw.FormDataContentType(), &buf)
+			if gwErr != nil {
+				return "", gwErr
+			}
+			if code < 200 || code >= 300 {
+				return "", fmt.Errorf("GOWA HTTP %d: %s", code, string(raw))
+			}
+			var parsed struct {
+				Results struct {
+					MessageID string `json:"message_id"`
+				} `json:"results"`
+			}
+			_ = json.Unmarshal(raw, &parsed)
+			gwMsgID = parsed.Results.MessageID
+		} else {
+			ext := filepath.Ext(filename)
+			if ext == "" {
+				ext = ".png"
+			}
+			tmpPath := filepath.Join(os.TempDir(), fmt.Sprintf("ping-%s-%d%s", invCode, time.Now().UnixNano(), ext))
+			if werr := os.WriteFile(tmpPath, imgBytes, 0o600); werr != nil {
+				return "", werr
+			}
+			defer os.Remove(tmpPath)
+			resp, gwErr := s.gw.SendFile(r.Context(), gateway.SendFileRequest{
+				To: waJID, FilePath: tmpPath, Filename: filename, Caption: caption, SendAs: "media",
+			})
+			if gwErr != nil {
+				return "", gwErr
+			}
+			gwMsgID = resp.GatewayMessageID
+		}
+		if _, convID, cerr := s.ensureCustomerForJID(r.Context(), waJID, custName); cerr == nil && gwMsgID != "" {
+			_, _ = s.pool.Exec(r.Context(), `
+				INSERT INTO messages (id, conversation_id, gateway_account, gateway_message_id, direction, origin, content_type, body, delivery_status, sent_at)
+				VALUES ($1,$2,$3,$4,'outbound','owner_ui','image',$5,'sent',NOW())
+				ON CONFLICT (gateway_account, gateway_message_id) WHERE gateway_message_id IS NOT NULL DO NOTHING
+			`, uuid.New(), convID, dev, gwMsgID, caption)
+		}
+		upsertChatLastMessage(r.Context(), s.pool, chatLastMsgRow{
+			DeviceID: dev, ChatJID: waJID, MessageID: gwMsgID, SenderName: "Anda",
+			IsFromMe: true, MediaType: "image", Filename: filename, Content: caption, MessageTime: time.Now(),
+		})
+		if s.hub != nil {
+			s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{"event": "message", "device_id": dev, "chat_jid": waJID, "message_id": gwMsgID}}, "owner")
+		}
+		return gwMsgID, nil
+	}
+
+	// Step A: Send attached preview screenshots FIRST (with intro caption on image #1).
+	previewMsgIDs := make([]string, 0, len(previewImages))
+	if len(previewImages) > 0 {
+		if previewCaption == "" {
+			switch strings.ToLower(strings.TrimSpace(invType)) {
+			case "settlement", "addon":
+				previewCaption = "Tugasnya sudah selesai ya Kak 😊 Ini cuplikan/SS hasilnya."
+			default:
+				previewCaption = "Berikut cuplikan hasilnya ya Kak 😊"
+			}
+		}
+		for i, pi := range previewImages {
+			if i > 0 && isLiveGW {
+				time.Sleep(500 * time.Millisecond)
+			}
+			capText := ""
+			if i == 0 {
+				capText = previewCaption
+			}
+			pid, perr := sendImageToWA(pi.data, pi.filename, pi.mime, capText)
+			if perr != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "send_preview_failed", "message": fmt.Sprintf("Gagal mengirim gambar SS #%d: %v", i+1, perr)})
+				return
+			}
+			previewMsgIDs = append(previewMsgIDs, pid)
+		}
+		if isLiveGW {
+			time.Sleep(900 * time.Millisecond)
+		}
+	}
+
+	// Step B: Send Dynamic QRIS card or text invoice AFTER preview screenshots.
+	msg := strings.TrimSpace(msgInput)
 	if useQRIS {
 		label := fmt.Sprintf("%s • %s", invCode, orderCode)
-		pngBytes, _, _, qerr := s.generateDynamicQRISCard(r.Context(), amount, label)
+		var pngBytes []byte
+		var qerr error
+		if qrisBrandID != uuid.Nil {
+			pngBytes, _, _, qerr = s.generateDynamicQRISCard(r.Context(), amount, label, qrisBrandID)
+		} else {
+			pngBytes, _, _, qerr = s.generateDynamicQRISCard(r.Context(), amount, label)
+		}
 		if qerr != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "qris_generate_failed", "message": qerr.Error()})
 			return
@@ -283,69 +497,19 @@ func (s *Server) handleSendInvoiceWA(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		filename := fmt.Sprintf("QRIS-%s.png", invCode)
-		var gwMsgID string
-		if live, ok := s.liveGOWA(); ok {
-			dev = s.resolveLiveSendDevice(r.Context(), live, req.DeviceID)
-			var buf bytes.Buffer
-			mw := multipart.NewWriter(&buf)
-			_ = mw.WriteField("phone", waJID)
-			_ = mw.WriteField("caption", msg)
-			part, perr := createMultipartFileWithMIME(mw, "image", filename, "image/png")
-			if perr != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "multipart_error"})
-				return
-			}
-			if _, perr := part.Write(pngBytes); perr != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "copy_error"})
-				return
-			}
-			_ = mw.Close()
-			code, raw, gwErr := live.ProxyMultipart(r.Context(), "/send/image", dev, mw.FormDataContentType(), &buf)
-			if gwErr != nil {
-				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "send_failed", "message": gwErr.Error()})
-				return
-			}
-			if code < 200 || code >= 300 {
-				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "send_failed", "message": fmt.Sprintf("GOWA HTTP %d: %s", code, string(raw))})
-				return
-			}
-			var parsed struct {
-				Results struct {
-					MessageID string `json:"message_id"`
-				} `json:"results"`
-			}
-			_ = json.Unmarshal(raw, &parsed)
-			gwMsgID = parsed.Results.MessageID
-		} else {
-			tmpPath := filepath.Join(os.TempDir(), fmt.Sprintf("ping-%s-%d.png", invCode, time.Now().UnixNano()))
-			if werr := os.WriteFile(tmpPath, pngBytes, 0o600); werr != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "temp_file_error"})
-				return
-			}
-			defer os.Remove(tmpPath)
-			resp, gwErr := s.gw.SendFile(r.Context(), gateway.SendFileRequest{
-				To: waJID, FilePath: tmpPath, Filename: filename, Caption: msg, SendAs: "media",
-			})
-			if gwErr != nil {
-				writeJSON(w, http.StatusBadGateway, map[string]any{"error": "send_failed", "message": gwErr.Error()})
-				return
-			}
-			gwMsgID = resp.GatewayMessageID
+		gwMsgID, gwErr := sendImageToWA(pngBytes, filename, "image/png", msg)
+		if gwErr != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "send_failed", "message": gwErr.Error()})
+			return
 		}
-		if _, convID, cerr := s.ensureCustomerForJID(r.Context(), waJID, custName); cerr == nil && gwMsgID != "" {
-			_, _ = s.pool.Exec(r.Context(), `
-				INSERT INTO messages (id, conversation_id, gateway_account, gateway_message_id, direction, origin, content_type, body, delivery_status, sent_at)
-				VALUES ($1,$2,$3,$4,'outbound','owner_ui','image',$5,'sent',NOW())
-				ON CONFLICT (gateway_account, gateway_message_id) WHERE gateway_message_id IS NOT NULL DO NOTHING
-			`, uuid.New(), convID, dev, gwMsgID, msg)
-		}
-		upsertChatLastMessage(r.Context(), s.pool, chatLastMsgRow{
-			DeviceID: dev, ChatJID: waJID, MessageID: gwMsgID, SenderName: "Anda",
-			IsFromMe: true, MediaType: "image", Filename: filename, Content: msg, MessageTime: time.Now(),
+		s.audit(r.Context(), actor, "invoice.sent_wa", "invoice", invID.String(), map[string]any{
+			"order_id": orderID, "invoice_code": invCode, "gateway_message_id": gwMsgID, "with_qris": true,
+			"preview_count": len(previewMsgIDs), "preview_message_ids": previewMsgIDs,
 		})
-		s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{"event": "message", "device_id": dev, "chat_jid": waJID, "message_id": gwMsgID}}, "owner")
-		s.audit(r.Context(), actor, "invoice.sent_wa", "invoice", invID.String(), map[string]any{"order_id": orderID, "invoice_code": invCode, "gateway_message_id": gwMsgID, "with_qris": true})
-		writeJSON(w, http.StatusOK, map[string]any{"status": "sent", "gateway_message_id": gwMsgID, "to": waJID, "with_qris": true})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status": "sent", "gateway_message_id": gwMsgID, "to": waJID, "with_qris": true,
+			"preview_count": len(previewMsgIDs), "preview_message_ids": previewMsgIDs,
+		})
 		return
 	}
 
@@ -362,21 +526,58 @@ func (s *Server) handleSendInvoiceWA(w http.ResponseWriter, r *http.Request) {
 			msg += "\n\nTautan: " + strings.TrimSpace(payURL)
 		}
 	}
-	resp, gwErr := s.gw.SendText(r.Context(), gateway.SendTextRequest{To: waJID, Body: msg})
-	if gwErr != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "send_failed", "message": gwErr.Error()})
-		return
+	var textGWID string
+	if isLiveGW {
+		code, raw, gwErr := live.ProxyJSON(r.Context(), http.MethodPost, "/send/message", dev, map[string]any{
+			"phone":   waJID,
+			"message": msg,
+		})
+		if gwErr != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "send_failed", "message": gwErr.Error()})
+			return
+		}
+		if code < 200 || code >= 300 {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "send_failed", "message": fmt.Sprintf("GOWA HTTP %d: %s", code, string(raw))})
+			return
+		}
+		var parsed struct {
+			Results struct {
+				MessageID string `json:"message_id"`
+			} `json:"results"`
+		}
+		_ = json.Unmarshal(raw, &parsed)
+		textGWID = parsed.Results.MessageID
+	} else {
+		resp, gwErr := s.gw.SendText(r.Context(), gateway.SendTextRequest{To: waJID, Body: msg})
+		if gwErr != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "send_failed", "message": gwErr.Error()})
+			return
+		}
+		textGWID = resp.GatewayMessageID
 	}
 	// Persist sent message ID so GOWA echo does NOT trigger phone takeover
-	if _, convID, cerr := s.ensureCustomerForJID(r.Context(), waJID, custName); cerr == nil && resp.GatewayMessageID != "" {
+	if _, convID, cerr := s.ensureCustomerForJID(r.Context(), waJID, custName); cerr == nil && textGWID != "" {
 		_, _ = s.pool.Exec(r.Context(), `
 			INSERT INTO messages (id, conversation_id, gateway_account, gateway_message_id, direction, origin, content_type, body, delivery_status, sent_at)
 			VALUES ($1,$2,$3,$4,'outbound','owner_ui','text',$5,'sent',NOW())
 			ON CONFLICT (gateway_account, gateway_message_id) WHERE gateway_message_id IS NOT NULL DO NOTHING
-		`, uuid.New(), convID, dev, resp.GatewayMessageID, msg)
+		`, uuid.New(), convID, dev, textGWID, msg)
 	}
-	s.audit(r.Context(), actor, "invoice.sent_wa", "invoice", invID.String(), map[string]any{"order_id": orderID, "invoice_code": invCode, "gateway_message_id": resp.GatewayMessageID, "with_qris": false})
-	writeJSON(w, http.StatusOK, map[string]any{"status": "sent", "gateway_message_id": resp.GatewayMessageID, "to": waJID, "with_qris": false})
+	upsertChatLastMessage(r.Context(), s.pool, chatLastMsgRow{
+		DeviceID: dev, ChatJID: waJID, MessageID: textGWID, SenderName: "Anda",
+		IsFromMe: true, Content: msg, MessageTime: time.Now(),
+	})
+	if s.hub != nil {
+		s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{"event": "message", "device_id": dev, "chat_jid": waJID, "message_id": textGWID}}, "owner")
+	}
+	s.audit(r.Context(), actor, "invoice.sent_wa", "invoice", invID.String(), map[string]any{
+		"order_id": orderID, "invoice_code": invCode, "gateway_message_id": textGWID, "with_qris": false,
+		"preview_count": len(previewMsgIDs), "preview_message_ids": previewMsgIDs,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "sent", "gateway_message_id": textGWID, "to": waJID, "with_qris": false,
+		"preview_count": len(previewMsgIDs), "preview_message_ids": previewMsgIDs,
+	})
 }
 
 func (s *Server) processPaymentCallback(ctx context.Context, p paymentHookPayload, raw []byte) (map[string]any, int, error) {
