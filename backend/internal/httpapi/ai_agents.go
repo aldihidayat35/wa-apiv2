@@ -1531,8 +1531,25 @@ func (s *Server) handleSimulateAIAgent(w http.ResponseWriter, r *http.Request) {
 			Content string `json:"content"`
 		} `json:"history"`
 	}
-	if err := readJSON(r, &req); err != nil || strings.TrimSpace(req.MessageText) == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_input", "message": "Pesan uji coba wajib diisi"})
+	var uploadedFiles []simUploadedFile
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if perr := r.ParseMultipartForm(32 << 20); perr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_multipart", "message": "Format upload lampiran tidak valid"})
+			return
+		}
+		req.CustomerName = r.FormValue("customer_name")
+		req.CustomerWAJID = r.FormValue("customer_wa_jid")
+		req.MessageText = r.FormValue("message_text")
+		req.SaveAutoMemory = strings.EqualFold(r.FormValue("save_auto_memory"), "true") || r.FormValue("save_auto_memory") == "1"
+		req.History = parseSimHistoryJSON(r.FormValue("history"))
+		uploadedFiles = readUploadedFilesFromMultipart(r.MultipartForm)
+	} else if err := readJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_input", "message": "Format request tidak valid"})
+		return
+	}
+	if strings.TrimSpace(req.MessageText) == "" && len(uploadedFiles) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_input", "message": "Pesan uji coba atau lampiran wajib diisi"})
 		return
 	}
 	custName := strings.TrimSpace(req.CustomerName)
@@ -1553,17 +1570,8 @@ func (s *Server) handleSimulateAIAgent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	eff := s.loadEffectiveAIConfig(ctx)
-	model := eff.Model
-	if strings.TrimSpace(agent.ModelOverride) != "" {
-		model = strings.TrimSpace(agent.ModelOverride)
-	}
-	var provider ai.Provider
-	if eff.Mode == "live" && eff.BaseURL != "" && eff.APIKey != "" {
-		provider = ai.NewSumoPodProvider(eff.BaseURL, eff.APIKey, model)
-	} else {
-		provider = ai.NewSimulatorProvider(model)
-	}
+	provider, eff, _ := s.buildAIProviderForAgent(ctx, agent)
+	aiAtts, attSummaries, imgGate, _ := s.extractSimulatorAttachments(ctx, uploadedFiles, strings.TrimSpace(req.MessageText), false, 0, 0)
 
 	ret := s.retrieveAgentContext(ctx, agentID, req.CustomerWAJID, req.MessageText, history)
 	personality := strings.TrimSpace(agent.Personality)
@@ -1586,6 +1594,7 @@ func (s *Server) handleSimulateAIAgent(w http.ResponseWriter, r *http.Request) {
 		CustomerName:       custName,
 		OmitProfileName:    true,
 		MessageText:        strings.TrimSpace(req.MessageText),
+		Attachments:        aiAtts,
 		SkillSnips:         ret.SkillSnips,
 		KnowledgeSnips:     ret.KnowledgeSnips,
 		CustomerMemories:   ret.CustomerMemories,
@@ -1614,22 +1623,27 @@ func (s *Server) handleSimulateAIAgent(w http.ResponseWriter, r *http.Request) {
 		savedMem = s.applyAutoMemories(ctx, agentID, req.CustomerWAJID, custName, out.MemoryUpdates)
 	}
 
+	detectedZone := inferZoneFromSimulateResult(out.Intent, out.NeedsEscalation, out.NeedsOwnerPrice, imgGate)
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                true,
-		"agent_id":          agent.ID,
-		"agent_name":        agent.Name,
-		"model_id":          out.ModelID,
-		"intent":            out.Intent,
-		"draft_reply":       out.DraftReply,
-		"latency_ms":        latencyMS,
-		"tokens_in":         out.TokensIn,
-		"tokens_out":        out.TokensOut,
-		"cost_idr":          out.CostIDR,
-		"matched_skills":    ret.MatchedSkills,
-		"matched_knowledge": ret.MatchedKnowledge,
-		"matched_memories":  ret.MatchedMemories,
-		"matched_examples":  ret.MatchedExamples,
-		"memory_updates":    out.MemoryUpdates,
-		"saved_memories":    savedMem,
+		"ok":                  true,
+		"agent_id":            agent.ID,
+		"agent_name":          agent.Name,
+		"model_id":            out.ModelID,
+		"intent":              out.Intent,
+		"detected_zone":       detectedZone,
+		"draft_reply":         out.DraftReply,
+		"latency_ms":          latencyMS,
+		"tokens_in":           out.TokensIn,
+		"tokens_out":          out.TokensOut,
+		"cost_idr":            out.CostIDR,
+		"matched_skills":      ret.MatchedSkills,
+		"matched_knowledge":   ret.MatchedKnowledge,
+		"matched_memories":    ret.MatchedMemories,
+		"matched_examples":    ret.MatchedExamples,
+		"memory_updates":      out.MemoryUpdates,
+		"saved_memories":      savedMem,
+		"image_gate_report":   ptrIfActiveGate(imgGate),
+		"attachments_summary": attSummaries,
 	})
 }

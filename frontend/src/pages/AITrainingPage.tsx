@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   BookOpen,
   Bot,
@@ -7,23 +8,25 @@ import {
   Database,
   Download,
   Edit3,
+  Eye,
+  FileText,
   FileUp,
   GraduationCap,
   Layers,
   MessageSquareText,
   Plus,
   Power,
-  RefreshCw,
   RotateCcw,
   Search,
-  Send,
   Smartphone,
   Sparkles,
   Trash2,
   Upload,
   Wand2,
+  Workflow,
   X,
 } from 'lucide-react';
+import { SimChatComposer, SimDraftFile } from '../components/mint/SimChatComposer';
 import { apiFetch, ApiError } from '../lib/api';
 import { cn, formatDateTimeID } from '../lib/utils';
 import { useAuth } from '../context/AuthContext';
@@ -121,12 +124,24 @@ interface SimTurn {
   role: 'user' | 'assistant';
   content: string;
   userPrompt?: string;
+  attachments?: Array<{
+    filename: string;
+    is_image: boolean;
+    inferred_role: string;
+    thumbnail_data_url?: string;
+  }>;
   meta?: {
     intent?: string;
+    detected_zone?: string;
     model_id?: string;
     latency_ms?: number;
     tokens?: number;
     cost_idr?: number;
+    image_gate_report?: {
+      action: string;
+      summary: string;
+      tokens_saved?: boolean;
+    } | null;
     matched_skills?: Array<{ id: string; name: string; activation_mode: string; reason: string }>;
     matched_knowledge?: Array<{ id: string; title: string; category: string; score: number }>;
     matched_memories?: Array<{ id: string; key: string; value: string }>;
@@ -221,6 +236,7 @@ export function AITrainingPage() {
   const [simName, setSimName] = useState('Aldi');
   const [simJID, setSimJID] = useState('6289529537100@s.whatsapp.net');
   const [simInput, setSimInput] = useState('');
+  const [simFiles, setSimFiles] = useState<SimDraftFile[]>([]);
   const [simTurns, setSimTurns] = useState<SimTurn[]>([]);
   const [simSending, setSimSending] = useState(false);
   const [simSaveMem, setSimSaveMem] = useState(false);
@@ -635,27 +651,59 @@ export function AITrainingPage() {
   };
 
   // --- Simulator Action ---
-  const handleSimulateSend = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedAgent || !simInput.trim() || simSending) return;
+  const handleSimulateSend = async () => {
+    if (!selectedAgent || (!simInput.trim() && simFiles.length === 0) || simSending) return;
     const userMsg = simInput.trim();
+    const attachedNow = [...simFiles];
     const priorHistory = simTurns.map((t) => ({ role: t.role, content: t.content }));
     setSimInput('');
-    setSimTurns((prev) => [...prev, { id: `u-${Date.now()}`, role: 'user', content: userMsg }]);
+    setSimFiles([]);
+    setSimTurns((prev) => [
+      ...prev,
+      {
+        id: `u-${Date.now()}`,
+        role: 'user',
+        content: userMsg,
+        attachments: attachedNow.map((f) => ({
+          filename: f.file.name,
+          is_image: f.isImage,
+          inferred_role: f.isImage ? 'image' : 'document',
+          thumbnail_data_url: f.previewUrl,
+        })),
+      },
+    ]);
     setSimSending(true);
     try {
-      const resp = await fetch(`/api/v1/ai/agents/${selectedAgent.id}/simulate`, {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          customer_name: simName.trim() || 'Kakak',
-          customer_wa_jid: simJID.trim(),
-          message_text: userMsg,
-          history: priorHistory,
-          save_auto_memory: simSaveMem,
-        }),
-      });
+      let resp: Response;
+      if (attachedNow.length > 0) {
+        const fd = new FormData();
+        fd.append('customer_name', simName.trim() || 'Kakak');
+        fd.append('customer_wa_jid', simJID.trim());
+        fd.append('message_text', userMsg);
+        fd.append('save_auto_memory', simSaveMem ? 'true' : 'false');
+        fd.append('history', JSON.stringify(priorHistory));
+        for (const af of attachedNow) {
+          fd.append('files', af.file);
+        }
+        resp = await fetch(`/api/v1/ai/agents/${selectedAgent.id}/simulate`, {
+          method: 'POST',
+          credentials: 'include',
+          body: fd,
+        });
+      } else {
+        resp = await fetch(`/api/v1/ai/agents/${selectedAgent.id}/simulate`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            customer_name: simName.trim() || 'Kakak',
+            customer_wa_jid: simJID.trim(),
+            message_text: userMsg,
+            history: priorHistory,
+            save_auto_memory: simSaveMem,
+          }),
+        });
+      }
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok || !data.ok) {
         throw new Error(data.message || data.error || 'Simulator AI gagal merespons.');
@@ -669,10 +717,12 @@ export function AITrainingPage() {
           userPrompt: userMsg,
           meta: {
             intent: data.intent,
+            detected_zone: data.detected_zone,
             model_id: data.model_id,
             latency_ms: data.latency_ms,
             tokens: (data.tokens_in || 0) + (data.tokens_out || 0),
             cost_idr: data.cost_idr,
+            image_gate_report: data.image_gate_report || null,
             matched_skills: data.matched_skills || [],
             matched_knowledge: data.matched_knowledge || [],
             matched_memories: data.matched_memories || [],
@@ -1107,9 +1157,14 @@ export function AITrainingPage() {
                     <h3 className="flex items-center gap-1.5 text-sm font-black"><Wand2 className="h-4 w-4" /> Simulator Multi-Turn — {selectedAgent.name}</h3>
                     <p className="text-[10px] font-bold text-ink/60">Tidak mengirim WhatsApp nyata. Menampilkan Skill, KB, dan Memori yang terpanggil.</p>
                   </div>
-                  <button type="button" onClick={() => setSimTurns([])} className="pop-btn inline-flex items-center gap-1 bg-paper px-2.5 py-1 text-[10px]">
-                    <RotateCcw className="h-3 w-3" /> Reset Chat
-                  </button>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Link to="/ai-lab" className="pop-btn inline-flex items-center gap-1 bg-lemon px-2.5 py-1 text-[10px]">
+                      <Workflow className="h-3 w-3" /> Buka AI Lab (Flow Chart)
+                    </Link>
+                    <button type="button" onClick={() => { simFiles.forEach((f) => f.previewUrl && URL.revokeObjectURL(f.previewUrl)); setSimFiles([]); setSimTurns([]); }} className="pop-btn inline-flex items-center gap-1 bg-paper px-2.5 py-1 text-[10px]">
+                      <RotateCcw className="h-3 w-3" /> Reset Chat
+                    </button>
+                  </div>
                 </div>
 
                 <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -1136,11 +1191,35 @@ export function AITrainingPage() {
                     simTurns.map((t) => (
                       <div key={t.id} className={cn('flex flex-col', t.role === 'user' ? 'items-end' : 'items-start')}>
                         <div className={cn('max-w-[88%] rounded-[12px] border-2 border-ink px-3 py-2 text-xs font-semibold shadow-pop-sm', t.role === 'user' ? 'bg-lemon' : 'bg-mint-soft')}>
+                          {t.attachments && t.attachments.length > 0 && (
+                            <div className="mb-1.5 flex flex-wrap gap-1.5">
+                              {t.attachments.map((att, ai) => (
+                                <div key={ai} className="flex items-center gap-1 rounded border border-ink bg-paper px-1.5 py-0.5 text-[9px] font-bold">
+                                  {att.thumbnail_data_url ? (
+                                    <img src={att.thumbnail_data_url} alt={att.filename} className="h-6 w-6 rounded border border-ink object-cover" />
+                                  ) : (
+                                    <FileText className="h-3 w-3" />
+                                  )}
+                                  <span className="max-w-[120px] truncate">{att.filename}</span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
                           <div className="whitespace-pre-wrap">{t.content}</div>
                         </div>
                         {t.role === 'assistant' && t.meta && (
                           <div className="mt-1 max-w-[92%] space-y-1 rounded-[8px] border border-ink/25 bg-paper px-2 py-1.5 text-[10px] font-bold">
                             <div className="flex flex-wrap items-center gap-1.5 text-ink/65">
+                              {t.meta.detected_zone && (
+                                <span className="rounded border border-ink bg-mint px-1.5 py-0.5 text-[9px] font-black text-ink">
+                                  Zona: {t.meta.detected_zone}
+                                </span>
+                              )}
+                              {t.meta.image_gate_report && t.meta.image_gate_report.action !== 'none' && (
+                                <span className={cn('rounded border border-ink px-1.5 py-0.5 text-[9px] font-black text-ink', t.meta.image_gate_report.tokens_saved ? 'bg-lemon' : 'bg-lilac-soft')}>
+                                  <Eye className="mr-0.5 inline h-2.5 w-2.5" /> {t.meta.image_gate_report.summary}
+                                </span>
+                              )}
                               <span>{t.meta.intent}</span>
                               <span>· {t.meta.model_id}</span>
                               <span>· {t.meta.latency_ms} ms</span>
@@ -1178,12 +1257,15 @@ export function AITrainingPage() {
                   )}
                 </div>
 
-                <form onSubmit={handleSimulateSend} className="flex gap-2">
-                  <input value={simInput} onChange={(e) => setSimInput(e.target.value)} placeholder={`Uji pesan ke ${selectedAgent.name}…`} className="pop-focus h-9 flex-1 rounded-[10px] border-2 border-ink bg-paper px-3 text-xs font-bold" />
-                  <button type="submit" disabled={simSending} className="pop-btn inline-flex h-9 items-center gap-1 bg-mint px-4 text-xs disabled:opacity-60">
-                    {simSending ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />} Kirim
-                  </button>
-                </form>
+                <SimChatComposer
+                  value={simInput}
+                  onChange={setSimInput}
+                  files={simFiles}
+                  onFilesChange={setSimFiles}
+                  onSubmit={() => void handleSimulateSend()}
+                  sending={simSending}
+                  placeholder={`Uji pesan ke ${selectedAgent.name} (Enter = baris baru untuk tulis list, Ctrl+Enter = kirim)…`}
+                />
               </div>
 
               {/* Permanent Training Examples List */}

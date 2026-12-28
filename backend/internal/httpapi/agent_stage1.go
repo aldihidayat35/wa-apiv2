@@ -285,7 +285,7 @@ func isSummaryClosureAnswer(msg string) bool {
 		"itu aja", "itu saja", "nggak itu aja", "gak itu aja", "tidak itu aja",
 		"ga ada tambahan", "gak ada tambahan", "nggak ada tambahan", "tidak ada tambahan",
 		"sudah pas", "udah pas", "sudah lengkap", "udah lengkap", "sip cukup", "oke itu aja", "ok itu aja",
-		"sudah sesuai", "udah sesuai",
+		"sudah sesuai", "udah sesuai", "sudah jelas", "udah jelas", "sudah jelas semua", "udah jelas semua",
 	}
 	for _, ph := range phrases {
 		if low == ph || strings.HasPrefix(low, ph+" ") || strings.HasSuffix(low, " "+ph) {

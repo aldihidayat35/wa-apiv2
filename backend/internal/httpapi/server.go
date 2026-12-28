@@ -203,6 +203,16 @@ func (s *Server) buildRouter() chi.Router {
 				ow.Post("/ai/agents/{id}/import", s.handleImportAIAgent)
 				ow.Post("/ai/agents/{id}/simulate", s.handleSimulateAIAgent)
 
+				// AI Lab & Visual Zone Tracker (isolated sandbox + read-only live WA tracker)
+				ow.Get("/ai/lab/zones", s.handleGetAILabZones)
+				ow.Post("/ai/lab/sessions", s.handleCreateAILabSession)
+				ow.Get("/ai/lab/sessions/{sessionId}", s.handleGetAILabSession)
+				ow.Post("/ai/lab/sessions/{sessionId}/message", s.handleSendAILabMessage)
+				ow.Post("/ai/lab/sessions/{sessionId}/owner-action", s.handleAILabOwnerAction)
+				ow.Post("/ai/lab/sessions/{sessionId}/reset", s.handleResetAILabSession)
+				ow.Get("/ai/lab/live-conversations", s.handleListAILabLiveConversations)
+				ow.Get("/ai/lab/live-conversations/{convId}/trace", s.handleGetAILabLiveTrace)
+
 				ow.Get("/ai/agents/{id}/skills", s.handleListAgentSkills)
 				ow.Post("/ai/agents/{id}/skills", s.handleCreateAgentSkill)
 				ow.Put("/ai/agents/{id}/skills/{skill_id}", s.handleUpdateAgentSkill)
