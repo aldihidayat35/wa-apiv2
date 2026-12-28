@@ -89,12 +89,12 @@ var (
 	}
 	stage3OrderNumRefRe    = regexp.MustCompile(`(?i)\b(?:orderan|order|pesanan(?:\s+nomor|\s+no\.?)?)\s*0*(\d+)\b`)
 	stage3PageSpecRe       = regexp.MustCompile(`(?i)\b(\d+)\s*(?:halaman|hlm|hal)\b`)
-	stage3EachPageRe       = regexp.MustCompile(`(?i)(makalah|artikel|ppt|presentasi|proposal|cjr|cbr|parafrase)[a-z]*\s+(?:nya\s+)?(?:masing[- ]masing|tiap)?\s*(\d+)(?:\s*(?:halaman|hlm|hal))?`)
+	stage3EachPageRe       = regexp.MustCompile(`(?i)(makalah|artikel|jurnal|ppt|presentasi|proposal|cjr|cbr|parafrase)[a-z]*\s+(?:nya\s+)?(?:masing[- ]masing|tiap)?\s*(\d+)(?:\s*(?:halaman|hlm|hal))?`)
 	stage3CorrectionQtyRe  = regexp.MustCompile(`(?i)(?:\beh\b|\brallat\b|\bralat\b|\bjadinya\b|\bganti\s+jadi\b|\bbukan\b)[^.\n]{0,20}\b(satu|dua|tiga|empat|lima|\d+)\s*(?:saja|aja)\b`)
-	stage3SpecCountRe      = regexp.MustCompile(`(?i)\b\d+\s*(?:halaman|hlm|hal|bab|referensi|ref|jurnal|salinan|copy|rangkap|kata|slide|menit)\b`)
+	stage3SpecCountRe      = regexp.MustCompile(`(?i)\b\d+\s*(?:halaman|hlm|hal|bab|referensi|ref|jurnal\s+(?:ref|referensi|rujukan)|salinan|copy|rangkap|kata|slide|menit)\b`)
 	stage3MultiOrderVerbRe = regexp.MustCompile(`(?i)\b(pesan|order|mau pesan|mau order|bikin|buat|joki|tambah|sekalian pesan|sekalian order)\b`)
-	stage3CreateQtyPairRe  = regexp.MustCompile(`(?i)\b(satu|dua|tiga|empat|lima|enam|tujuh|delapan|sembilan|sepuluh|\d+)\s+(makalah|artikel|ppt|presentasi|review jurnal|cjr|review buku|cbr|proposal|parafrase|video animasi|animasi|desain grafis)\b`)
-	stage3SplitSvcQtyRe    = regexp.MustCompile(`(?i)\b(makalah|artikel|ppt|presentasi|review jurnal|cjr|review buku|cbr|proposal|parafrase)\b[^\n]{0,20}\n+\s*(satu|dua|tiga|empat|lima|\d+)\s*(?:ya|aja|saja|dong|kak|buah)?\b`)
+	stage3CreateQtyPairRe  = regexp.MustCompile(`(?i)\b(satu|dua|tiga|empat|lima|enam|tujuh|delapan|sembilan|sepuluh|\d+)\s+(makalah|artikel|ppt|presentasi|review jurnal|cjr|review buku|cbr|pembuatan jurnal|jurnal|proposal|parafrase|video animasi|animasi|desain grafis)\b`)
+	stage3SplitSvcQtyRe    = regexp.MustCompile(`(?i)\b(makalah|artikel|ppt|presentasi|review jurnal|cjr|review buku|cbr|pembuatan jurnal|jurnal|proposal|parafrase)\b[^\n]{0,20}\n+\s*(satu|dua|tiga|empat|lima|\d+)\s*(?:ya|aja|saja|dong|kak|buah)?\b`)
 	stage3OneTopicPairRe   = regexp.MustCompile(`(?i)\b(?:satu|1|yg\s+pertama|yang\s+pertama|pertama|satu\s+lagi|yg\s+kedua|yang\s+kedua|kedua)\s+(?:nya\s+|tentang\s+|topik\s+)?([a-zA-Z0-9\s]{3,40}?)(?:[.,\n]|$|\bdan\b|\bsatu\b|\bdua\b)`)
 	stage3PositionalPageRe = regexp.MustCompile(`(?i)\b(?:yang\s+)?(pertama|kedua|ketiga|keempat|kelima)\s+(?:jadi\s+)?(\d+)\s*(?:halaman|hlm|hal)\b`)
 	stage3PriceAskRe       = regexp.MustCompile(`(?i)\b(berapa\s+harga|harganya\s+berapa|totalnya\s+berapa|biayanya\s+berapa|kena\s+berapa|kalau\s+.*berapa)\b`)
@@ -137,25 +137,34 @@ func matchStage3CatalogByKeyword(catalog []stage3CatalogService, kw string) (sta
 	}
 	// Canonical code map next (prevents generic legacy names from shadowing canonical TKT-* services)
 	codeMap := map[string]string{
-		"makalah":        "TKT-MAKALAH",
-		"artikel":        "TKT-ARTIKEL",
-		"ppt":            "TKT-PPT",
-		"presentasi":     "TKT-PPT",
-		"cjr":            "TKT-CJR",
-		"review jurnal":  "TKT-CJR",
-		"cbr":            "TKT-CBR",
-		"review buku":    "TKT-CBR",
-		"parafrase":      "PRF-20",
-		"proposal":       "PROP-FULL-1X",
-		"animasi":        "VID-ANIM-S",
-		"video animasi":  "VID-ANIM-S",
-		"desain grafis":  "DES-GRAFIS",
-		"turnitin":       "CEK-TURNITIN",
+		"makalah":          "TKT-MAKALAH",
+		"artikel":          "TKT-ARTIKEL",
+		"jurnal":           "TKT-JURNAL",
+		"pembuatan jurnal": "TKT-JURNAL",
+		"ppt":              "TKT-PPT",
+		"presentasi":       "TKT-PPT",
+		"cjr":              "TKT-CJR",
+		"review jurnal":    "TKT-CJR",
+		"cbr":              "TKT-CBR",
+		"review buku":      "TKT-CBR",
+		"parafrase":        "PRF-20",
+		"proposal":         "PROP-FULL-1X",
+		"animasi":          "VID-ANIM-S",
+		"video animasi":    "VID-ANIM-S",
+		"desain grafis":    "DES-GRAFIS",
+		"turnitin":         "CEK-TURNITIN",
 	}
 	if code, ok := codeMap[low]; ok {
 		for _, c := range catalog {
 			if strings.EqualFold(c.Code, code) {
 				return c, true
+			}
+		}
+		if code == "TKT-JURNAL" {
+			for _, c := range catalog {
+				if strings.EqualFold(c.Code, "TKT-ARTIKEL") {
+					return c, true
+				}
 			}
 		}
 	}

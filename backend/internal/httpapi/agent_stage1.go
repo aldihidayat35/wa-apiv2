@@ -458,7 +458,43 @@ func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.U
 		}
 	}
 
-	// Generic name/code substring match first (handles brand-specific names like "Artikel Brand B")
+	// Compound phrase priority matches FIRST so "review jurnal" never collides with the shorter "Jurnal" service name.
+	compoundKeywordToCode := [][2]string{
+		{"review jurnal", "TKT-CJR"},
+		{"mereview jurnal", "TKT-CJR"},
+		{"cjr", "TKT-CJR"},
+		{"review buku", "TKT-CBR"},
+		{"mereview buku", "TKT-CBR"},
+		{"cbr", "TKT-CBR"},
+		{"pembuatan jurnal", "TKT-JURNAL"},
+		{"buat jurnal", "TKT-JURNAL"},
+		{"bikin jurnal", "TKT-JURNAL"},
+		{"jurnal ilmiah", "TKT-JURNAL"},
+	}
+	for _, pair := range compoundKeywordToCode {
+		if !strings.Contains(low, pair[0]) {
+			continue
+		}
+		for _, c := range cands {
+			if strings.EqualFold(c.code, pair[1]) {
+				return c.id, c.code, c.name, c.price, c.fc, true
+			}
+		}
+		if pair[1] == "TKT-JURNAL" {
+			for _, c := range cands {
+				if strings.EqualFold(c.code, "TKT-ARTIKEL") {
+					return c.id, c.code, c.name, c.price, c.fc, true
+				}
+			}
+		}
+		for _, c := range cands {
+			if strings.Contains(strings.ToLower(c.name), pair[0]) {
+				return c.id, c.code, c.name, c.price, c.fc, true
+			}
+		}
+	}
+
+	// Generic name/code substring match next (handles brand-specific names like "Artikel Brand B")
 	for _, c := range cands {
 		if strings.Contains(low, strings.ToLower(c.name)) || (len(c.code) >= 3 && strings.Contains(low, strings.ToLower(c.code))) {
 			return c.id, c.code, c.name, c.price, c.fc, true
@@ -467,14 +503,15 @@ func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.U
 
 	// Priority keyword matches for common Akademik terms (by code first, then skill_required/name)
 	keywordToCode := [][2]string{
-		{"artikel", "TKT-ARTIKEL"},
-		{"makalah", "TKT-MAKALAH"},
-		{"presentasi", "TKT-PPT"},
-		{"ppt", "TKT-PPT"},
 		{"review jurnal", "TKT-CJR"},
 		{"cjr", "TKT-CJR"},
 		{"review buku", "TKT-CBR"},
 		{"cbr", "TKT-CBR"},
+		{"jurnal", "TKT-JURNAL"},
+		{"artikel", "TKT-ARTIKEL"},
+		{"makalah", "TKT-MAKALAH"},
+		{"presentasi", "TKT-PPT"},
+		{"ppt", "TKT-PPT"},
 		{"gptzero", "CEK-AI-GPTZERO"},
 		{"cek ai", "CEK-AI-GPTZERO"},
 		{"turnitin", "CEK-TURNITIN"},
@@ -493,6 +530,13 @@ func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.U
 			for _, c := range cands {
 				if strings.EqualFold(c.code, pair[1]) {
 					return c.id, c.code, c.name, c.price, c.fc, true
+				}
+			}
+			if pair[1] == "TKT-JURNAL" {
+				for _, c := range cands {
+					if strings.EqualFold(c.code, "TKT-ARTIKEL") {
+						return c.id, c.code, c.name, c.price, c.fc, true
+					}
 				}
 			}
 			for _, c := range cands {
