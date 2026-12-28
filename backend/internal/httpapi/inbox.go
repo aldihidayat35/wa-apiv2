@@ -9,15 +9,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"net/url"
 	"path"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/projekgowa/app/internal/auth"
+	"github.com/projekgowa/app/internal/gateway"
 	"github.com/projekgowa/app/internal/ws"
 )
 
@@ -176,6 +180,25 @@ func (s *Server) processNativeGowaWebhook(ctx context.Context, event, deviceID s
 		chatJID := mp.ChatID
 		if chatJID == "" {
 			chatJID = mp.From
+		}
+		// Self-healing fallback: when an inbound webhook arrives with empty body and no detected media,
+		// log payload keys (no PII) and check GOWA's message store for captionless document/image metadata.
+		if !mp.IsFromMe && strings.TrimSpace(msgBody) == "" && !hasMedia && mp.ID != "" && chatJID != "" && chatJID != "status@broadcast" && !strings.HasSuffix(chatJID, "@g.us") {
+			slog.Warn("gowa.webhook_empty_inbound_probe", "device_id", deviceID, "message_id", mp.ID, "keys", webhookPayloadTopKeys(rawPayload))
+			if live, ok := s.liveGOWA(); ok {
+				if recType, recFile, recSize, recOK := s.recoverInboundMediaFromGowa(ctx, live, deviceID, chatJID, mp.ID); recOK {
+					mType = recType
+					if recFile != "" {
+						mFilename = recFile
+					}
+					if recSize > 0 {
+						mSize = recSize
+					}
+					hasMedia = true
+					contentType = mType
+					slog.Info("gowa.webhook_media_recovered", "device_id", deviceID, "message_id", mp.ID, "media_type", mType, "filename", mFilename)
+				}
+			}
 		}
 		senderName := mp.SenderDisplayName
 		if senderName == "" {
@@ -365,6 +388,98 @@ func (s *Server) processNativeGowaWebhook(ctx context.Context, event, deviceID s
 // extractGowaWebhookMedia parses GOWA v10.9.0 nested media objects (document, image, video, audio, sticker).
 var gowaMediaPrefixRe = regexp.MustCompile(`^\d+-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}-`)
 
+func webhookPayloadTopKeys(rawPayload json.RawMessage) []string {
+	var m map[string]any
+	if json.Unmarshal(rawPayload, &m) != nil {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func inferMediaTypeFromHints(mediaType, mimeType, filename, mediaPath string) string {
+	mt := strings.ToLower(strings.TrimSpace(mediaType))
+	switch mt {
+	case "image", "document", "video", "audio", "sticker":
+		return mt
+	case "file":
+		return "document"
+	}
+	mm := strings.ToLower(strings.TrimSpace(mimeType))
+	switch {
+	case strings.HasPrefix(mm, "image/"):
+		return "image"
+	case strings.HasPrefix(mm, "video/"):
+		return "video"
+	case strings.HasPrefix(mm, "audio/"):
+		return "audio"
+	}
+	extSource := filename
+	if extSource == "" {
+		extSource = mediaPath
+	}
+	ext := strings.ToLower(path.Ext(strings.SplitN(strings.ReplaceAll(extSource, `\`, "/"), "?", 2)[0]))
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".jfif":
+		return "image"
+	case ".mp4", ".mov", ".mkv", ".avi", ".webm":
+		return "video"
+	case ".mp3", ".ogg", ".opus", ".wav", ".m4a":
+		return "audio"
+	}
+	return "document"
+}
+
+func filenameFromMediaPath(mediaPath string) string {
+	if mediaPath == "" {
+		return ""
+	}
+	cleanPath := strings.SplitN(strings.ReplaceAll(mediaPath, `\`, "/"), "?", 2)[0]
+	base := path.Base(cleanPath)
+	if base != "" && base != "." && base != "/" {
+		return gowaMediaPrefixRe.ReplaceAllString(base, "")
+	}
+	return ""
+}
+
+func (s *Server) recoverInboundMediaFromGowa(ctx context.Context, live *gateway.LiveGOWAGateway, deviceID, chatJID, msgID string) (mediaType, filename string, fileSize int64, found bool) {
+	lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	endpoint := fmt.Sprintf("/chat/%s/messages?limit=5", url.PathEscape(chatJID))
+	code, raw, err := live.ProxyJSON(lctx, http.MethodGet, endpoint, deviceID, nil)
+	if err != nil || code < 200 || code >= 300 {
+		return "", "", 0, false
+	}
+	var parsed struct {
+		Results struct {
+			Data []struct {
+				ID         string `json:"id"`
+				MediaType  string `json:"media_type"`
+				Filename   string `json:"filename"`
+				FileLength int64  `json:"file_length"`
+			} `json:"data"`
+		} `json:"results"`
+	}
+	if json.Unmarshal(raw, &parsed) != nil {
+		return "", "", 0, false
+	}
+	for _, it := range parsed.Results.Data {
+		if it.ID != msgID {
+			continue
+		}
+		if strings.TrimSpace(it.MediaType) == "" && strings.TrimSpace(it.Filename) == "" {
+			return "", "", 0, false
+		}
+		mt := inferMediaTypeFromHints(it.MediaType, "", it.Filename, "")
+		return mt, strings.TrimSpace(it.Filename), it.FileLength, true
+	}
+	return "", "", 0, false
+}
+
 func extractGowaWebhookMedia(rawPayload json.RawMessage) (mediaType, filename, mimeType, caption, mediaPath string, fileSize int64, hasMedia bool) {
 	var m map[string]any
 	if json.Unmarshal(rawPayload, &m) != nil {
@@ -393,16 +508,42 @@ func extractGowaWebhookMedia(rawPayload json.RawMessage) (mediaType, filename, m
 		}
 		return 0
 	}
-	for _, key := range []string{"document", "image", "video", "audio", "sticker"} {
+	for _, key := range []string{"document", "image", "video", "audio", "sticker", "file"} {
 		rawObj, exists := m[key]
 		if !exists || rawObj == nil {
 			continue
 		}
+		normKey := key
+		if normKey == "file" {
+			normKey = "document"
+		}
+		// Shape 1: plain string value (e.g. GOWA captionless webhook: "document": "statics/media/...pdf").
+		if sVal, ok := rawObj.(string); ok {
+			sVal = strings.TrimSpace(sVal)
+			if sVal == "" {
+				continue
+			}
+			mediaType = normKey
+			mediaPath = sVal
+			if strings.HasPrefix(mediaPath, "statics/") {
+				mediaPath = "/" + mediaPath
+			}
+			filename = strOf(m, "filename", "file_name")
+			if filename == "" {
+				filename = filenameFromMediaPath(mediaPath)
+			}
+			mimeType = strOf(m, "mime_type", "mimetype")
+			caption = strOf(m, "caption")
+			fileSize = intOf(m, "file_size", "size", "file_length")
+			hasMedia = true
+			return
+		}
+		// Shape 2: nested object (e.g. "document": {"media_path": "...", "filename": "...", "caption": "..."}).
 		obj, ok := rawObj.(map[string]any)
 		if !ok {
 			continue
 		}
-		mediaType = key
+		mediaType = normKey
 		filename = strOf(obj, "filename", "file_name", "title", "name")
 		mimeType = strOf(obj, "mime_type", "mimetype")
 		caption = strOf(obj, "caption")
@@ -411,15 +552,26 @@ func extractGowaWebhookMedia(rawPayload json.RawMessage) (mediaType, filename, m
 			mediaPath = "/" + mediaPath
 		}
 		if filename == "" && mediaPath != "" {
-			cleanPath := strings.SplitN(strings.ReplaceAll(mediaPath, `\`, "/"), "?", 2)[0]
-			base := path.Base(cleanPath)
-			if base != "" && base != "." && base != "/" {
-				filename = gowaMediaPrefixRe.ReplaceAllString(base, "")
-			}
+			filename = filenameFromMediaPath(mediaPath)
 		}
 		fileSize = intOf(obj, "file_size", "size", "file_length")
 		hasMedia = true
 		return
+	}
+	// Shape 3: top-level flat fields ("media_path", "file_path", "media_type", "filename", "file_length").
+	flatType := strOf(m, "media_type")
+	flatPath := strOf(m, "media_path", "file_path")
+	flatName := strOf(m, "filename", "file_name")
+	flatMIME := strOf(m, "mime_type", "mimetype")
+	flatSize := intOf(m, "file_size", "size", "file_length")
+	if flatType != "" || flatPath != "" || flatName != "" {
+		if strings.HasPrefix(flatPath, "statics/") {
+			flatPath = "/" + flatPath
+		}
+		if flatName == "" {
+			flatName = filenameFromMediaPath(flatPath)
+		}
+		return inferMediaTypeFromHints(flatType, flatMIME, flatName, flatPath), flatName, flatMIME, strOf(m, "caption"), flatPath, flatSize, true
 	}
 	return "", "", "", "", "", 0, false
 }
