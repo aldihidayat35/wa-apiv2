@@ -515,7 +515,12 @@ func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.U
 		name  string
 		skill string
 		price int64
+		rawFC json.RawMessage
 		fc    ServiceFormConfig
+	}
+	resolveMatch := func(c svcCand) (uuid.UUID, string, string, int64, ServiceFormConfig, bool) {
+		resolved := s.resolveServiceFormConfig(ctx, brandID, c.id, c.rawFC)
+		return c.id, c.code, c.name, c.price, resolved, true
 	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, code, name, skill_required, base_price, form_config
@@ -532,6 +537,7 @@ func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.U
 		var c svcCand
 		var rawFC []byte
 		if rows.Scan(&c.id, &c.code, &c.name, &c.skill, &c.price, &rawFC) == nil {
+			c.rawFC = append(json.RawMessage(nil), rawFC...)
 			if len(rawFC) > 0 {
 				_ = json.Unmarshal(rawFC, &c.fc)
 			}
@@ -544,12 +550,12 @@ func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.U
 		targetCode := resolveReferenceSearchTargetCode(low)
 		for _, c := range cands {
 			if strings.EqualFold(c.code, targetCode) {
-				return c.id, c.code, c.name, c.price, c.fc, true
+				return resolveMatch(c)
 			}
 		}
 		for _, c := range cands {
 			if strings.EqualFold(c.code, "TKT-REF-S") || strings.EqualFold(c.code, "TKT-REF-L") {
-				return c.id, c.code, c.name, c.price, c.fc, true
+				return resolveMatch(c)
 			}
 		}
 	}
@@ -594,7 +600,7 @@ func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.U
 		}
 		for _, c := range cands {
 			if strings.EqualFold(c.code, targetCode) {
-				return c.id, c.code, c.name, c.price, c.fc, true
+				return resolveMatch(c)
 			}
 		}
 	}
@@ -604,19 +610,19 @@ func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.U
 		}
 		for _, c := range cands {
 			if strings.EqualFold(c.code, pair[1]) {
-				return c.id, c.code, c.name, c.price, c.fc, true
+				return resolveMatch(c)
 			}
 		}
 		if pair[1] == "TKT-JURNAL" {
 			for _, c := range cands {
 				if strings.EqualFold(c.code, "TKT-ARTIKEL") {
-					return c.id, c.code, c.name, c.price, c.fc, true
+					return resolveMatch(c)
 				}
 			}
 		}
 		for _, c := range cands {
 			if strings.Contains(strings.ToLower(c.name), pair[0]) {
-				return c.id, c.code, c.name, c.price, c.fc, true
+				return resolveMatch(c)
 			}
 		}
 	}
@@ -624,7 +630,7 @@ func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.U
 	// Generic name/code substring match next (handles brand-specific names like "Artikel Brand B")
 	for _, c := range cands {
 		if strings.Contains(low, strings.ToLower(c.name)) || (len(c.code) >= 3 && strings.Contains(low, strings.ToLower(c.code))) {
-			return c.id, c.code, c.name, c.price, c.fc, true
+			return resolveMatch(c)
 		}
 	}
 
@@ -657,19 +663,19 @@ func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.U
 		if strings.Contains(low, pair[0]) {
 			for _, c := range cands {
 				if strings.EqualFold(c.code, pair[1]) {
-					return c.id, c.code, c.name, c.price, c.fc, true
+					return resolveMatch(c)
 				}
 			}
 			if pair[1] == "TKT-JURNAL" {
 				for _, c := range cands {
 					if strings.EqualFold(c.code, "TKT-ARTIKEL") {
-						return c.id, c.code, c.name, c.price, c.fc, true
+						return resolveMatch(c)
 					}
 				}
 			}
 			for _, c := range cands {
 				if strings.Contains(strings.ToLower(c.name), pair[0]) || strings.Contains(strings.ToLower(c.skill), strings.ReplaceAll(pair[0], " ", "_")) {
-					return c.id, c.code, c.name, c.price, c.fc, true
+					return resolveMatch(c)
 				}
 			}
 		}
@@ -1485,6 +1491,10 @@ func (s *Server) sendOutboundStageText(ctx context.Context, brandID uuid.UUID, c
 // sendOutboundStageForm sends the exact service order form template directly (never rewritten by LLM!),
 // attaching the template's banner image when configured in template_media/.
 func (s *Server) sendOutboundStageForm(ctx context.Context, brandID, convID uuid.UUID, deviceID, waJID string, fc ServiceFormConfig, autoSend bool) (string, string, error) {
+	if strings.TrimSpace(fc.TemplateCode) != "" && (strings.TrimSpace(fc.FormText) == "" || strings.TrimSpace(fc.MediaStorageKey) == "") {
+		rawFC, _ := json.Marshal(fc)
+		fc = s.resolveServiceFormConfig(ctx, brandID, uuid.Nil, rawFC)
+	}
 	caption := "Siap, Kak 😊 Silakan isi form pemesanan berikut ya:\n\n" + strings.TrimSpace(fc.FormText)
 	if !autoSend {
 		return "", caption, nil
@@ -1492,12 +1502,18 @@ func (s *Server) sendOutboundStageForm(ctx context.Context, brandID, convID uuid
 	if strings.TrimSpace(fc.MediaStorageKey) != "" {
 		if live, ok := s.liveGOWA(); ok {
 			mediaPath := filepath.Join(s.templateMediaDir(), filepath.Base(fc.MediaStorageKey))
-			if rawBytes, rerr := os.ReadFile(mediaPath); rerr == nil && len(rawBytes) > 0 {
+			rawBytes, rerr := os.ReadFile(mediaPath)
+			if rerr != nil || len(rawBytes) == 0 {
+				slog.Warn("template form image missing or unreadable, falling back to text", "template_code", fc.TemplateCode, "path", mediaPath, "err", rerr)
+			} else {
 				fname := strings.TrimSpace(fc.MediaFilename)
 				if fname == "" {
 					fname = filepath.Base(fc.MediaStorageKey)
 				}
-				if sendBytes, sendName, sendMIME, cerr := ensureGowaSendableImage(ctx, rawBytes, fname); cerr == nil {
+				sendBytes, sendName, sendMIME, cerr := ensureGowaSendableImage(ctx, rawBytes, fname)
+				if cerr != nil {
+					slog.Warn("template form image conversion failed, falling back to text", "template_code", fc.TemplateCode, "filename", fname, "err", cerr)
+				} else {
 					var buf bytes.Buffer
 					mw := multipart.NewWriter(&buf)
 					_ = mw.WriteField("phone", waJID)
@@ -1545,7 +1561,7 @@ func (s *Server) sendOutboundStageForm(ctx context.Context, brandID, convID uuid
 								}}, "owner")
 								return gwMsgID, caption, nil
 							}
-							slog.Warn("template form image send failed, falling back to text", "code", code, "err", err)
+							slog.Warn("template form image send failed, falling back to text", "template_code", fc.TemplateCode, "code", code, "err", err)
 						}
 					}
 				}

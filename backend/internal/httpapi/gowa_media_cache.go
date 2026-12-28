@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"golang.org/x/image/webp"
 )
 
 const (
@@ -272,10 +273,19 @@ func ensureGowaSendableImage(ctx context.Context, raw []byte, filename string) (
 
 	var pngBytes []byte
 	if isWebPMagic(raw) {
-		if dwebp := findDWebP(); dwebp != "" {
-			if err := exec.CommandContext(cctx, dwebp, "-quiet", inPath, "-o", outPath).Run(); err == nil {
-				if out, rerr := os.ReadFile(outPath); rerr == nil && strings.HasPrefix(http.DetectContentType(out), "image/png") {
-					pngBytes = out
+		// Decode WebP in pure Go first so VPS environments without dwebp/ffmpeg still send banner images cleanly.
+		if decoded, werr := webp.Decode(bytes.NewReader(raw)); werr == nil {
+			var pbuf bytes.Buffer
+			if perr := png.Encode(&pbuf, decoded); perr == nil && pbuf.Len() > 0 {
+				pngBytes = pbuf.Bytes()
+			}
+		}
+		if len(pngBytes) == 0 {
+			if dwebp := findDWebP(); dwebp != "" {
+				if err := exec.CommandContext(cctx, dwebp, "-quiet", inPath, "-o", outPath).Run(); err == nil {
+					if out, rerr := os.ReadFile(outPath); rerr == nil && strings.HasPrefix(http.DetectContentType(out), "image/png") {
+						pngBytes = out
+					}
 				}
 			}
 		}

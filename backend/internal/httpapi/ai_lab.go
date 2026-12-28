@@ -9,6 +9,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -255,6 +256,8 @@ type aiLabTurn struct {
 	QRISImageURL    string                   `json:"qris_image_url,omitempty"`
 	QRISAmount      int64                    `json:"qris_amount,omitempty"`
 	QRISInvoiceCode string                   `json:"qris_invoice_code,omitempty"`
+	FormImageURL    string                   `json:"form_image_url,omitempty"`
+	TemplateCode    string                   `json:"template_code,omitempty"`
 	ImageGate       *simImageGateReport      `json:"image_gate,omitempty"`
 	OwnerPreview    string                   `json:"owner_preview,omitempty"`
 	Meta            *aiLabTurnMeta           `json:"meta,omitempty"`
@@ -949,6 +952,37 @@ func (s *Server) sandboxMakeQRISPreview(ctx context.Context, brandID uuid.UUID, 
 	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
 }
 
+func (s *Server) resolveSandboxFormTemplate(ctx context.Context, brandID uuid.UUID, svcIDStr string, fc ServiceFormConfig) (ServiceFormConfig, string) {
+	var svcID uuid.UUID
+	if strings.TrimSpace(svcIDStr) != "" {
+		svcID, _ = uuid.Parse(strings.TrimSpace(svcIDStr))
+	}
+	rawFC, _ := json.Marshal(fc)
+	resolved := s.resolveServiceFormConfig(ctx, brandID, svcID, rawFC)
+	imgURL := ""
+	if key := strings.TrimSpace(resolved.MediaStorageKey); key != "" {
+		mediaPath := filepath.Join(s.templateMediaDir(), filepath.Base(key))
+		if rawBytes, err := os.ReadFile(mediaPath); err == nil && len(rawBytes) > 0 {
+			mime := "image/webp"
+			ext := strings.ToLower(filepath.Ext(key))
+			switch ext {
+			case ".png":
+				mime = "image/png"
+			case ".jpg", ".jpeg":
+				mime = "image/jpeg"
+			case ".gif":
+				mime = "image/gif"
+			default:
+				if det := strings.ToLower(strings.TrimSpace(strings.Split(http.DetectContentType(rawBytes), ";")[0])); strings.HasPrefix(det, "image/") {
+					mime = det
+				}
+			}
+			imgURL = "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(rawBytes)
+		}
+	}
+	return resolved, imgURL
+}
+
 func (s *Server) handleSendAILabMessage(w http.ResponseWriter, r *http.Request) {
 	sessionID, err := uuid.Parse(chi.URLParam(r, "sessionId"))
 	if err != nil {
@@ -1061,6 +1095,8 @@ func (s *Server) handleSendAILabMessage(w http.ResponseWriter, r *http.Request) 
 	qrisURL := ""
 	var qrisAmt int64
 	qrisInvCode := ""
+	formImageURL := ""
+	formTplCode := ""
 	ownerPreview := ""
 	hasAtt := len(files) > 0
 	attName := ""
@@ -1138,7 +1174,11 @@ func (s *Server) handleSendAILabMessage(w http.ResponseWriter, r *http.Request) 
 			if st.ServiceCode != "" && (isOrderIntent(msgText) || isShortAffirmative(msgText)) {
 				zoneAfter = ZoneMenungguForm
 				zoneReason = "Klien berminat order → kirim template form pemesanan"
-				formBody := strings.TrimSpace(st.FormConfig.FormText)
+				resolvedFC, tplImg := s.resolveSandboxFormTemplate(ctx, brandID, st.ServiceID, st.FormConfig)
+				st.FormConfig = resolvedFC
+				formImageURL = tplImg
+				formTplCode = strings.TrimSpace(resolvedFC.TemplateCode)
+				formBody := strings.TrimSpace(resolvedFC.FormText)
 				if formBody == "" {
 					formBody = "1. Topik/Judul:\n2. Deadline:\n3. Detail/Instruksi:"
 				}
@@ -1176,14 +1216,36 @@ func (s *Server) handleSendAILabMessage(w http.ResponseWriter, r *http.Request) 
 			}
 
 		case ZoneMenungguForm:
-			merged, _ := parseFormSubmission(msgText, st.FormData, st.FormConfig, hasAtt, attName)
+			merged, parsedAny := parseFormSubmission(msgText, st.FormData, st.FormConfig, hasAtt, attName)
 			st.FormData = merged
 			st.MissingFields = validateRequiredFields(st.FormData, st.FormConfig)
 			if len(st.MissingFields) > 0 {
 				zoneAfter = ZoneMenungguForm
 				zoneReason = fmt.Sprintf("Masih kurang %d field wajib form", len(st.MissingFields))
-				replyText = formatMissingFieldsPrompt(st.FormData, st.MissingFields, st.FormConfig)
-				meta = &aiLabTurnMeta{Intent: "form_missing", ModelID: "sandbox-engine"}
+				fallback := formatMissingFieldsPrompt(st.FormData, st.MissingFields, st.FormConfig)
+				if isSimpleGreetingOrPing(msgText) {
+					replyText, meta, _ = s.sandboxGenerateReply(ctx, brandID, agentID, agent, custName, custJID, msgText, &st, aiCtxs, map[string]any{
+						"stage":             ZoneMenungguForm,
+						"action":            "flexible_greeting_checkin",
+						"service_name":      st.ServiceName,
+						"missing_fields":    st.MissingFields,
+						"forbid_dp_or_qris": true,
+						"instruction":       "Klien hanya menyapa/memanggil ('kak', 'halo kak'). Balas hangat & santai, tanyakan ada yang bingung saat isi formnya. Jangan langsung menodong daftar field.",
+					}, "Halo Kak! Ada yang bingung soal pengisian formnya? Silakan ditanyakan saja ya.")
+				} else if !parsedAny && strings.Contains(msgText, "?") {
+					replyText, meta, _ = s.sandboxGenerateReply(ctx, brandID, agentID, agent, custName, custJID, msgText, &st, aiCtxs, map[string]any{
+						"stage":             ZoneMenungguForm,
+						"action":            "answer_form_question",
+						"service_name":      st.ServiceName,
+						"form_template":     st.FormConfig.FormText,
+						"missing_fields":    st.MissingFields,
+						"forbid_dp_or_qris": true,
+						"instruction":       "Jawab pertanyaan klien seputar form pemesanan secara ramah & jelas sesuai form_template (boleh sebutkan field opsional kalau relevan). Jangan tawarkan DP dulu.",
+					}, fallback)
+				} else {
+					replyText = fallback
+					meta = &aiLabTurnMeta{Intent: "form_missing", ModelID: "sandbox-engine"}
+				}
 				break
 			}
 			st.SummaryVersion++
@@ -1437,6 +1499,8 @@ func (s *Server) handleSendAILabMessage(w http.ResponseWriter, r *http.Request) 
 		QRISImageURL:    qrisURL,
 		QRISAmount:      qrisAmt,
 		QRISInvoiceCode: qrisInvCode,
+		FormImageURL:    formImageURL,
+		TemplateCode:    formTplCode,
 		ImageGate:       ptrIfActiveGate(imgGate),
 		OwnerPreview:    ownerPreview,
 		Meta:            meta,

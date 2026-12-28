@@ -55,6 +55,25 @@ func TestAILabSandboxFullLifecycleAndSmartImageGateAndLiveTrace(t *testing.T) {
 		createdAgent = true
 	}
 
+	// Seed real template MAKALAH with banner image file on disk to verify template hydration & image preview.
+	tplDir := srv.templateMediaDir()
+	_ = os.MkdirAll(tplDir, 0o755)
+	tplMediaKey := "test-makalah-banner.png"
+	tplMediaPath := filepath.Join(tplDir, tplMediaKey)
+	_ = os.WriteFile(tplMediaPath, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d}, 0o600)
+	tplID := uuid.New()
+	createdTpl := false
+	if pool.QueryRow(ctx, `SELECT id FROM templates WHERE brand_id=$1 AND UPPER(code)='MAKALAH' LIMIT 1`, brandID).Scan(&tplID) != nil {
+		_, _ = pool.Exec(ctx, `
+			INSERT INTO templates (id, brand_id, code, title, category, body, media_storage_key, media_filename, is_active)
+			VALUES ($1,$2,'MAKALAH','Makalah','form','FORMAT ORDER MAKALAH
+1. Judul Makalah:
+2. Mata Kuliah:
+3. Deadline:',$3,'makalah-banner.png',TRUE)
+		`, tplID, brandID, tplMediaKey)
+		createdTpl = true
+	}
+
 	var createdSvcs []uuid.UUID
 	ensureSvc := func(code, name, cat string, price int64, fixed bool) {
 		var id uuid.UUID
@@ -62,10 +81,14 @@ func TestAILabSandboxFullLifecycleAndSmartImageGateAndLiveTrace(t *testing.T) {
 			return
 		}
 		id = uuid.New()
+		fcJSON := `{"required_fields":[{"key":"judul","label":"Judul","aliases":["judul","topik"],"required":true},{"key":"deadline","label":"Deadline","aliases":["deadline"],"required":true}]}`
+		if code == "TKT-MAKALAH" {
+			fcJSON = `{"template_code":"MAKALAH","required_fields":[{"key":"judul","label":"Judul","aliases":["judul","topik"],"required":true},{"key":"deadline","label":"Deadline","aliases":["deadline"],"required":true}]}`
+		}
 		_, err := pool.Exec(ctx, `
 			INSERT INTO services (id, brand_id, code, name, category, skill_required, unit, base_price, duration_days, revision_limit, is_fixed_price, is_active, form_config)
-			VALUES ($1,$2,$3,$4,$5,'test','paket',$6,2,1,$7,TRUE,'{"required_fields":[{"key":"judul","label":"Judul","aliases":["judul","topik"],"required":true},{"key":"deadline","label":"Deadline","aliases":["deadline"],"required":true}]}'::jsonb)
-		`, id, brandID, code, name, cat, price, fixed)
+			VALUES ($1,$2,$3,$4,$5,'test','paket',$6,2,1,$7,TRUE,$8::jsonb)
+		`, id, brandID, code, name, cat, price, fixed, fcJSON)
 		if err != nil {
 			t.Fatalf("ensure svc %s: %v", code, err)
 		}
@@ -82,6 +105,10 @@ func TestAILabSandboxFullLifecycleAndSmartImageGateAndLiveTrace(t *testing.T) {
 		for _, id := range createdSvcs {
 			_, _ = pool.Exec(ctx, `DELETE FROM services WHERE id=$1`, id)
 		}
+		if createdTpl {
+			_, _ = pool.Exec(ctx, `DELETE FROM templates WHERE id=$1`, tplID)
+		}
+		_ = os.Remove(tplMediaPath)
 		if createdAgent {
 			_, _ = pool.Exec(ctx, `DELETE FROM ai_agents WHERE id=$1`, agentID)
 		}
@@ -163,12 +190,34 @@ func TestAILabSandboxFullLifecycleAndSmartImageGateAndLiveTrace(t *testing.T) {
 	sid := cRes["id"].(string)
 	createdSessIDs = append(createdSessIDs, uuid.MustParse(sid))
 
-	// Turn 1: Order makalah -> MENUNGGU_FORM
+	// Turn 1: Order makalah -> MENUNGGU_FORM with EXACT template MAKALAH body & banner image!
 	code, m1 := callJSON(srv.handleSendAILabMessage, http.MethodPost, "/x", map[string]any{
 		"message_text": "Halo kak, saya mau order makalah dong",
 	}, map[string]string{"sessionId": sid})
 	if code != http.StatusOK || m1["current_zone"] != ZoneMenungguForm {
 		t.Fatalf("expected MENUNGGU_FORM, got %d %+v", code, m1["current_zone"])
+	}
+	if createdTpl {
+		st1 := m1["state"].(map[string]any)
+		turns1 := st1["turns"].([]any)
+		a1 := turns1[len(turns1)-1].(map[string]any)
+		if !strings.Contains(fmt.Sprint(a1["content"]), "FORMAT ORDER MAKALAH") || fmt.Sprint(a1["template_code"]) != "MAKALAH" || !strings.HasPrefix(fmt.Sprint(a1["form_image_url"]), "data:image/png;base64,") {
+			t.Fatalf("expected real MAKALAH template body & image preview, got tpl=%v img=%v content=%q", a1["template_code"], a1["form_image_url"], a1["content"])
+		}
+	}
+
+	// Turn 1b: Greeting/ping in MENUNGGU_FORM must NOT repeat missing-fields dump!
+	code, m1b := callJSON(srv.handleSendAILabMessage, http.MethodPost, "/x", map[string]any{
+		"message_text": "kak",
+	}, map[string]string{"sessionId": sid})
+	if code != http.StatusOK || m1b["current_zone"] != ZoneMenungguForm {
+		t.Fatalf("expected stay in MENUNGGU_FORM on ping, got %d %+v", code, m1b["current_zone"])
+	}
+	st1b := m1b["state"].(map[string]any)
+	turns1b := st1b["turns"].([]any)
+	a1bMeta := turns1b[len(turns1b)-1].(map[string]any)["meta"].(map[string]any)
+	if a1bMeta["intent"] == "form_missing" {
+		t.Fatalf("expected conversational reply on 'kak' in MENUNGGU_FORM, not rigid form_missing")
 	}
 
 	// Turn 2: Submit multiline form -> GALI_KEBUTUHAN

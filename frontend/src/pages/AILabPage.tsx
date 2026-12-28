@@ -55,6 +55,8 @@ interface AILabTurn {
   qris_image_url?: string;
   qris_amount?: number;
   qris_invoice_code?: string;
+  form_image_url?: string;
+  template_code?: string;
   image_gate?: SimImageGateReport | null;
   owner_preview?: string;
   meta?: {
@@ -609,6 +611,16 @@ export function AILabPage() {
                                 </div>
                               </div>
                             ))}
+                          </div>
+                        )}
+                        {t.form_image_url && (
+                          <div className="mb-2 overflow-hidden rounded-[10px] border-2 border-ink bg-paper p-1.5 text-center">
+                            <img src={t.form_image_url} alt={`Template ${t.template_code || 'Form Order'}`} className="mx-auto max-h-56 w-full rounded object-cover" />
+                            {t.template_code && (
+                              <div className="mt-1 inline-block rounded border border-ink bg-lemon px-1.5 py-0.5 text-[9px] font-black uppercase">
+                                Template: {t.template_code}
+                              </div>
+                            )}
                           </div>
                         )}
                         {t.content && <div className="whitespace-pre-wrap">{t.content}</div>}
