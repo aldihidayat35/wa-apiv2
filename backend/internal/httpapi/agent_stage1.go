@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -422,6 +423,39 @@ func isNonOrderConfusionOrComplaint(msg string) bool {
 	return false
 }
 
+// isUpfrontFullPaymentService returns true for checking services (Turnitin, iThenticate, GPTZero)
+// that MUST be paid 100% upfront without DP per SOP Jasa 02–03.
+func isUpfrontFullPaymentService(serviceCode, serviceName string) bool {
+	code := strings.ToUpper(strings.TrimSpace(serviceCode))
+	name := strings.ToLower(strings.TrimSpace(serviceName))
+	if strings.Contains(name, "parafrase") || strings.HasPrefix(code, "PRF-") {
+		return false
+	}
+	if strings.HasPrefix(code, "CEK-") {
+		return true
+	}
+	if strings.HasPrefix(name, "cek ") || strings.Contains(name, "ithenticate") || strings.Contains(name, "gptzero") {
+		return true
+	}
+	return false
+}
+
+// computeVideoAnimationPrice calculates exact proportional pricing per second without 10s rounding.
+// < 180s (< 3 min): Rp60.000/min. >= 180s (>= 3 min): Rp50.000/min for the entire duration.
+func computeVideoAnimationPrice(seconds int) (price int64, ratePerMin int64) {
+	if seconds <= 0 {
+		return 0, 0
+	}
+	ratePerMin = 60000
+	if seconds >= 180 {
+		ratePerMin = 50000
+	}
+	price = int64(math.Round(float64(seconds) * float64(ratePerMin) / 60.0))
+	return price, ratePerMin
+}
+
+var parafrasePagesRe = regexp.MustCompile(`(?i)\b(\d{2,4})\s*(?:halaman|hlm|hal)\b`)
+
 func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.UUID, msg string) (uuid.UUID, string, string, int64, ServiceFormConfig, bool) {
 	cleaned := stripNegatedServiceMentions(msg)
 	if cleaned == "" {
@@ -460,6 +494,8 @@ func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.U
 
 	// Compound phrase priority matches FIRST so "review jurnal" never collides with the shorter "Jurnal" service name.
 	compoundKeywordToCode := [][2]string{
+		{"cek ithenticate", "CEK-ITHENTICATE"},
+		{"ithenticate", "CEK-ITHENTICATE"},
 		{"review jurnal", "TKT-CJR"},
 		{"mereview jurnal", "TKT-CJR"},
 		{"cjr", "TKT-CJR"},
@@ -470,6 +506,35 @@ func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.U
 		{"buat jurnal", "TKT-JURNAL"},
 		{"bikin jurnal", "TKT-JURNAL"},
 		{"jurnal ilmiah", "TKT-JURNAL"},
+	}
+	if strings.Contains(low, "parafrase") {
+		pageCount := 0
+		for _, m := range parafrasePagesRe.FindAllStringSubmatch(low, -1) {
+			if n, err := strconv.Atoi(m[1]); err == nil && n > pageCount {
+				pageCount = n
+			}
+		}
+		is200Plus := pageCount >= 200 || strings.Contains(low, ">=200") || strings.Contains(low, "≥200") || strings.Contains(low, "di atas 200") || strings.Contains(low, "mulai 200")
+		var targetCode string
+		switch {
+		case is200Plus && (strings.Contains(low, "10%") || strings.Contains(low, "10 persen") || strings.Contains(low, "di bawah 10")):
+			targetCode = "PRF-200P-10"
+		case is200Plus && (strings.Contains(low, "15%") || strings.Contains(low, "15 persen") || strings.Contains(low, "di bawah 15")):
+			targetCode = "PRF-200P-15"
+		case is200Plus:
+			targetCode = "PRF-200P"
+		case strings.Contains(low, "10%") || strings.Contains(low, "10 persen") || strings.Contains(low, "di bawah 10"):
+			targetCode = "PRF-10"
+		case strings.Contains(low, "15%") || strings.Contains(low, "15 persen") || strings.Contains(low, "di bawah 15"):
+			targetCode = "PRF-15"
+		default:
+			targetCode = "PRF-20"
+		}
+		for _, c := range cands {
+			if strings.EqualFold(c.code, targetCode) {
+				return c.id, c.code, c.name, c.price, c.fc, true
+			}
+		}
 	}
 	for _, pair := range compoundKeywordToCode {
 		if !strings.Contains(low, pair[0]) {
@@ -514,6 +579,7 @@ func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.U
 		{"ppt", "TKT-PPT"},
 		{"gptzero", "CEK-AI-GPTZERO"},
 		{"cek ai", "CEK-AI-GPTZERO"},
+		{"ithenticate", "CEK-ITHENTICATE"},
 		{"turnitin", "CEK-TURNITIN"},
 		{"parafrase", "PRF-20"},
 		{"video animasi", "VID-ANIM-S"},
@@ -1285,6 +1351,9 @@ func (s *Server) sendOutboundStageQRIS(ctx context.Context, convID uuid.UUID, de
 		return "", err
 	}
 	caption := fmt.Sprintf("Ini QRIS untuk DP %s, Kak. Kalau sudah bayar, kabari kami, ya.", formatRupiahID(amount))
+	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(invCode)), "INV-FULL-") {
+		caption = fmt.Sprintf("Ini QRIS untuk pembayaran lunas %s ya Kak. Kalau sudah bayar, kabari kami ya.", formatRupiahID(amount))
+	}
 	filename := fmt.Sprintf("QRIS-%s.png", invCode)
 	dev := strings.TrimSpace(deviceID)
 	var gwMsgID string
@@ -1367,6 +1436,8 @@ func (s *Server) sendOwnerDPVerificationAlert(ctx context.Context, brandID, orde
 	payLabel := "DP"
 	if invType == "settlement" || invType == "addon" || strings.HasPrefix(strings.ToUpper(invCode), "INV-SET") || strings.HasPrefix(strings.ToUpper(invCode), "INV-REV") {
 		payLabel = "Pelunasan"
+	} else if invType == "full" || strings.HasPrefix(strings.ToUpper(invCode), "INV-FULL-") {
+		payLabel = "Pembayaran Lunas (Awal)"
 	}
 	gcfg := s.loadGlobalSettings(ctx)
 	ownerPhone := normalizeOwnerWAPhone(gcfg.OwnerWANumber)
@@ -1731,6 +1802,13 @@ func (s *Server) tryHandleOwnerDPVerificationReply(ctx context.Context, p waHook
 	`, orderID)
 
 	confirmText := "Oke, Kak. Pembayaran DP-nya sudah berhasil. Pesanannya kami proses, ya."
+	ownerConfirmMsg := fmt.Sprintf("✅ DP %s diverifikasi & pesanan diproses.", orderCode)
+	wsPayStatus := "dp_paid"
+	if invType == "full" {
+		confirmText = "Oke Kak, pembayarannya sudah terkonfirmasi ya. Pengecekannya langsung kami proses sesuai antrean."
+		ownerConfirmMsg = fmt.Sprintf("✅ Pembayaran lunas awal %s diverifikasi & pesanan diproses.", orderCode)
+		wsPayStatus = "paid_full"
+	}
 	clientMsgID, sendErr := s.sendOutboundStageText(ctx, brandID, convID, sendDev, waJID, confirmText, "ai")
 	if sendErr == nil && clientMsgID != "" {
 		_, _ = s.pool.Exec(ctx, `
@@ -1741,11 +1819,11 @@ func (s *Server) tryHandleOwnerDPVerificationReply(ctx context.Context, p waHook
 		d := s.resolveLiveSendDevice(ctx, live, sendDev)
 		_, _, _ = live.ProxyJSON(ctx, http.MethodPost, "/send/message", d, map[string]any{
 			"phone":   ownerPhone + "@s.whatsapp.net",
-			"message": fmt.Sprintf("✅ DP %s diverifikasi & pesanan diproses.", orderCode),
+			"message": ownerConfirmMsg,
 		})
 	}
 	s.hub.BroadcastToRoles(ws.Event{Type: "order.updated", Payload: map[string]any{
-		"order_id": orderID, "brand_id": brandID, "agent_stage": StageDiproses, "status": "active", "payment_status": "dp_paid",
+		"order_id": orderID, "brand_id": brandID, "agent_stage": StageDiproses, "status": "active", "payment_status": wsPayStatus,
 	}}, "owner")
 
 	return true, map[string]any{
@@ -1836,6 +1914,9 @@ func (s *Server) runStage1Turn(
 	var (
 		orderID        uuid.UUID
 		svcID          *uuid.UUID
+		svcCode        string
+		svcNameLookup  string
+		dpPercent      int
 		orderCode      string
 		orderTitle     string
 		orderStage     string
@@ -1854,18 +1935,21 @@ func (s *Server) runStage1Turn(
 		dpQRISSentAt   *time.Time
 	)
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, service_id, order_code, title, agent_stage, net_amount,
-		       form_data, missing_fields, open_questions, brief_notes,
-		       last_question_type, last_question_key, summary_text, summary_version,
-		       client_confirmed_summary_version, dp_offered_amount, dp_offered_at, dp_qris_sent_at
-		FROM orders
-		WHERE brand_id = $1 AND conversation_id = $2
-		  AND status NOT IN ('cancelled', 'closed')
-		  AND agent_stage IS NOT NULL AND agent_stage <> $3
-		ORDER BY updated_at DESC
+		SELECT o.id, o.service_id, COALESCE(sv.code, ''), COALESCE(sv.name, ''), o.dp_percent,
+		       o.order_code, o.title, o.agent_stage, o.net_amount,
+		       o.form_data, o.missing_fields, o.open_questions, o.brief_notes,
+		       o.last_question_type, o.last_question_key, o.summary_text, o.summary_version,
+		       o.client_confirmed_summary_version, o.dp_offered_amount, o.dp_offered_at, o.dp_qris_sent_at
+		FROM orders o
+		LEFT JOIN services sv ON sv.id = o.service_id
+		WHERE o.brand_id = $1 AND o.conversation_id = $2
+		  AND o.status NOT IN ('cancelled', 'closed')
+		  AND o.agent_stage IS NOT NULL AND o.agent_stage <> $3
+		ORDER BY o.updated_at DESC
 		LIMIT 1
 	`, brandID, convID, StageDiproses).Scan(
-		&orderID, &svcID, &orderCode, &orderTitle, &orderStage, &netAmt,
+		&orderID, &svcID, &svcCode, &svcNameLookup, &dpPercent,
+		&orderCode, &orderTitle, &orderStage, &netAmt,
 		&rawFormData, &rawMissing, &rawOpenQs, &rawNotes,
 		&lastQType, &lastQKey, &summaryText, &summaryVer,
 		&confirmedVer, &dpOfferedAmt, &dpOfferedAt, &dpQRISSentAt,
@@ -2546,17 +2630,23 @@ func (s *Server) runStage1Turn(
 			res.ReplyText = reply
 			return res, nil
 		}
+		fullUpfront := dpPercent == 100 || isUpfrontFullPaymentService(svcCode, svcNameLookup)
 		if strings.Contains(trimmed, "?") && !isPaymentDestinationRequest(trimmed) {
 			dpLabel := "sesuai nominal yang disepakati"
 			if dpOfferedAmt != nil && *dpOfferedAmt > 0 {
 				dpLabel = formatRupiahID(*dpOfferedAmt)
 			}
 			fallback := fmt.Sprintf("Benar, Kak. Untuk pesanan ini DP-nya %s, dan sisanya dibayar setelah tugasnya selesai. Kalau oke, kami kirimkan QRIS-nya ya, Kak?", dpLabel)
+			instr := "Jawab pertanyaan klien terkait DP dengan exact_dp_amount_str dan jelaskan sisa dibayar setelah selesai. Jangan kirim QRIS dulu."
+			if fullUpfront {
+				fallback = fmt.Sprintf("Benar Kak, khusus layanan pengecekan wajib lunas di awal ya sebesar %s (tanpa DP). Kalau oke, langsung kami kirim QRIS-nya ya Kak.", dpLabel)
+				instr = "Jawab pertanyaan klien bahwa jasa pengecekan wajib lunas di awal sebesar exact_dp_amount_str (tanpa DP). Jangan kirim QRIS dulu."
+			}
 			reply := s1Reply(map[string]any{
 				"stage":               StageMenungguSetujuDP,
 				"action":              "answer_dp_question",
 				"exact_dp_amount_str": dpLabel,
-				"instruction":         "Jawab pertanyaan klien terkait DP dengan exact_dp_amount_str dan jelaskan sisa dibayar setelah selesai. Jangan kirim QRIS dulu.",
+				"instruction":         instr,
 			}, fallback)
 			if autoSend {
 				_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
@@ -2568,6 +2658,9 @@ func (s *Server) runStage1Turn(
 		}
 		if !isDPApprovalAnswer(trimmed) {
 			reply := "Oke, Kak. Kalau nominal DP-nya sudah cocok, kabari kami ya biar langsung kami kirimkan QRIS-nya."
+			if fullUpfront {
+				reply = "Oke Kak, kalau nominal pelunasan awalnya sudah cocok, kabari kami ya biar langsung kami kirim QRIS-nya."
+			}
 			if autoSend {
 				_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
 			}
@@ -2577,7 +2670,7 @@ func (s *Server) runStage1Turn(
 			return res, nil
 		}
 
-		// Client APPROVED DP -> lock order atomically, create/reuse DP invoice, verify nominal, send Dynamic QRIS once!
+		// Client APPROVED DP / full upfront -> lock order atomically, create/reuse invoice, send Dynamic QRIS once!
 		tx, terr := s.pool.Begin(ctx)
 		if terr != nil {
 			return res, terr
@@ -2599,21 +2692,27 @@ func (s *Server) runStage1Turn(
 			return res, nil
 		}
 		dpAmt := *lockedDPAmt
+		invType := "dp"
+		invPrefix := "INV-DP"
+		if fullUpfront {
+			invType = "full"
+			invPrefix = "INV-FULL"
+		}
 		var invID uuid.UUID
 		var invCode string
 		if ierr := tx.QueryRow(ctx, `
 			SELECT id, invoice_code FROM invoices
-			WHERE order_id = $1 AND invoice_type = 'dp' AND amount = $2 AND status IN ('created','pending')
+			WHERE order_id = $1 AND invoice_type = $2 AND amount = $3 AND status IN ('created','pending')
 			LIMIT 1
-		`, orderID, dpAmt).Scan(&invID, &invCode); ierr != nil {
+		`, orderID, invType, dpAmt).Scan(&invID, &invCode); ierr != nil {
 			invID = uuid.New()
-			invCode = fmt.Sprintf("INV-DP-%s", strings.ToUpper(invID.String()[:6]))
+			invCode = fmt.Sprintf("%s-%s", invPrefix, strings.ToUpper(invID.String()[:6]))
 			payURL := fmt.Sprintf("http://127.0.0.1:%d/pay-sim/%s", s.cfg.Port, invCode)
 			exp := time.Now().UTC().Add(24 * time.Hour)
 			if _, perr := tx.Exec(ctx, `
 				INSERT INTO invoices (id, brand_id, order_id, invoice_code, invoice_type, amount, currency, status, provider, payment_url, expires_at)
-				VALUES ($1,$2,$3,$4,'dp',$5,'IDR','pending',$6,$7,$8)
-			`, invID, brandID, orderID, invCode, dpAmt, "qris_manual_acc", payURL, exp); perr != nil {
+				VALUES ($1,$2,$3,$4,$5,$6,'IDR','pending',$7,$8,$9)
+			`, invID, brandID, orderID, invCode, invType, dpAmt, "qris_manual_acc", payURL, exp); perr != nil {
 				_ = tx.Rollback(ctx)
 				return res, perr
 			}
@@ -2639,7 +2738,11 @@ func (s *Server) runStage1Turn(
 		res.QRISSent = true
 		res.QRISAmount = dpAmt
 		res.QRISMsgID = qrisMsgID
-		res.ReplyText = fmt.Sprintf("Ini QRIS untuk DP %s, Kak. Kalau sudah bayar, kabari kami, ya.", formatRupiahID(dpAmt))
+		if fullUpfront {
+			res.ReplyText = fmt.Sprintf("Ini QRIS untuk pembayaran lunas %s ya Kak. Kalau sudah bayar, kabari kami ya.", formatRupiahID(dpAmt))
+		} else {
+			res.ReplyText = fmt.Sprintf("Ini QRIS untuk DP %s, Kak. Kalau sudah bayar, kabari kami, ya.", formatRupiahID(dpAmt))
+		}
 		return res, nil
 
 	case StageMenungguBayarDP:
@@ -2664,7 +2767,7 @@ func (s *Server) runStage1Turn(
 		var expectedAmt int64
 		if qerr := s.pool.QueryRow(ctx, `
 			SELECT id, invoice_code, amount FROM invoices
-			WHERE order_id = $1 AND invoice_type = 'dp' AND status IN ('created','pending')
+			WHERE order_id = $1 AND invoice_type IN ('dp', 'full') AND status IN ('created','pending')
 			ORDER BY created_at DESC LIMIT 1
 		`, orderID).Scan(&invID, &invCode, &expectedAmt); qerr != nil {
 			return res, fmt.Errorf("invoice DP tidak ditemukan untuk pesanan %s", orderCode)
@@ -3062,12 +3165,17 @@ func (s *Server) attemptAtomicDPOffer(
 		confirmedVer *int
 		dpOfferedAt  *time.Time
 		totalAmt     int64
+		svcCode      string
+		svcName      string
 	)
 	if err := tx.QueryRow(ctx, `
-		SELECT agent_stage, missing_fields, open_questions, summary_version,
-		       client_confirmed_summary_version, dp_offered_at, net_amount
-		FROM orders WHERE id = $1 FOR UPDATE
-	`, orderID).Scan(&stage, &rawMissing, &rawOpenQs, &sumVer, &confirmedVer, &dpOfferedAt, &totalAmt); err != nil {
+		SELECT o.agent_stage, o.missing_fields, o.open_questions, o.summary_version,
+		       o.client_confirmed_summary_version, o.dp_offered_at, o.net_amount,
+		       COALESCE(sv.code, ''), COALESCE(sv.name, '')
+		FROM orders o
+		LEFT JOIN services sv ON sv.id = o.service_id
+		WHERE o.id = $1 FOR UPDATE OF o
+	`, orderID).Scan(&stage, &rawMissing, &rawOpenQs, &sumVer, &confirmedVer, &dpOfferedAt, &totalAmt, &svcCode, &svcName); err != nil {
 		return res, err
 	}
 	missing := make([]string, 0)
@@ -3084,7 +3192,20 @@ func (s *Server) attemptAtomicDPOffer(
 	if totalAmt <= 0 {
 		totalAmt = netAmt
 	}
-	dpAmt, dpPct, needsDecision, reason := selectDPAmountInRange(totalAmt, brandPaySettings)
+	fullUpfront := isUpfrontFullPaymentService(svcCode, svcName)
+	var (
+		dpAmt         int64
+		dpPct         int
+		needsDecision bool
+		reason        string
+	)
+	if fullUpfront {
+		dpAmt = totalAmt
+		dpPct = 100
+		needsDecision = false
+	} else {
+		dpAmt, dpPct, needsDecision, reason = selectDPAmountInRange(totalAmt, brandPaySettings)
+	}
 	if needsDecision {
 		_ = tx.Rollback(ctx)
 		s.notifyOwnersEscalation(ctx, brandID, "Keputusan Aturan DP Diperlukan",
@@ -3121,12 +3242,18 @@ func (s *Server) attemptAtomicDPOffer(
 
 	dpStr := formatRupiahID(dpAmt)
 	fallback := fmt.Sprintf("Oke, Kak. Untuk pesanan ini DP-nya %s, ya. Sisanya dibayar setelah tugasnya selesai.", dpStr)
-	reply := s.composeStageReplyWithAI(ctx, brandID, convID, uuid.Nil, deviceID, waJID, custName, "", map[string]any{
+	stageCtx := map[string]any{
 		"stage":               StageMenungguSetujuDP,
 		"action":              "offer_dp",
 		"exact_dp_amount_str": dpStr,
 		"instruction":         "Tawarkan DP tepat sebesar exact_dp_amount_str dan jelaskan sisa dibayar setelah tugas selesai. Jangan kirim QRIS sebelum disetujui.",
-	}, fallback)
+	}
+	if fullUpfront {
+		fallback = fmt.Sprintf("Oke Kak, untuk layanan pengecekan wajib lunas di awal ya sebesar %s (tanpa DP). Kalau sudah oke, langsung kami kirim QRIS-nya ya Kak.", dpStr)
+		stageCtx["payment_mode"] = "full_upfront"
+		stageCtx["instruction"] = "Jelaskan bahwa khusus layanan pengecekan wajib lunas di awal sebesar exact_dp_amount_str (tanpa DP). Jangan kirim QRIS sebelum disetujui."
+	}
+	reply := s.composeStageReplyWithAI(ctx, brandID, convID, uuid.Nil, deviceID, waJID, custName, "", stageCtx, fallback)
 	if autoSend {
 		_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
 	}
