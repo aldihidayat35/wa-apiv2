@@ -459,6 +459,10 @@ func (s *Server) processWhatsAppEvent(ctx context.Context, p waHookPayload) (map
 		return nil, http.StatusBadRequest, fmt.Errorf("wa_jid wajib diisi")
 	}
 
+	// Silent unknown-info escalation: Intercept registered Owner WhatsApp direct Reply to an ai_escalations alert.
+	if handled, escRes, escStatus := s.tryHandleOwnerEscalationReply(ctx, p); handled {
+		return escRes, escStatus, nil
+	}
 	// Revision approval: Intercept registered Owner WhatsApp direct Reply "ACC" / "TOLAK" / "TOLAK-<alasan>"
 	// BEFORE DP verification, because DP verification intentionally swallows unmatched standalone "ACC" replies.
 	if handled, revRes, revStatus := s.tryHandleOwnerRevisionVerificationReply(ctx, p); handled {

@@ -117,16 +117,13 @@ func (s *Server) ensureDefaultAIAgent(ctx context.Context) (uuid.UUID, error) {
 	var unknownSkillExists bool
 	_ = s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM ai_skills WHERE agent_id = $1 AND LOWER(name) = LOWER('Eskalasi Jawaban Tidak Diketahui'))`, defaultAIAgentID).Scan(&unknownSkillExists)
 	if !unknownSkillExists {
-		uqa, _ := json.Marshal([]map[string]string{
-			{"user": "Kak gimana progres makalah saya kemarin?", "assistant": "Baik, kami cek dulu ya Kak"},
-			{"user": "Kak file revisi yang minggu lalu dikirim via email sudah masuk belum?", "assistant": "Baik, kami cek dulu ya Kak"},
-		})
+		uqa := []byte("[]")
 		_, _ = s.pool.Exec(ctx, `
 			INSERT INTO ai_skills (id, agent_id, name, category, activation_mode, priority, trigger_keywords, instructions, sample_qa, is_active)
 			VALUES ($1, $2, 'Eskalasi Jawaban Tidak Diketahui', 'guardrail', 'always', 95, $3, $4, $5, TRUE)
 		`, uuid.New(), defaultAIAgentID,
 			[]string{"progres", "progress", "sudah sampai mana", "sudah jadi", "kapan jadi", "gimana tugas", "belum ada info"},
-			"JIKA Anda tidak memiliki data/fakta yang pasti pada active_order_statuses, past_orders, history_messages, Knowledge Base, maupun Katalog — misalnya klien menanyakan progres pesanan lama dari sesi WhatsApp yang baru dihubungkan, menanyakan file/kesepakatan yang tidak ada di riwayat, atau bertanya hal teknis/kebijakan yang tidak Anda ketahui jawabannya:\n1. DILARANG mengarang jawaban, menebak status pengerjaan, atau menjawab kaku seperti \"belum ada pesanan tercatat di sistem kami\".\n2. WAJIB set needs_escalation=true, escalation_reason=\"unknown_info\", dan isi escalation_question dengan ringkasan hal yang perlu dicek tim/owner.\n3. WAJIB isi draft_reply persis singkat dan sopan: \"Baik, kami cek dulu ya Kak\" (jangan panjang-panjang).\n4. PENGECUALIAN: Jika klien hanya menyapa, menanyakan layanan/harga katalog, menawar harga (tetap tolak sopan tanpa eskalasi), atau membuat order baru, tangani seperti biasa tanpa eskalasi.",
+			"JIKA Anda tidak memiliki data/fakta yang pasti pada active_order_statuses, past_orders, history_messages, Knowledge Base, maupun Katalog — misalnya klien menanyakan progres pesanan lama dari sesi WhatsApp yang baru dihubungkan, menanyakan file/kesepakatan yang tidak ada di riwayat, atau bertanya hal teknis/kebijakan yang tidak Anda ketahui jawabannya:\n1. DILARANG mengarang jawaban, menebak status pengerjaan, atau menjawab kaku seperti \"belum ada pesanan tercatat di sistem kami\".\n2. WAJIB set needs_escalation=true, escalation_reason=\"unknown_info\", dan isi escalation_question dengan ringkasan hal yang perlu dicek tim/owner.\n3. WAJIB set draft_reply=\"\" (kosong) — JANGAN mengirim \"Baik, kami cek dulu ya Kak\" atau balasan tahanan apa pun ke klien. Sistem akan langsung meneruskan pertanyaan ini ke WA Owner secara senyap, dan setelah Owner me-reply pesan eskalasi tersebut, AI akan merapikan & mengirim jawabannya ke klien.\n4. PENGECUALIAN: Jika klien hanya menyapa, menanyakan layanan/harga katalog, menawar harga (tetap tolak sopan tanpa eskalasi), atau membuat order baru, tangani seperti biasa tanpa eskalasi.",
 			uqa)
 	}
 

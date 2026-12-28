@@ -274,6 +274,7 @@ func (s *Server) triggerAIEscalation(ctx context.Context, p escalationParams) (e
 		if q := strings.TrimSpace(p.Question); q != "" {
 			msgText += "\n\nCatatan: " + q
 		}
+		msgText += "\n\n💬 *Reply pesan ini* dengan jawaban/arahan singkat Anda — AI akan merapikannya dengan sopan dan langsung mengirimkannya ke klien."
 		msgText += "\n\nBuka chat di Ping!: " + internalLink
 	} else {
 		msgText = fmt.Sprintf("%s • %s. %s %s Buka percakapan di Ping! untuk meninjau (perlu login): %s",
@@ -446,4 +447,262 @@ func (s *Server) handleResolveEscalation(w http.ResponseWriter, r *http.Request)
 	}
 	_, _ = s.pool.Exec(r.Context(), `UPDATE ai_escalations SET status='resolved', resolved_at=NOW(), updated_at=NOW() WHERE id=$1`, id)
 	writeJSON(w, http.StatusOK, map[string]any{"id": id, "status": "resolved"})
+}
+
+func (s *Server) sendOwnerWAQuoteMessage(ctx context.Context, deviceID, ownerJID, replyToGWMsgID, text string) error {
+	if live, ok := s.liveGOWA(); ok {
+		sendDev := s.resolveLiveSendDevice(ctx, live, strings.TrimSpace(deviceID))
+		payload := map[string]any{
+			"phone":   ownerJID,
+			"message": text,
+		}
+		if strings.TrimSpace(replyToGWMsgID) != "" {
+			payload["reply_message_id"] = strings.TrimSpace(replyToGWMsgID)
+		}
+		code, raw, err := live.ProxyJSON(ctx, http.MethodPost, "/send/message", sendDev, payload)
+		if err != nil {
+			return err
+		}
+		if code < 200 || code >= 300 {
+			return errString(string(raw))
+		}
+		return nil
+	}
+	_, err := s.gw.SendText(ctx, struct {
+		To              string `json:"to"`
+		Body            string `json:"body"`
+		QuotedMessageID string `json:"quoted_message_id,omitempty"`
+	}{To: ownerJID, Body: text, QuotedMessageID: strings.TrimSpace(replyToGWMsgID)})
+	return err
+}
+
+// polishOwnerGuidanceForClient turns brief Owner reply guidance into a polite, natural,
+// ready-to-send WhatsApp CS reply (never mentioning "owner" and never inventing facts).
+func (s *Server) polishOwnerGuidanceForClient(
+	ctx context.Context,
+	brandID, convID, custID uuid.UUID,
+	deviceID, clientWAJID, clientName, summary, question, ownerGuidance string,
+) (string, error) {
+	guidance := strings.TrimSpace(ownerGuidance)
+	if guidance == "" {
+		return "", fmt.Errorf("balasan owner kosong")
+	}
+	eff := s.loadEffectiveAIConfig(ctx)
+	if !eff.GlobalEnabled || eff.Mode != "live" || strings.TrimSpace(eff.BaseURL) == "" || strings.TrimSpace(eff.APIKey) == "" {
+		return formatListSpacing(formatClientSafeReply(ctx, s, guidance, clientName)), nil
+	}
+
+	var agent aiAgentDTO
+	if dev := strings.TrimSpace(deviceID); dev != "" {
+		var assignedID uuid.UUID
+		if s.pool.QueryRow(ctx, `SELECT agent_id FROM session_ai_agents WHERE device_id = $1 LIMIT 1`, dev).Scan(&assignedID) == nil {
+			if a, err := s.getAIAgentByID(ctx, assignedID); err == nil && a.IsActive {
+				agent = a
+			}
+		}
+	}
+	if agent.ID == uuid.Nil && brandID != uuid.Nil {
+		var bid uuid.UUID
+		if s.pool.QueryRow(ctx, `SELECT id FROM ai_agents WHERE brand_id = $1 AND is_active = TRUE LIMIT 1`, brandID).Scan(&bid) == nil {
+			if a, err := s.getAIAgentByID(ctx, bid); err == nil && a.IsActive {
+				agent = a
+			}
+		}
+	}
+	if agent.ID == uuid.Nil {
+		agent, _ = s.resolveAgentForDevice(ctx, deviceID)
+	}
+
+	histCtx := s.loadClientHistoryContext(ctx, brandID, custID, convID)
+	recentHistory := make([]string, 0, 6)
+	startIdx := len(histCtx.Messages) - 6
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	for _, m := range histCtx.Messages[startIdx:] {
+		recentHistory = append(recentHistory, fmt.Sprintf("[%s] %s: %s", m.Timestamp, m.Role, m.Body))
+	}
+
+	personality := strings.TrimSpace(agent.Personality)
+	if personality == "" {
+		personality = ai.DefaultGreetingSystemPrompt
+	}
+	model := eff.Model
+	if strings.TrimSpace(agent.ModelOverride) != "" {
+		model = strings.TrimSpace(agent.ModelOverride)
+	}
+	brandDisplayName, _ := s.loadBrandNameAndColor(ctx, brandID)
+	provider := ai.NewSumoPodProvider(eff.BaseURL, eff.APIKey, model)
+
+	out, err := provider.GenerateDraft(ctx, ai.Request{
+		BrandName:       brandDisplayName,
+		CustomerName:    clientName,
+		OmitProfileName: true,
+		MessageText:     guidance,
+		RecentHistory:   recentHistory,
+		HistoryMessages: histCtx.Messages,
+		SystemPrompt:    personality,
+		Temperature:     agent.Temperature,
+		MaxTokens:       agent.MaxTokens,
+		StageContext: map[string]any{
+			"action":              "polish_owner_guidance",
+			"owner_guidance":      guidance,
+			"escalation_summary":  summary,
+			"escalation_question": question,
+			"instruction":         "Tim internal baru saja memberikan jawaban/arahan singkat pada field owner_guidance untuk menjawab pertanyaan klien terakhir di history_messages. Rapikan arahan tersebut menjadi balasan WhatsApp CS yang ramah, singkat, santai, dan sopan (1-3 kalimat). Sapa klien hanya dengan 'Kak'. DILARANG menyebut kata 'owner', 'tim internal', atau 'arahan'. DILARANG mengarang informasi/harga/jadwal di luar owner_guidance. Set needs_escalation=false dan isi draft_reply dengan balasan bersih siap kirim ke klien.",
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	polished := formatListSpacing(formatClientSafeReply(ctx, s, out.DraftReply, clientName))
+	if strings.TrimSpace(polished) == "" {
+		return "", fmt.Errorf("balasan hasil perapian AI kosong")
+	}
+	return polished, nil
+}
+
+// tryHandleOwnerEscalationReply intercepts a direct WhatsApp reply from the registered Owner
+// quoting an ai_escalations message, polishes the Owner's brief answer with AI, sends it to the
+// client while keeping ai_mode unchanged, records ai_runs, and confirms back to the Owner.
+func (s *Server) tryHandleOwnerEscalationReply(ctx context.Context, p waHookPayload) (bool, map[string]any, int) {
+	if p.FromMe || strings.HasSuffix(p.WAJID, "@g.us") {
+		return false, nil, 0
+	}
+	quotedID := strings.TrimSpace(p.QuotedGatewayID)
+	ownerGuidance := strings.TrimSpace(p.Body)
+	if quotedID == "" || ownerGuidance == "" {
+		return false, nil, 0
+	}
+	gcfg := s.loadGlobalSettings(ctx)
+	ownerPhone := normalizeOwnerWAPhone(gcfg.OwnerWANumber)
+	if ownerPhone == "" {
+		return false, nil, 0
+	}
+	senderDigits := normalizeOwnerWAPhone(p.Phone)
+	if senderDigits == "" {
+		senderDigits = normalizeOwnerWAPhone(strings.Split(p.WAJID, "@")[0])
+	}
+	if senderDigits != ownerPhone {
+		return false, nil, 0
+	}
+
+	var (
+		escID        uuid.UUID
+		brandID      uuid.UUID
+		convID       uuid.UUID
+		custID       uuid.UUID
+		summary      string
+		question     string
+		escStatus    string
+		convDeviceID string
+		convAIMode   string
+		clientWAJID  string
+		clientName   string
+		clientPhone  string
+	)
+	err := s.pool.QueryRow(ctx, `
+		SELECT e.id, e.brand_id, e.conversation_id, e.summary, e.question, e.status,
+		       COALESCE(c.gateway_device_id, ''), COALESCE(c.ai_mode, 'auto'), c.customer_id,
+		       COALESCE(cu.wa_jid, ''), COALESCE(cu.name, ''), COALESCE(cu.phone, '')
+		FROM ai_escalations e
+		JOIN conversations c ON c.id = e.conversation_id
+		JOIN customers cu ON cu.id = c.customer_id
+		WHERE e.gateway_message_id = $1
+		ORDER BY e.created_at DESC
+		LIMIT 1
+	`, quotedID).Scan(
+		&escID, &brandID, &convID, &summary, &question, &escStatus,
+		&convDeviceID, &convAIMode, &custID,
+		&clientWAJID, &clientName, &clientPhone,
+	)
+	if err != nil {
+		return false, nil, 0
+	}
+	if escStatus == "resolved" {
+		return true, map[string]any{"status": "owner_escalation_already_resolved", "escalation_id": escID}, http.StatusOK
+	}
+
+	tag, uerr := s.pool.Exec(ctx, `
+		UPDATE ai_escalations
+		SET status = 'resolved', resolved_at = NOW(), updated_at = NOW()
+		WHERE id = $1 AND status = 'sent'
+	`, escID)
+	if uerr != nil || tag.RowsAffected() == 0 {
+		return true, map[string]any{"status": "owner_escalation_duplicate_ignored", "escalation_id": escID}, http.StatusOK
+	}
+
+	ownerJID := ownerPhone + "@s.whatsapp.net"
+	ownerDev := strings.TrimSpace(p.GatewayAccount)
+	if ownerDev == "" {
+		ownerDev = convDeviceID
+	}
+
+	polished, perr := s.polishOwnerGuidanceForClient(ctx, brandID, convID, custID, convDeviceID, clientWAJID, clientName, summary, question, ownerGuidance)
+	if perr != nil {
+		slog.Warn("owner escalation polish failed", "escalation_id", escID, "conv_id", convID, "err", perr)
+		_, _ = s.pool.Exec(ctx, `
+			UPDATE ai_escalations
+			SET status = 'sent', resolved_at = NULL, last_error = $2, updated_at = NOW()
+			WHERE id = $1
+		`, escID, perr.Error())
+		_ = s.sendOwnerWAQuoteMessage(ctx, ownerDev, ownerJID, p.GatewayMessageID,
+			"⚠️ Gagal merapikan balasan lewat AI. Silakan reply ulang pesan eskalasi tadi atau balas langsung di Dashboard Ping!.")
+		return true, map[string]any{"status": "owner_escalation_polish_failed", "escalation_id": escID, "error": perr.Error()}, http.StatusOK
+	}
+
+	sendOrigin := "ai"
+	if convAIMode == "manual" {
+		sendOrigin = "owner_ui"
+	}
+	outGWID, serr := s.sendOutboundStageText(ctx, brandID, convID, convDeviceID, clientWAJID, polished, sendOrigin)
+	if serr != nil {
+		slog.Warn("owner escalation send to client failed", "escalation_id", escID, "conv_id", convID, "err", serr)
+		_, _ = s.pool.Exec(ctx, `
+			UPDATE ai_escalations
+			SET status = 'sent', resolved_at = NULL, last_error = $2, updated_at = NOW()
+			WHERE id = $1
+		`, escID, serr.Error())
+		_ = s.sendOwnerWAQuoteMessage(ctx, ownerDev, ownerJID, p.GatewayMessageID,
+			"⚠️ Gagal mengirim balasan ke klien. Silakan reply ulang pesan eskalasi tadi atau balas langsung di Dashboard Ping!.")
+		return true, map[string]any{"status": "owner_escalation_send_failed", "escalation_id": escID, "error": serr.Error()}, http.StatusOK
+	}
+
+	runID := uuid.New()
+	sOut := ai.StructuredResponse{
+		Intent:     "owner_escalation_reply",
+		DraftReply: polished,
+		ModelID:    "owner-relay",
+	}
+	sb, _ := json.Marshal(sOut)
+	_, _ = s.pool.Exec(ctx, `
+		INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+		SELECT $1, $2, $3, chat_version, 'owner-relay', 'owner-relay-v1', 'owner_escalation_reply', $4, $5, 'sent'
+		FROM conversations WHERE id = $3
+	`, runID, brandID, convID, polished, sb)
+
+	clientLabel := strings.TrimSpace(clientName)
+	if clientPhone != "" && clientPhone != clientLabel {
+		if clientLabel != "" {
+			clientLabel += " (" + clientPhone + ")"
+		} else {
+			clientLabel = clientPhone
+		}
+	}
+	if clientLabel == "" {
+		clientLabel = strings.Split(clientWAJID, "@")[0]
+	}
+	_ = s.sendOwnerWAQuoteMessage(ctx, ownerDev, ownerJID, p.GatewayMessageID,
+		fmt.Sprintf("✅ Sudah dikirim ke klien (%s):\n\n\"%s\"", clientLabel, polished))
+
+	if s.hub != nil {
+		s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+			"event": "message", "device_id": convDeviceID, "chat_jid": clientWAJID, "message_id": outGWID, "origin": sendOrigin,
+		}}, "owner")
+	}
+	return true, map[string]any{
+		"status":        "owner_escalation_replied",
+		"escalation_id": escID,
+		"reply_sent":    polished,
+	}, http.StatusOK
 }

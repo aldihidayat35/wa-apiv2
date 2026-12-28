@@ -23,12 +23,14 @@ import (
 
 func TestUnknownInfoEscalationSkillAndFastPath(t *testing.T) {
 	type sentWA struct {
-		Phone   string `json:"phone"`
-		Message string `json:"message"`
+		Phone          string `json:"phone"`
+		Message        string `json:"message"`
+		ReplyMessageID string `json:"reply_message_id"`
 	}
 	var mu sync.Mutex
 	var sent []sentWA
 	llmCalls := 0
+	mockLLMReply := `{"intent":"unknown_info","candidate_order_codes":[],"missing_info":["data_lama"],"draft_reply":"Waduh kak saya kurang yakin soal file minggu lalu, mungkin belum masuk di sistem kami yang baru","needs_owner_price":false,"clarification_needed":false,"needs_escalation":true,"escalation_reason":"unknown_info","escalation_question":"Klien menanyakan file email minggu lalu yang belum ada di sistem."}`
 
 	devID := "dev-unk-" + uuid.NewString()[:6]
 	mockGowa := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -63,8 +65,8 @@ func TestUnknownInfoEscalationSkillAndFastPath(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		mu.Lock()
 		llmCalls++
+		content := mockLLMReply
 		mu.Unlock()
-		content := `{"intent":"unknown_info","candidate_order_codes":[],"missing_info":["data_lama"],"draft_reply":"Waduh kak saya kurang yakin soal file minggu lalu, mungkin belum masuk di sistem kami yang baru","needs_owner_price":false,"clarification_needed":false,"needs_escalation":true,"escalation_reason":"unknown_info","escalation_question":"Klien menanyakan file email minggu lalu yang belum ada di sistem."}`
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"id":    "chatcmpl-unk-test",
 			"model": "glm-5.3-flash",
@@ -213,7 +215,7 @@ func TestUnknownInfoEscalationSkillAndFastPath(t *testing.T) {
 		t.Fatalf("expected active 'always' skill 'Eskalasi Jawaban Tidak Diketahui', got mode=%q active=%v err=%v", skillMode, skillActive, err)
 	}
 
-	// 2. 0-token fast-path: client with 0 orders asks progress -> holding reply + Owner WA + stays AUTO + 0 LLM calls
+	// 2. 0-token fast-path: client with 0 orders asks progress -> SILENT to client + Owner WA + stays AUTO + 0 LLM calls
 	err = srv.processDebouncedInboundBatch(ctx, debouncedBatch{
 		BatchID:          uuid.New(),
 		BufferKey:        devID + ":" + convNoOrderID.String(),
@@ -243,12 +245,13 @@ func TestUnknownInfoEscalationSkillAndFastPath(t *testing.T) {
 	}
 	mu.Unlock()
 
-	if len(clientReplies) != 1 || clientReplies[0].Message != "Baik, kami cek dulu ya Kak" {
-		t.Fatalf("expected exact holding reply to client, got %+v", clientReplies)
+	if len(clientReplies) != 0 {
+		t.Fatalf("expected SILENT escalation (0 messages to client), got %+v", clientReplies)
 	}
 	if len(ownerAlerts) != 1 ||
 		!strings.Contains(ownerAlerts[0].Message, "Klien Lama Sesi Baru") ||
 		!strings.Contains(ownerAlerts[0].Message, "Kak gimana progres makalah saya kemarin?") ||
+		!strings.Contains(ownerAlerts[0].Message, "Reply pesan ini") ||
 		!strings.Contains(ownerAlerts[0].Message, "https://yukajakin.web.id/inbox?jid=") {
 		t.Fatalf("unexpected owner escalation WA text: %+v", ownerAlerts)
 	}
@@ -256,6 +259,11 @@ func TestUnknownInfoEscalationSkillAndFastPath(t *testing.T) {
 	_ = pool.QueryRow(ctx, `SELECT ai_mode FROM conversations WHERE id=$1`, convNoOrderID).Scan(&modeAfter)
 	if modeAfter != "auto" {
 		t.Fatalf("chat ai_mode must remain 'auto' after escalation, got %q", modeAfter)
+	}
+	var fastStatus string
+	_ = pool.QueryRow(ctx, `SELECT status FROM ai_runs WHERE conversation_id=$1 ORDER BY created_at DESC LIMIT 1`, convNoOrderID).Scan(&fastStatus)
+	if fastStatus != "escalated_owner" {
+		t.Fatalf("expected ai_runs status='escalated_owner', got %q", fastStatus)
 	}
 
 	// 3. Existing client WITH active order asking progress -> still answered via normal status snapshot (no owner alert!)
@@ -291,7 +299,7 @@ func TestUnknownInfoEscalationSkillAndFastPath(t *testing.T) {
 		t.Fatalf("active order status check must not trigger owner escalation, got %d", ownerCntAfterActive)
 	}
 
-	// 4. LLM unknown_info escalation + consecutive second unknown question (no cooldown!)
+	// 4. LLM unknown_info escalation + consecutive second unknown question (silent to client, no cooldown!)
 	err = srv.processDebouncedInboundBatch(ctx, debouncedBatch{
 		BatchID:          uuid.New(),
 		BufferKey:        devID + ":" + convNoOrderID.String(),
@@ -311,20 +319,100 @@ func TestUnknownInfoEscalationSkillAndFastPath(t *testing.T) {
 	if llmCalls < 1 {
 		t.Fatalf("expected LLM call for non-progress unknown question, got %d", llmCalls)
 	}
-	var lastClientMsg, lastOwnerMsg string
+	var clientMsgsAfterLLM []sentWA
+	var lastOwnerMsg string
 	for _, m := range sent {
 		if m.Phone == custNoOrderJID {
-			lastClientMsg = m.Message
+			clientMsgsAfterLLM = append(clientMsgsAfterLLM, m)
 		}
 		if m.Phone == ownerJID {
 			lastOwnerMsg = m.Message
 		}
 	}
 	mu.Unlock()
-	if lastClientMsg != "Baik, kami cek dulu ya Kak" {
-		t.Fatalf("LLM verbose guess MUST be replaced with exact holding reply, got %q", lastClientMsg)
+	if len(clientMsgsAfterLLM) != 0 {
+		t.Fatalf("LLM unknown_info MUST stay silent to client (no holding reply), got %+v", clientMsgsAfterLLM)
 	}
 	if !strings.Contains(lastOwnerMsg, "Kak file email minggu lalu sudah masuk belum?") {
 		t.Fatalf("second consecutive unknown question MUST forward to owner without cooldown, got %q", lastOwnerMsg)
+	}
+
+	// 5. Owner replies to the escalation WA message -> AI polishes -> sends to client -> confirms to Owner -> keeps AUTO -> duplicate ignored
+	var escGWID string
+	var escID uuid.UUID
+	if err := pool.QueryRow(ctx, `
+		SELECT id, gateway_message_id FROM ai_escalations
+		WHERE conversation_id=$1 AND status='sent'
+		ORDER BY created_at DESC LIMIT 1
+	`, convNoOrderID).Scan(&escID, &escGWID); err != nil || escGWID == "" {
+		t.Fatalf("expected sent escalation gateway_message_id, got id=%s gw=%q err=%v", escID, escGWID, err)
+	}
+
+	mu.Lock()
+	mockLLMReply = `{"intent":"owner_escalation_reply","candidate_order_codes":[],"missing_info":[],"draft_reply":"Saat ini sedang tahap finishing ya Kak, insyaallah besok jam 10 pagi sudah siap 😊","needs_owner_price":false,"clarification_needed":false,"needs_escalation":false}`
+	llmBeforeRelay := llmCalls
+	mu.Unlock()
+
+	ownerReplyHook := waHookPayload{
+		EventType:        "message",
+		GatewayAccount:   devID,
+		GatewayMessageID: "OWN-REP-1",
+		WAJID:            ownerJID,
+		Phone:            ownerPhone,
+		FromMe:           false,
+		ContentType:      "text",
+		Body:             "bilang lagi tahap finishing, besok jam 10 pagi jadi",
+		QuotedGatewayID:  escGWID,
+	}
+	res1, code1, rerr1 := srv.processWhatsAppEvent(ctx, ownerReplyHook)
+	if rerr1 != nil || code1 != http.StatusOK || res1["status"] != "owner_escalation_replied" {
+		t.Fatalf("owner escalation reply failed: code=%d res=%v err=%v", code1, res1, rerr1)
+	}
+
+	mu.Lock()
+	llmAfterRelay := llmCalls
+	var relayedClient []sentWA
+	var ownerConfirms []sentWA
+	for _, m := range sent {
+		if m.Phone == custNoOrderJID {
+			relayedClient = append(relayedClient, m)
+		}
+		if m.Phone == ownerJID && m.ReplyMessageID == "OWN-REP-1" {
+			ownerConfirms = append(ownerConfirms, m)
+		}
+	}
+	mu.Unlock()
+
+	if llmAfterRelay != llmBeforeRelay+1 {
+		t.Fatalf("expected 1 LLM call to polish owner guidance, before=%d after=%d", llmBeforeRelay, llmAfterRelay)
+	}
+	if len(relayedClient) != 1 || !strings.Contains(relayedClient[0].Message, "tahap finishing") {
+		t.Fatalf("expected polished reply delivered to client, got %+v", relayedClient)
+	}
+	if len(ownerConfirms) != 1 || !strings.Contains(ownerConfirms[0].Message, "Sudah dikirim ke klien") {
+		t.Fatalf("expected owner confirmation quoting OWN-REP-1, got %+v", ownerConfirms)
+	}
+	var escStatusAfter, modeAfterRelay string
+	_ = pool.QueryRow(ctx, `SELECT status FROM ai_escalations WHERE id=$1`, escID).Scan(&escStatusAfter)
+	_ = pool.QueryRow(ctx, `SELECT ai_mode FROM conversations WHERE id=$1`, convNoOrderID).Scan(&modeAfterRelay)
+	if escStatusAfter != "resolved" || modeAfterRelay != "auto" {
+		t.Fatalf("expected escalation=resolved & ai_mode=auto, got esc=%q mode=%q", escStatusAfter, modeAfterRelay)
+	}
+
+	// Duplicate replay of owner reply MUST NOT send a second message to client.
+	resDup, _, _ := srv.processWhatsAppEvent(ctx, ownerReplyHook)
+	if resDup["status"] != "owner_escalation_already_resolved" {
+		t.Fatalf("expected duplicate owner reply ignored, got %v", resDup)
+	}
+	mu.Lock()
+	clientCntAfterDup := 0
+	for _, m := range sent {
+		if m.Phone == custNoOrderJID {
+			clientCntAfterDup++
+		}
+	}
+	mu.Unlock()
+	if clientCntAfterDup != 1 {
+		t.Fatalf("expected still 1 client message after duplicate reply, got %d", clientCntAfterDup)
 	}
 }

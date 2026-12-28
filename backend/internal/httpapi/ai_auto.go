@@ -203,7 +203,7 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 	// 0-token fast-path BEFORE Stage 3 / Stage 1: if a client asks about order progress/status
 	// (e.g. from a newly connected WA session) and has ZERO orders recorded in Ping! DB for this brand,
 	// NEVER let Stage 1 treat a mentioned service word ("makalah", "ppt") as a brand-new order.
-	// Reply briefly "Baik, kami cek dulu ya Kak", escalate to Owner WA, and keep ai_mode='auto'.
+	// Stay silent to the client (do NOT send holding reply), escalate straight to Owner WA, and keep ai_mode='auto'.
 	if isOrderStatusInquiry(combinedInbound) {
 		var totalOrdCount int
 		_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM orders WHERE brand_id = $1 AND customer_id = $2`, convBrandID, custID).Scan(&totalOrdCount)
@@ -211,12 +211,11 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 			if isSuperseded() {
 				return context.Canceled
 			}
-			const unknownHoldingReply = "Baik, kami cek dulu ya Kak"
 			runID := uuid.New()
 			sOut := ai.StructuredResponse{
 				Intent:              "unknown_info_fastpath",
 				CandidateOrderCodes: codes,
-				DraftReply:          unknownHoldingReply,
+				DraftReply:          "",
 				NeedsEscalation:     true,
 				EscalationReason:    "unknown_info",
 				EscalationQuestion:  "Klien menanyakan progres pesanan yang belum tercatat di sistem Ping!. Mohon dicek langsung.",
@@ -225,25 +224,10 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 			sb, _ := json.Marshal(sOut)
 			cid := convID
 			rid := runID
-			if aiMode == "auto" {
-				if gwMsgID, serr := s.sendOutboundStageText(ctx, convBrandID, convID, deviceID, waJID, unknownHoldingReply, "ai"); serr == nil {
-					_, _ = s.pool.Exec(ctx, `
-						INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
-						VALUES ($1,$2,$3,$4,'unknown-fastpath','unknown-fastpath-v1','unknown_info_fastpath',$5,$6,'sent')
-					`, runID, convBrandID, convID, chatVersion, unknownHoldingReply, sb)
-					s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
-						"event": "message", "device_id": deviceID, "chat_jid": waJID, "message_id": gwMsgID, "origin": "ai",
-					}}, "owner")
-				}
-			} else {
-				_, _ = s.pool.Exec(ctx, `
-					INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
-					VALUES ($1,$2,$3,$4,'unknown-fastpath','unknown-fastpath-v1','unknown_info_fastpath',$5,$6,'drafted')
-				`, runID, convBrandID, convID, chatVersion, unknownHoldingReply, sb)
-				s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
-					"event": "ai.draft", "device_id": deviceID, "chat_jid": waJID, "ai_run_id": runID,
-				}}, "owner")
-			}
+			_, _ = s.pool.Exec(ctx, `
+				INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+				VALUES ($1,$2,$3,$4,'unknown-fastpath','unknown-fastpath-v2','unknown_info_fastpath','',$5,'escalated_owner')
+			`, runID, convBrandID, convID, chatVersion, sb)
 			go func() {
 				ectx, ecancel := context.WithTimeout(context.Background(), 20*time.Second)
 				defer ecancel()
@@ -259,7 +243,7 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 					IdempotencyKey: "esc:" + convBrandID.String() + ":" + convID.String() + ":" + runID.String() + ":unknown_info",
 					ReasonCategory: "unknown_info",
 					Summary:        "Klien menanyakan progres pesanan yang belum tercatat di sistem Ping!",
-					Question:       "Mohon cek progres pesanan klien ini secara manual dan balas langsung di chat.",
+					Question:       "Mohon cek progres pesanan klien ini, lalu reply pesan ini dengan jawaban/arahan Anda.",
 				})
 			}()
 			return nil
@@ -547,12 +531,11 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 		if isSuperseded() {
 			return context.Canceled
 		}
-		const unknownHoldingReply = "Baik, kami cek dulu ya Kak"
 		runID := uuid.New()
 		sOut := ai.StructuredResponse{
 			Intent:              "unknown_info_fastpath",
 			CandidateOrderCodes: codes,
-			DraftReply:          unknownHoldingReply,
+			DraftReply:          "",
 			NeedsEscalation:     true,
 			EscalationReason:    "unknown_info",
 			EscalationQuestion:  "Klien menanyakan progres pesanan yang belum tercatat di sistem Ping!. Mohon dicek langsung.",
@@ -561,25 +544,10 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 		sb, _ := json.Marshal(sOut)
 		cid := convID
 		rid := runID
-		if aiMode == "auto" {
-			if gwMsgID, serr := s.sendOutboundStageText(ctx, convBrandID, convID, deviceID, waJID, unknownHoldingReply, "ai"); serr == nil {
-				_, _ = s.pool.Exec(ctx, `
-					INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
-					VALUES ($1,$2,$3,$4,'unknown-fastpath','unknown-fastpath-v1','unknown_info_fastpath',$5,$6,'sent')
-				`, runID, convBrandID, convID, chatVersion, unknownHoldingReply, sb)
-				s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
-					"event": "message", "device_id": deviceID, "chat_jid": waJID, "message_id": gwMsgID, "origin": "ai",
-				}}, "owner")
-			}
-		} else {
-			_, _ = s.pool.Exec(ctx, `
-				INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
-				VALUES ($1,$2,$3,$4,'unknown-fastpath','unknown-fastpath-v1','unknown_info_fastpath',$5,$6,'drafted')
-			`, runID, convBrandID, convID, chatVersion, unknownHoldingReply, sb)
-			s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
-				"event": "ai.draft", "device_id": deviceID, "chat_jid": waJID, "ai_run_id": runID,
-			}}, "owner")
-		}
+		_, _ = s.pool.Exec(ctx, `
+			INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+			VALUES ($1,$2,$3,$4,'unknown-fastpath','unknown-fastpath-v2','unknown_info_fastpath','',$5,'escalated_owner')
+		`, runID, convBrandID, convID, chatVersion, sb)
 		go func() {
 			ectx, ecancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer ecancel()
@@ -595,7 +563,7 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 				IdempotencyKey: "esc:" + convBrandID.String() + ":" + convID.String() + ":" + runID.String() + ":unknown_info",
 				ReasonCategory: "unknown_info",
 				Summary:        "Klien menanyakan progres pesanan yang belum tercatat di sistem Ping!",
-				Question:       "Mohon cek progres pesanan klien ini secara manual dan balas langsung di chat.",
+				Question:       "Mohon cek progres pesanan klien ini, lalu reply pesan ini dengan jawaban/arahan Anda.",
 			})
 		}()
 		return nil
@@ -752,9 +720,8 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 	if escNeeded, escCat, escQ := shouldEscalateAIOutput(out, combinedInbound, gcfg.EscalationTriggers); escNeeded {
 		isUnknownEsc := escCat == "unknown_info" || escCat == "fallback_owner"
 		if isUnknownEsc {
-			const unknownHoldingReply = "Baik, kami cek dulu ya Kak"
-			out.DraftReply = unknownHoldingReply
-			_, _ = s.pool.Exec(ctx, `UPDATE ai_runs SET draft_reply=$2 WHERE id=$1`, runID, unknownHoldingReply)
+			out.DraftReply = ""
+			_, _ = s.pool.Exec(ctx, `UPDATE ai_runs SET draft_reply='', status='escalated_owner' WHERE id=$1`, runID)
 		}
 		var ordPtr *uuid.UUID
 		var ordCode string
@@ -797,6 +764,11 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 				Question:       escQ,
 			})
 		}()
+		// Silent escalation for unknown_info / fallback_owner: do NOT send any holding message to client;
+		// keep ai_mode='auto' and wait for Owner to reply to the escalation WA message.
+		if isUnknownEsc {
+			return nil
+		}
 	}
 
 	if aiMode == "copilot" {
