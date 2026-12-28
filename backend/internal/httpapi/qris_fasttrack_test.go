@@ -1,0 +1,130 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+func TestQRISFastTrackAndStaleSwitchAndResend(t *testing.T) {
+	srv, pool, _, _, _ := setupTestServer(t)
+	ctx := context.Background()
+	brandID := uuid.MustParse("00000000-0000-4000-8000-000000000101")
+
+	var prevQRIS []byte
+	hadQRIS := pool.QueryRow(ctx, `SELECT value FROM app_settings WHERE key='payment_qris'`).Scan(&prevQRIS) == nil
+	qCfg, _ := json.Marshal(map[string]any{
+		"enabled":        true,
+		"provider_label": "Test QRIS",
+		"static_payload": testValidStaticQRISPayload(),
+	})
+	_, _ = pool.Exec(ctx, `
+		INSERT INTO app_settings (key, value, updated_at) VALUES ('payment_qris', $1::jsonb, NOW())
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+	`, string(qCfg))
+
+	var cekSvcID uuid.UUID
+	createdCek := false
+	if pool.QueryRow(ctx, `SELECT id FROM services WHERE brand_id=$1 AND UPPER(code)='CEK-TURNITIN' LIMIT 1`, brandID).Scan(&cekSvcID) != nil {
+		cekSvcID = uuid.New()
+		_, err := pool.Exec(ctx, `
+			INSERT INTO services (id, brand_id, code, name, category, skill_required, unit, base_price, duration_days, revision_limit, is_fixed_price, is_active)
+			VALUES ($1,$2,'CEK-TURNITIN','Cek Turnitin','Pengecekan Plagiasi & AI','turnitin','dokumen',10000,1,0,TRUE,TRUE)
+		`, cekSvcID, brandID)
+		if err != nil {
+			t.Fatalf("insert CEK-TURNITIN: %v", err)
+		}
+		createdCek = true
+	}
+
+	dev := "dev-qft-" + uuid.NewString()[:4]
+	_, _ = pool.Exec(ctx, `INSERT INTO brand_devices (device_id, brand_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, dev, brandID)
+
+	var custIDs, convIDs []uuid.UUID
+	newChat := func(name string) (uuid.UUID, uuid.UUID, string) {
+		phone := fmt.Sprintf("62866%07d", time.Now().UnixNano()%10000000)
+		jid := phone + "@s.whatsapp.net"
+		cid, cvid := uuid.New(), uuid.New()
+		_, _ = pool.Exec(ctx, `INSERT INTO customers (id, brand_id, wa_jid, phone, name, avatar_seed) VALUES ($1,$2,$3,$4,$5,'qf')`, cid, brandID, jid, phone, name)
+		_, _ = pool.Exec(ctx, `INSERT INTO conversations (id, brand_id, gateway_device_id, customer_id, ai_mode, chat_version) VALUES ($1,$2,$3,$4,'auto',1)`, cvid, brandID, dev, cid)
+		custIDs = append(custIDs, cid)
+		convIDs = append(convIDs, cvid)
+		return cid, cvid, jid
+	}
+	attachPDF := func(cid, cvid uuid.UUID) {
+		_, _ = pool.Exec(ctx, `
+			INSERT INTO chat_attachments (id, brand_id, device_id, conversation_id, customer_id, gateway_message_id, media_type, detected_kind, filename, mime_type, processing_status, page_count, received_at)
+			VALUES ($1,$2,$3,$4,$5,$6,'document','pdf','skripsi.pdf','application/pdf','complete',10,NOW())
+		`, uuid.New(), brandID, dev, cvid, cid, "GW-PDF-"+uuid.NewString()[:6])
+	}
+
+	t.Cleanup(func() {
+		for _, cvid := range convIDs {
+			_, _ = pool.Exec(ctx, `DELETE FROM chat_attachments WHERE conversation_id=$1`, cvid)
+			_, _ = pool.Exec(ctx, `DELETE FROM agent_inbound_events WHERE conversation_id=$1`, cvid)
+			_, _ = pool.Exec(ctx, `DELETE FROM invoices WHERE order_id IN (SELECT id FROM orders WHERE conversation_id=$1)`, cvid)
+			_, _ = pool.Exec(ctx, `DELETE FROM messages WHERE conversation_id=$1`, cvid)
+			_, _ = pool.Exec(ctx, `DELETE FROM orders WHERE conversation_id=$1`, cvid)
+			_, _ = pool.Exec(ctx, `DELETE FROM conversations WHERE id=$1`, cvid)
+		}
+		for _, cid := range custIDs {
+			_, _ = pool.Exec(ctx, `DELETE FROM customers WHERE id=$1`, cid)
+		}
+		_, _ = pool.Exec(ctx, `DELETE FROM brand_devices WHERE device_id=$1`, dev)
+		if createdCek {
+			_, _ = pool.Exec(ctx, `DELETE FROM services WHERE id=$1`, cekSvcID)
+		}
+		if hadQRIS {
+			_, _ = pool.Exec(ctx, `UPDATE app_settings SET value=$1::jsonb WHERE key='payment_qris'`, string(prevQRIS))
+		} else {
+			_, _ = pool.Exec(ctx, `DELETE FROM app_settings WHERE key='payment_qris'`)
+		}
+	})
+
+	// 1. Exact Joki 35 repro: stale unpaid Tugas Custom in MENUNGGU_BAYAR_DP + recent PDF -> "ini untuk cek tuerntin yang baru kak" -> instant QRIS Rp10.000!
+	c1, cv1, j1 := newChat("Joki35 Repro")
+	staleOrdID := uuid.New()
+	_, _ = pool.Exec(ctx, `
+		INSERT INTO orders (id, brand_id, customer_id, conversation_id, order_code, title, status, payment_status, total_amount, discount_amount, net_amount, dp_percent, dp_amount, paid_amount, remaining_amount, agent_stage, dp_offered_amount, dp_offered_at, dp_qris_sent_at)
+		VALUES ($1,$2,$3,$4,'ORD-STALE-1','Tugas Custom','draft','unpaid',50000,0,50000,20,10000,0,50000,'MENUNGGU_BAYAR_DP',10000,NOW(),NOW())
+	`, staleOrdID, brandID, c1, cv1)
+	_, _ = pool.Exec(ctx, `
+		INSERT INTO invoices (id, brand_id, order_id, invoice_code, invoice_type, amount, currency, status, provider, payment_url, expires_at)
+		VALUES ($1,$2,$3,'INV-DP-STALE','dp',10000,'IDR','pending','qris_manual_acc','http://x',NOW()+interval '1 day')
+	`, uuid.New(), brandID, staleOrdID)
+	attachPDF(c1, cv1)
+
+	r1, err := srv.runStage1Turn(ctx, brandID, cv1, c1, dev, j1, "Joki35 Repro", "QFT-1", "ini untuk cek tuerntin yang baru kak", nil, true)
+	if err != nil || !r1.QRISSent || r1.QRISAmount != 10000 || r1.Stage != StageMenungguBayarDP {
+		t.Fatalf("expected 1-shot Turnitin QRIS Rp10.000 on stale switch, got res=%+v err=%v", r1, err)
+	}
+	var cancelledOld, activeFull int
+	_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM invoices WHERE order_id=$1 AND invoice_code='INV-DP-STALE' AND status='cancelled'`, staleOrdID).Scan(&cancelledOld)
+	_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM invoices WHERE order_id=$1 AND invoice_type='full' AND amount=10000 AND status='pending'`, staleOrdID).Scan(&activeFull)
+	if cancelledOld != 1 || activeFull != 1 {
+		t.Fatalf("expected old DP cancelled & new INV-FULL pending, got cancelledOld=%d activeFull=%d", cancelledOld, activeFull)
+	}
+
+	// 2. Client asks "bayarnya ke mana kak?" and "boleh kak kirim qris nya kak" while in MENUNGGU_BAYAR_DP -> MUST emit real QRIS!
+	r2a, err := srv.runStage1Turn(ctx, brandID, cv1, c1, dev, j1, "Joki35 Repro", "QFT-2A", "bayarnya ke mana kak?", nil, true)
+	if err != nil || !r2a.QRISSent || r2a.QRISAmount != 10000 {
+		t.Fatalf("expected immediate QRIS re-send on 'bayarnya ke mana kak?', got res=%+v err=%v", r2a, err)
+	}
+	r2b, err := srv.runStage1Turn(ctx, brandID, cv1, c1, dev, j1, "Joki35 Repro", "QFT-2B", "boleh kak kirim qris nya kak", nil, true)
+	if err != nil || !r2b.QRISSent || r2b.QRISAmount != 10000 {
+		t.Fatalf("expected immediate QRIS re-send on 'boleh kak kirim qris nya kak', got res=%+v err=%v", r2b, err)
+	}
+
+	// 3. Brand-new CEK-TURNITIN order with PDF attached -> instant QRIS Rp10.000 on Turn 1!
+	c2, cv2, j2 := newChat("Klien Cek Baru")
+	attachPDF(c2, cv2)
+	r3, err := srv.runStage1Turn(ctx, brandID, cv2, c2, dev, j2, "Klien Cek Baru", "QFT-3", "mau cek turnitin file ini kak", nil, true)
+	if err != nil || !r3.QRISSent || r3.QRISAmount != 10000 || !strings.Contains(strings.ToLower(r3.ReplyText), "lunas di awal") {
+		t.Fatalf("expected Turn-1 Turnitin QRIS Rp10.000, got res=%+v err=%v", r3, err)
+	}
+}

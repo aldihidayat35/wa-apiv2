@@ -319,10 +319,11 @@ func isPaymentDestinationRequest(msg string) bool {
 	for _, kw := range []string{
 		"kirim ke mana", "kirim kemana",
 		"bayar ke mana", "bayar kemana",
+		"bayarnya ke mana", "bayarnya kemana",
 		"transfer ke mana", "transfer kemana",
 		"tf ke mana", "tf kemana",
 		"no rek", "nomor rekening",
-		"minta qris", "kirim qris", "qris nya", "qrisnya", "scan qris",
+		"minta qris", "kirim qris", "qris nya", "qrisnya", "mana qris", "scan qris",
 	} {
 		if strings.Contains(low, kw) {
 			return true
@@ -646,9 +647,15 @@ func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.U
 		{"presentasi", "TKT-PPT"},
 		{"ppt", "TKT-PPT"},
 		{"gptzero", "CEK-AI-GPTZERO"},
+		{"gpt zero", "CEK-AI-GPTZERO"},
 		{"cek ai", "CEK-AI-GPTZERO"},
 		{"ithenticate", "CEK-ITHENTICATE"},
+		{"ithenticat", "CEK-ITHENTICATE"},
 		{"turnitin", "CEK-TURNITIN"},
+		{"tuerntin", "CEK-TURNITIN"},
+		{"turnitn", "CEK-TURNITIN"},
+		{"trunitin", "CEK-TURNITIN"},
+		{"turnit", "CEK-TURNITIN"},
 		{"parafrase", "PRF-20"},
 		{"video animasi", "VID-ANIM-S"},
 		{"animasi", "VID-ANIM-S"},
@@ -1573,14 +1580,18 @@ func (s *Server) sendOutboundStageForm(ctx context.Context, brandID, convID uuid
 }
 
 func (s *Server) sendOutboundStageQRIS(ctx context.Context, convID uuid.UUID, deviceID, waJID string, orderID uuid.UUID, orderCode, invCode string, brandID uuid.UUID, amount int64) (string, error) {
+	caption := fmt.Sprintf("Ini QRIS untuk DP %s, Kak. Kalau sudah bayar, kabari kami, ya.", formatRupiahID(amount))
+	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(invCode)), "INV-FULL-") {
+		caption = fmt.Sprintf("Ini QRIS untuk pembayaran lunas %s ya Kak. Kalau sudah bayar, kabari kami ya.", formatRupiahID(amount))
+	}
+	return s.sendOutboundStageQRISWithCaption(ctx, convID, deviceID, waJID, orderID, orderCode, invCode, brandID, amount, caption)
+}
+
+func (s *Server) sendOutboundStageQRISWithCaption(ctx context.Context, convID uuid.UUID, deviceID, waJID string, orderID uuid.UUID, orderCode, invCode string, brandID uuid.UUID, amount int64, caption string) (string, error) {
 	label := fmt.Sprintf("%s • %s", invCode, orderCode)
 	pngBytes, _, _, err := s.generateDynamicQRISCard(ctx, amount, label, brandID)
 	if err != nil {
 		return "", err
-	}
-	caption := fmt.Sprintf("Ini QRIS untuk DP %s, Kak. Kalau sudah bayar, kabari kami, ya.", formatRupiahID(amount))
-	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(invCode)), "INV-FULL-") {
-		caption = fmt.Sprintf("Ini QRIS untuk pembayaran lunas %s ya Kak. Kalau sudah bayar, kabari kami ya.", formatRupiahID(amount))
 	}
 	filename := fmt.Sprintf("QRIS-%s.png", invCode)
 	dev := strings.TrimSpace(deviceID)
@@ -1655,6 +1666,107 @@ func (s *Server) sendOutboundStageQRIS(ctx context.Context, convID uuid.UUID, de
 		"event": "message", "device_id": dev, "chat_jid": waJID, "message_id": gwMsgID, "origin": "ai",
 	}}, "owner")
 	return gwMsgID, nil
+}
+
+// hasRecentDocumentForConv checks whether the current turn or the last 30 minutes in this conversation
+// includes a non-payment document attachment (used for 1-shot QRIS on upfront CEK-* services).
+func (s *Server) hasRecentDocumentForConv(ctx context.Context, brandID, convID uuid.UUID, att *stageInboundAttachment) bool {
+	if att != nil && att.PaymentProof == nil {
+		if len(att.AIContexts) > 0 {
+			for _, ac := range att.AIContexts {
+				if ac.Role != "payment_proof" && (ac.DetectedKind == "docx" || ac.DetectedKind == "pdf" || ac.DetectedKind == "text") {
+					return true
+				}
+			}
+		} else if strings.TrimSpace(att.Filename) != "" {
+			return true
+		}
+	}
+	if s.pool == nil || convID == uuid.Nil {
+		return false
+	}
+	var exists bool
+	_ = s.pool.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM chat_attachments
+			WHERE brand_id = $1 AND conversation_id = $2
+			  AND (media_type = 'document' OR detected_kind IN ('docx','pdf','text'))
+			  AND COALESCE(inferred_role, '') <> 'payment_proof'
+			  AND received_at >= NOW() - interval '30 minutes'
+		)
+	`, brandID, convID).Scan(&exists)
+	return exists
+}
+
+func isStaleUnpaidSwitchIntent(msg string) bool {
+	if isExplicitServiceSwitch(msg) {
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(msg))
+	for _, kw := range []string{"yang baru", "yg baru", "order baru", "gak jadi", "ga jadi", "nggak jadi", "tidak jadi", "cek plagiat", "cek turnitin", "cek tuerntin", "cek ithenticate", "cek ai"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// issueUpfrontFullCheckQRIS atomically cancels stale unpaid invoices, issues an INV-FULL-* invoice,
+// updates order stage to MENUNGGU_BAYAR_DP, and emits the real Dynamic QRIS image in one shot.
+func (s *Server) issueUpfrontFullCheckQRIS(
+	ctx context.Context,
+	brandID, convID, orderID uuid.UUID,
+	orderCode, svcName, deviceID, waJID string,
+	amount int64,
+) (res stageTurnResult, err error) {
+	tx, terr := s.pool.Begin(ctx)
+	if terr != nil {
+		return res, terr
+	}
+	_, _ = tx.Exec(ctx, `
+		UPDATE invoices SET status = 'cancelled', updated_at = NOW()
+		WHERE order_id = $1 AND invoice_type IN ('dp','full') AND status IN ('created','pending')
+	`, orderID)
+	invID := uuid.New()
+	invCode := fmt.Sprintf("INV-FULL-%s", strings.ToUpper(invID.String()[:6]))
+	payURL := fmt.Sprintf("http://127.0.0.1:%d/pay-sim/%s", s.cfg.Port, invCode)
+	exp := time.Now().UTC().Add(24 * time.Hour)
+	if _, perr := tx.Exec(ctx, `
+		INSERT INTO invoices (id, brand_id, order_id, invoice_code, invoice_type, amount, currency, status, provider, payment_url, expires_at)
+		VALUES ($1,$2,$3,$4,'full',$5,'IDR','pending','qris_manual_acc',$6,$7)
+	`, invID, brandID, orderID, invCode, amount, payURL, exp); perr != nil {
+		_ = tx.Rollback(ctx)
+		return res, perr
+	}
+	now := time.Now().UTC()
+	_, _ = tx.Exec(ctx, `
+		UPDATE orders
+		SET total_amount = $2, net_amount = $2, remaining_amount = $2,
+		    dp_percent = 100, dp_amount = $2, dp_offered_amount = $2,
+		    dp_offered_at = $3, dp_qris_sent_at = $3, agent_stage = $4,
+		    last_question_type = 'await_payment', updated_at = NOW()
+		WHERE id = $1
+	`, orderID, amount, now, StageMenungguBayarDP)
+	if cerr := tx.Commit(ctx); cerr != nil {
+		return res, cerr
+	}
+	caption := fmt.Sprintf("Siap Kak, file-nya sudah kami terima untuk %s ya 😊 Pembayaran lunas di awal %s — silakan scan QRIS di atas, kalau sudah bayar kabari kami ya.", svcName, formatRupiahID(amount))
+	qrisMsgID, qerr := s.sendOutboundStageQRISWithCaption(ctx, convID, deviceID, waJID, orderID, orderCode, invCode, brandID, amount, caption)
+	if qerr != nil {
+		_, _ = s.pool.Exec(ctx, `UPDATE orders SET agent_stage=$2, dp_qris_sent_at=NULL WHERE id=$1`, orderID, StageMenungguSetujuDP)
+		return res, qerr
+	}
+	_, _ = s.pool.Exec(ctx, `UPDATE orders SET dp_qris_message_id=$2 WHERE id=$1`, orderID, qrisMsgID)
+	res.Handled = true
+	res.OrderID = orderID
+	res.OrderCode = orderCode
+	res.Stage = StageMenungguBayarDP
+	res.QRISSent = true
+	res.QRISAmount = amount
+	res.QRISMsgID = qrisMsgID
+	res.ReplyText = caption
+	res.Intent = "stage1_upfront_qris_sent"
+	return res, nil
 }
 
 type ownerPaymentAlertParams struct {
@@ -2414,7 +2526,7 @@ func (s *Server) runStage1Turn(
 
 	// No active Stage 1 order -> Stage 2 past-order reference check OR Stage 1 greeting
 	if err != nil && !customOrderMaterialized {
-		matchedSvcID, _, svcName, svcPrice, rawSvcFC, ok := s.matchBrandServiceForMessage(ctx, brandID, trimmed)
+		matchedSvcID, matchedSvcCode, svcName, svcPrice, rawSvcFC, ok := s.matchBrandServiceForMessage(ctx, brandID, trimmed)
 
 		// Stage 2: Recognize references to previous orders ("kayak kemarin", "seperti sebelumnya", "order lagi", etc.)
 		if isPastOrderReference(trimmed) {
@@ -2741,6 +2853,13 @@ func (s *Server) runStage1Turn(
 			return res, insErr
 		}
 		_, _ = s.pool.Exec(ctx, `UPDATE conversations SET active_order_id = $2, updated_at = NOW() WHERE id = $1`, convID, newOrderID)
+		// Fast-track: if this is an upfront check service (CEK-*) and client already sent a document, emit QRIS immediately on Turn 1!
+		if isUpfrontFullPaymentService(matchedSvcCode, svcName) && svcPrice > 0 && s.hasRecentDocumentForConv(ctx, brandID, convID, att) {
+			if qRes, qErr := s.issueUpfrontFullCheckQRIS(ctx, brandID, convID, newOrderID, newCode, svcName, deviceID, waJID, svcPrice); qErr == nil {
+				markEvent(newOrderID, "stage1_upfront_qris_sent")
+				return qRes, nil
+			}
+		}
 		if initialStage == StageMenungguForm {
 			_, reply, _ = s.sendOutboundStageForm(ctx, brandID, convID, deviceID, waJID, fc, autoSend)
 		} else if autoSend {
@@ -2828,45 +2947,72 @@ func (s *Server) runStage1Turn(
 		}
 	}
 
-	// Flexible Service Switching before DP stage: if client explicitly changes service (e.g. "jadinya joki makalah aja kak")
-	if (orderStage == StageSapaanAwal || orderStage == StageMenungguForm || orderStage == StageValidasiForm) && isExplicitServiceSwitch(trimmed) {
-		if newSvcID, _, newSvcName, newSvcPrice, newRawFC, matched := s.matchBrandServiceForMessage(ctx, brandID, trimmed); matched && newSvcID != resolvedSvcID {
-			resolvedSvcID = newSvcID
-			svcName = newSvcName
-			netAmt = newSvcPrice
-			fc = newRawFC
-			formData = map[string]string{}
-			missing = []string{}
-			openQs = []StageOpenQuestion{}
-			notes = []StageBriefNote{}
-			summaryText = ""
-			summaryVer = 0
-			confirmedVer = nil
-			_, _ = s.pool.Exec(ctx, `
-				UPDATE orders
-				SET service_id = $2, title = $3, total_amount = $4, net_amount = $4, remaining_amount = $4,
-				    agent_stage = $5, form_data = '{}'::jsonb, missing_fields = '[]'::jsonb, open_questions = '[]'::jsonb,
-				    brief_notes = '[]'::jsonb, summary_text = '', summary_version = 0, client_confirmed_summary_version = NULL,
-				    last_question_type = 'offer_form', last_question_key = '', updated_at = NOW()
-				WHERE id = $1
-			`, orderID, newSvcID, newSvcName, newSvcPrice, StageSapaanAwal)
-			fallback := fmt.Sprintf("Siap, Kak! Kita ganti ke %s ya (mulai %s). Mau langsung aku kirim form ordernya atau mau diskusi detailnya dulu, Kak?", newSvcName, formatRupiahID(newSvcPrice))
-			reply := s1Reply(map[string]any{
-				"stage":             StageSapaanAwal,
-				"action":            "service_switched",
-				"service_name":      newSvcName,
-				"base_price_str":    formatRupiahID(newSvcPrice),
-				"forbid_dp_or_qris": true,
-				"instruction":       "Klien mengganti layanan ke service_name. Sambut perubahan dengan luwes, sebutkan harga mulai layanan baru, dan tawarkan mau kirim form atau bahas detail dulu. Jangan membahas layanan lama lagi.",
-			}, fallback)
-			if autoSend {
-				_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+	// Flexible Service Switching before payment is verified:
+	// Also allows switching away from a stale unpaid MENUNGGU_SETUJU_DP / MENUNGGU_BAYAR_DP order (when no pending/verified ACC exists).
+	canSwitchStage := orderStage == StageSapaanAwal || orderStage == StageMenungguForm || orderStage == StageValidasiForm ||
+		orderStage == StageMenungguSetujuDP || orderStage == StageMenungguBayarDP
+	wantsSwitch := isExplicitServiceSwitch(trimmed)
+	if !wantsSwitch && (orderStage == StageMenungguSetujuDP || orderStage == StageMenungguBayarDP) {
+		wantsSwitch = isStaleUnpaidSwitchIntent(trimmed)
+	}
+	if canSwitchStage && wantsSwitch {
+		var hasActiveVer bool
+		var ordPaySt string
+		_ = s.pool.QueryRow(ctx, `SELECT COALESCE(payment_status,'unpaid') FROM orders WHERE id=$1`, orderID).Scan(&ordPaySt)
+		_ = s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM dp_verification_requests WHERE order_id=$1 AND status IN ('pending','verified'))`, orderID).Scan(&hasActiveVer)
+		if ordPaySt == "unpaid" && !hasActiveVer {
+			if newSvcID, newSvcCode, newSvcName, newSvcPrice, newRawFC, matched := s.matchBrandServiceForMessage(ctx, brandID, trimmed); matched && newSvcID != resolvedSvcID {
+				resolvedSvcID = newSvcID
+				svcCode = newSvcCode
+				svcName = newSvcName
+				netAmt = newSvcPrice
+				fc = newRawFC
+				formData = map[string]string{}
+				missing = []string{}
+				openQs = []StageOpenQuestion{}
+				notes = []StageBriefNote{}
+				summaryText = ""
+				summaryVer = 0
+				confirmedVer = nil
+				_, _ = s.pool.Exec(ctx, `
+					UPDATE invoices SET status = 'cancelled', updated_at = NOW()
+					WHERE order_id = $1 AND invoice_type IN ('dp','full') AND status IN ('created','pending')
+				`, orderID)
+				_, _ = s.pool.Exec(ctx, `
+					UPDATE orders
+					SET service_id = $2, title = $3, total_amount = $4, net_amount = $4, remaining_amount = $4,
+					    dp_percent = 0, dp_amount = 0, dp_offered_at = NULL, dp_offered_amount = NULL,
+					    dp_qris_sent_at = NULL, dp_qris_message_id = '',
+					    agent_stage = $5, form_data = '{}'::jsonb, missing_fields = '[]'::jsonb, open_questions = '[]'::jsonb,
+					    brief_notes = '[]'::jsonb, summary_text = '', summary_version = 0, client_confirmed_summary_version = NULL,
+					    last_question_type = 'offer_form', last_question_key = '', updated_at = NOW()
+					WHERE id = $1
+				`, orderID, newSvcID, newSvcName, newSvcPrice, StageSapaanAwal)
+				// Fast-track: switching to upfront check service (CEK-*) with document already sent -> emit Dynamic QRIS immediately!
+				if isUpfrontFullPaymentService(newSvcCode, newSvcName) && newSvcPrice > 0 && s.hasRecentDocumentForConv(ctx, brandID, convID, att) {
+					if qRes, qErr := s.issueUpfrontFullCheckQRIS(ctx, brandID, convID, orderID, orderCode, newSvcName, deviceID, waJID, newSvcPrice); qErr == nil {
+						markEvent(orderID, "stage1_service_switched_upfront_qris")
+						return qRes, nil
+					}
+				}
+				fallback := fmt.Sprintf("Siap, Kak! Kita ganti ke %s ya (mulai %s). Mau langsung aku kirim form ordernya atau mau diskusi detailnya dulu, Kak?", newSvcName, formatRupiahID(newSvcPrice))
+				reply := s1Reply(map[string]any{
+					"stage":             StageSapaanAwal,
+					"action":            "service_switched",
+					"service_name":      newSvcName,
+					"base_price_str":    formatRupiahID(newSvcPrice),
+					"forbid_dp_or_qris": true,
+					"instruction":       "Klien mengganti layanan ke service_name. Sambut perubahan dengan luwes, sebutkan harga mulai layanan baru, dan tawarkan mau kirim form atau bahas detail dulu. Jangan membahas layanan lama lagi.",
+				}, fallback)
+				if autoSend {
+					_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+				}
+				markEvent(orderID, "stage1_service_switched")
+				res.Stage = StageSapaanAwal
+				res.ReplyText = reply
+				res.Intent = "stage1_service_switched"
+				return res, nil
 			}
-			markEvent(orderID, "stage1_service_switched")
-			res.Stage = StageSapaanAwal
-			res.ReplyText = reply
-			res.Intent = "stage1_service_switched"
-			return res, nil
 		}
 	}
 
@@ -2923,6 +3069,13 @@ func (s *Server) runStage1Turn(
 	// --- STAGE MACHINE ---
 	switch orderStage {
 	case StageSapaanAwal:
+		// Fast-track upfront check service (CEK-*) once client already sent their file -> emit Dynamic QRIS right away!
+		if isUpfrontFullPaymentService(svcCode, svcNameLookup) && netAmt > 0 && s.hasRecentDocumentForConv(ctx, brandID, convID, att) {
+			if qRes, qErr := s.issueUpfrontFullCheckQRIS(ctx, brandID, convID, orderID, orderCode, svcName, deviceID, waJID, netAmt); qErr == nil {
+				markEvent(orderID, "stage1_upfront_qris_sent")
+				return qRes, nil
+			}
+		}
 		// If client sent form content directly or explicitly wants to order
 		merged, parsedAny := parseFormSubmission(trimmed, formData, fc, att != nil, savedAssetName)
 		if parsedAny {
@@ -3326,6 +3479,57 @@ func (s *Server) runStage1Turn(
 						return res, nil
 					}
 					_ = tx.Rollback(ctx)
+				}
+			}
+
+			// If client asks where to pay or asks to send QRIS while already in MENUNGGU_BAYAR_DP,
+			// ALWAYS emit the real Dynamic QRIS image immediately (never let LLM write a fake promise!).
+			if isPaymentDestinationRequest(trimmed) || isDPApprovalAnswer(trimmed) {
+				var invCode string
+				var invAmt int64
+				qerr := s.pool.QueryRow(ctx, `
+					SELECT invoice_code, amount FROM invoices
+					WHERE order_id = $1 AND invoice_type IN ('dp','full') AND status IN ('created','pending')
+					ORDER BY created_at DESC LIMIT 1
+				`, orderID).Scan(&invCode, &invAmt)
+				if qerr != nil || invAmt <= 0 {
+					invAmt = netAmt
+					if dpOfferedAmt != nil && *dpOfferedAmt > 0 {
+						invAmt = *dpOfferedAmt
+					}
+					if invAmt > 0 {
+						invType := "dp"
+						invPrefix := "INV-DP"
+						if invAmt >= netAmt && netAmt > 0 {
+							invType = "full"
+							invPrefix = "INV-FULL"
+						}
+						invID := uuid.New()
+						invCode = fmt.Sprintf("%s-%s", invPrefix, strings.ToUpper(invID.String()[:6]))
+						payURL := fmt.Sprintf("http://127.0.0.1:%d/pay-sim/%s", s.cfg.Port, invCode)
+						exp := time.Now().UTC().Add(24 * time.Hour)
+						_, _ = s.pool.Exec(ctx, `
+							INSERT INTO invoices (id, brand_id, order_id, invoice_code, invoice_type, amount, currency, status, provider, payment_url, expires_at)
+							VALUES ($1,$2,$3,$4,$5,$6,'IDR','pending','qris_manual_acc',$7,$8)
+						`, invID, brandID, orderID, invCode, invType, invAmt, payURL, exp)
+					}
+				}
+				if invCode != "" && invAmt > 0 {
+					if qrisMsgID, qSendErr := s.sendOutboundStageQRIS(ctx, convID, deviceID, waJID, orderID, orderCode, invCode, brandID, invAmt); qSendErr == nil {
+						_, _ = s.pool.Exec(ctx, `UPDATE orders SET dp_qris_sent_at=NOW(), dp_qris_message_id=$2, updated_at=NOW() WHERE id=$1`, orderID, qrisMsgID)
+						markEvent(orderID, "stage1_qris_resent")
+						res.Stage = StageMenungguBayarDP
+						res.QRISSent = true
+						res.QRISAmount = invAmt
+						res.QRISMsgID = qrisMsgID
+						if strings.HasPrefix(strings.ToUpper(invCode), "INV-FULL-") {
+							res.ReplyText = fmt.Sprintf("Ini QRIS untuk pembayaran lunas %s ya Kak. Kalau sudah bayar, kabari kami ya.", formatRupiahID(invAmt))
+						} else {
+							res.ReplyText = fmt.Sprintf("Ini QRIS untuk DP %s, Kak. Kalau sudah bayar, kabari kami, ya.", formatRupiahID(invAmt))
+						}
+						res.Intent = "stage1_qris_resent"
+						return res, nil
+					}
 				}
 			}
 
