@@ -5,6 +5,7 @@ import { cn, formatRupiah } from '../lib/utils';
 import { useToast } from '../context/ToastContext';
 import { BrandBadge, useBrand } from '../context/BrandContext';
 import { PopSelect } from '../components/mint/PopSelect';
+import { BrandingPWACard } from '../components/settings/BrandingPWACard';
 
 interface UserRow {
   id: string;
@@ -251,8 +252,11 @@ export function SettingsPage() {
     <div className="mx-auto max-w-6xl space-y-5">
       <div>
         <h1 className="text-2xl font-black text-ink">Pengaturan Bisnis & Hak Akses</h1>
-        <p className="text-sm font-semibold text-ink/70">Konfigurasi QRIS Dinamis GoPay (nominal otomatis), serta kelola owner, worker, skill, dan akun afiliasi.</p>
+        <p className="text-sm font-semibold text-ink/70">Konfigurasi identitas aplikasi &amp; PWA, QRIS Dinamis GoPay (nominal otomatis), serta kelola owner, worker, skill, dan akun afiliasi.</p>
       </div>
+
+      {/* App Branding & PWA Card */}
+      <BrandingPWACard />
 
       {/* Global Settings Card (PRD Page 3-4: Nomor WhatsApp Owner + Nilai Bawaan Global) */}
       <form onSubmit={handleSaveGlobal} className="pop-card space-y-4 p-5">

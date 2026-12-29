@@ -37,6 +37,7 @@ import { apiFetch } from '../../lib/api';
 import { cn } from '../../lib/utils';
 import { CartoonAvatar } from './CartoonAvatar';
 import { PopSelect } from './PopSelect';
+import { BrandMark } from './BrandMark';
 
 interface NavItem {
   to: string;
@@ -118,7 +119,7 @@ const AFFILIATE_NAV_GROUPS: NavGroup[] = [
 ];
 
 export function AppShell({ children }: { children: React.ReactNode }) {
-  const { user, appName, gateway, logout } = useAuth();
+  const { user, appName, branding, gateway, logout } = useAuth();
   const { brands, activeBrandId, activeBrand, setBrandId, hasBrandAccess, loadingBrands, brandQueryParam } = useBrand();
   const navigate = useNavigate();
   const location = useLocation();
@@ -342,7 +343,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             onClick={() => navigate(user?.role === 'worker' ? '/worker' : user?.role === 'affiliate' ? '/affiliate' : '/dashboard')}
             className="pop-focus flex shrink-0 items-center gap-2"
           >
-            <span className="pop-wordmark text-[28px] leading-none sm:text-[36px]">{appName}</span>
+            <BrandMark branding={branding} variant="header" />
           </button>
 
           <button
@@ -567,7 +568,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <div className="fixed inset-0 bg-ink/45" onClick={() => setDrawerOpen(false)} />
             <div className="relative z-10 flex h-full w-[270px] max-w-[85vw] flex-col border-r-2 border-ink bg-paper shadow-pop-lg">
               <div className="flex h-[72px] items-center justify-between border-b-2 border-ink bg-mint px-4">
-                <span className="pop-wordmark text-[26px]">{appName}</span>
+                <BrandMark branding={branding} variant="drawer" />
                 <button
                   type="button"
                   onClick={() => setDrawerOpen(false)}

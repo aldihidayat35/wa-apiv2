@@ -1,3 +1,5 @@
+import type { AppBranding } from './branding';
+
 export interface User {
   id: string;
   email: string;
@@ -25,6 +27,7 @@ export interface AuthMeResponse {
   user: User;
   workspace_name: string;
   app_name: string;
+  branding?: AppBranding;
   timezone: string;
   simulation_mode: boolean;
   gateway: GatewayStatus;

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Eye, EyeOff, Lock, Mail, Sparkles } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { BrandMark } from '../components/mint/BrandMark';
 import { apiFetch, ApiError } from '../lib/api';
 
 const DEMO_ACCOUNTS = [
@@ -12,7 +13,7 @@ const DEMO_ACCOUNTS = [
 ];
 
 export function LoginPage() {
-  const { appName, workspaceName, simulationMode, login } = useAuth();
+  const { branding, workspaceName, simulationMode, login } = useAuth();
   const navigate = useNavigate();
 
   const [mode, setMode] = useState<'login' | 'recover' | 'reset'>('login');
@@ -89,7 +90,7 @@ export function LoginPage() {
 
       <div className="relative z-10 w-full max-w-md">
         <div className="mb-5 text-center">
-          <div className="pop-wordmark text-[54px] leading-none">{appName}</div>
+          <BrandMark branding={branding} variant="login" />
           <p className="mt-2 inline-flex items-center gap-1.5 rounded-full border-2 border-ink bg-paper px-3.5 py-1 text-xs font-extrabold shadow-pop-sm">
             {workspaceName} · WhatsApp Business Workspace
           </p>

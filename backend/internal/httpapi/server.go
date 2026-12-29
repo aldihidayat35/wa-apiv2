@@ -94,12 +94,21 @@ func (s *Server) buildRouter() chi.Router {
 	r.Get("/healthz", s.handleHealthz)
 	r.Get("/readyz", s.handleReadyz)
 
+	// Dynamic PWA manifest, Service Worker, favicon & iOS touch icon
+	r.Get("/manifest.webmanifest", s.handleWebManifest)
+	r.Get("/sw.js", s.handleServiceWorker)
+	r.Get("/favicon.ico", s.handleFavicon)
+	r.Get("/apple-touch-icon.png", s.handleAppleTouchIcon)
+
 	// External signed webhooks (GOWA & Payment Gateway)
 	r.Post("/hooks/whatsapp", s.handleWhatsAppWebhook)
 	r.Post("/hooks/payments", s.handlePaymentWebhook)
 
 	r.Route("/api/v1", func(api chi.Router) {
 		api.Get("/system/health", s.handleSystemHealth)
+		api.Get("/branding", s.handleGetBranding)
+		api.Get("/branding/logo", s.handleGetBrandingLogo)
+		api.Get("/branding/icon/{variant}", s.handleGetBrandingIcon)
 
 		api.Route("/auth", func(ar chi.Router) {
 			ar.Post("/login", s.handleLogin)
@@ -129,6 +138,7 @@ func (s *Server) buildRouter() chi.Router {
 				ow.Put("/brands/{id}/assignments", s.handleUpdateBrandAssignments)
 				ow.Get("/settings/global", s.handleGetGlobalSettings)
 				ow.Put("/settings/global", s.handleUpdateGlobalSettings)
+				ow.Put("/settings/branding", s.handleUpdateBranding)
 				ow.Get("/settings/owner-call/status", s.handleGetOwnerCallStatus)
 				ow.Post("/settings/owner-call/test", s.handleTestOwnerCall)
 
@@ -399,27 +409,44 @@ func (s *Server) mountSPA(r chi.Router) {
 	if staticDir == "" {
 		return
 	}
+	serveIndex := func(w http.ResponseWriter, req *http.Request) {
+		indexPath := filepath.Join(staticDir, "index.html")
+		raw, err := os.ReadFile(indexPath)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"service": s.loadAppBranding(req.Context()).AppName,
+				"status":  "backend_ready",
+				"note":    "Frontend build belum tersedia di APP_STATIC_DIR",
+			})
+			return
+		}
+		rendered := s.renderDynamicIndexHTML(req.Context(), string(raw))
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+		w.Header().Set("Pragma", "no-cache")
+		_, _ = w.Write([]byte(rendered))
+	}
+
+	r.Get("/", serveIndex)
 	r.NotFound(func(w http.ResponseWriter, req *http.Request) {
 		if strings.HasPrefix(req.URL.Path, "/api/") || strings.HasPrefix(req.URL.Path, "/hooks/") {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found", "message": "Endpoint tidak ditemukan"})
 			return
 		}
 		clean := filepath.Clean(strings.TrimPrefix(req.URL.Path, "/"))
+		if clean == "." || clean == "index.html" {
+			serveIndex(w, req)
+			return
+		}
 		target := filepath.Join(staticDir, clean)
 		if info, err := os.Stat(target); err == nil && !info.IsDir() {
+			if strings.HasPrefix(req.URL.Path, "/assets/") {
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			}
 			http.ServeFile(w, req, target)
 			return
 		}
-		index := filepath.Join(staticDir, "index.html")
-		if _, err := os.Stat(index); err == nil {
-			http.ServeFile(w, req, index)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"service": s.cfg.AppName,
-			"status":  "backend_ready",
-			"note":    "Frontend build belum tersedia di APP_STATIC_DIR",
-		})
+		serveIndex(w, req)
 	})
 }
 
@@ -483,9 +510,11 @@ func (s *Server) handleSystemHealth(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	dbOK := s.pool.Ping(ctx) == nil
 	gwStatus := s.gw.Status(ctx)
+	branding := s.loadAppBranding(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"app_name":        s.cfg.AppName,
-		"workspace_name":  s.cfg.WorkspaceName,
+		"app_name":        branding.AppName,
+		"workspace_name":  branding.WorkspaceName,
+		"branding":        branding,
 		"app_env":         s.cfg.AppEnv,
 		"timezone":        s.cfg.Timezone,
 		"simulation_mode": s.cfg.SimulationMode,
@@ -563,10 +592,12 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFromContext(r.Context())
 	gwStatus := s.gw.Status(r.Context())
 	assigned, _, csBrands := s.loadUserAssignedBrands(r.Context(), p.UserID)
+	branding := s.loadAppBranding(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user":            p,
-		"workspace_name":  s.cfg.WorkspaceName,
-		"app_name":        s.cfg.AppName,
+		"workspace_name":  branding.WorkspaceName,
+		"app_name":        branding.AppName,
+		"branding":        branding,
 		"timezone":        s.cfg.Timezone,
 		"simulation_mode": s.cfg.SimulationMode,
 		"gateway":         gwStatus,
