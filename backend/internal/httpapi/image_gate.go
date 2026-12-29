@@ -131,6 +131,7 @@ func (s *Server) hasPendingPaymentOrderForConv(ctx context.Context, brandID, con
 		FROM orders o
 		WHERE o.brand_id = $1 AND o.conversation_id = $2
 		  AND o.status NOT IN ('cancelled', 'closed')
+		  AND o.payment_status = 'unpaid'
 		  AND (o.agent_stage IN ('MENUNGGU_BAYAR_DP','MENUNGGU_VERIFIKASI_OWNER')
 		       OR o.status IN ('awaiting_initial_payment','awaiting_final_payment'))
 		ORDER BY o.updated_at DESC

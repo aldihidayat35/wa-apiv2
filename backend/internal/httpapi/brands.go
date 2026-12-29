@@ -350,7 +350,7 @@ func (s *Server) handleListBrands(w http.ResponseWriter, r *http.Request) {
 			b.working_hours, b.order_settings, b.payment_settings, b.notification_settings,
 			b.is_default, b.is_active,
 			(SELECT COUNT(*) FROM brand_devices bd WHERE bd.brand_id = b.id)::int,
-			(SELECT COUNT(*) FROM orders o WHERE o.brand_id = b.id)::int,
+			(SELECT COUNT(*) FROM orders o WHERE o.brand_id = b.id AND o.is_recorded = TRUE)::int,
 			(SELECT COUNT(*) FROM templates t WHERE t.brand_id = b.id)::int,
 			(SELECT COUNT(*) FROM customers c WHERE c.brand_id = b.id)::int,
 			(SELECT COUNT(*) FROM user_brand_assignments uba WHERE uba.brand_id = b.id)::int,

@@ -1686,6 +1686,7 @@ func (s *Server) hasRecentDocumentForConv(ctx context.Context, brandID, convID u
 		return false
 	}
 	var exists bool
+	resetAt := s.loadConversationMemoryResetAt(ctx, convID)
 	_ = s.pool.QueryRow(ctx, `
 		SELECT EXISTS(
 			SELECT 1 FROM chat_attachments
@@ -1693,8 +1694,9 @@ func (s *Server) hasRecentDocumentForConv(ctx context.Context, brandID, convID u
 			  AND (media_type = 'document' OR detected_kind IN ('docx','pdf','text'))
 			  AND COALESCE(inferred_role, '') <> 'payment_proof'
 			  AND received_at >= NOW() - interval '30 minutes'
+			  AND ($3::timestamptz IS NULL OR received_at >= $3)
 		)
-	`, brandID, convID).Scan(&exists)
+	`, brandID, convID, resetAt).Scan(&exists)
 	return exists
 }
 
@@ -1711,14 +1713,20 @@ func isStaleUnpaidSwitchIntent(msg string) bool {
 	return false
 }
 
-// issueUpfrontFullCheckQRIS atomically cancels stale unpaid invoices, issues an INV-FULL-* invoice,
-// updates order stage to MENUNGGU_BAYAR_DP, and emits the real Dynamic QRIS image in one shot.
+// issueUpfrontFullCheckQRIS atomically cancels stale unpaid invoices, syncs service_id & title when provided,
+// issues an INV-FULL-* invoice, updates order stage to MENUNGGU_BAYAR_DP, and emits the real Dynamic QRIS image in one shot.
 func (s *Server) issueUpfrontFullCheckQRIS(
 	ctx context.Context,
 	brandID, convID, orderID uuid.UUID,
 	orderCode, svcName, deviceID, waJID string,
 	amount int64,
+	svcID ...*uuid.UUID,
 ) (res stageTurnResult, err error) {
+	var resolvedSvcID *uuid.UUID
+	if len(svcID) > 0 && svcID[0] != nil && *svcID[0] != uuid.Nil {
+		sid := *svcID[0]
+		resolvedSvcID = &sid
+	}
 	tx, terr := s.pool.Begin(ctx)
 	if terr != nil {
 		return res, terr
@@ -1741,12 +1749,14 @@ func (s *Server) issueUpfrontFullCheckQRIS(
 	now := time.Now().UTC()
 	_, _ = tx.Exec(ctx, `
 		UPDATE orders
-		SET total_amount = $2, net_amount = $2, remaining_amount = $2,
+		SET service_id = COALESCE($5, service_id),
+		    title = CASE WHEN $6 <> '' THEN $6 ELSE title END,
+		    total_amount = $2, net_amount = $2, remaining_amount = $2,
 		    dp_percent = 100, dp_amount = $2, dp_offered_amount = $2,
 		    dp_offered_at = $3, dp_qris_sent_at = $3, agent_stage = $4,
 		    last_question_type = 'await_payment', updated_at = NOW()
 		WHERE id = $1
-	`, orderID, amount, now, StageMenungguBayarDP)
+	`, orderID, amount, now, StageMenungguBayarDP, resolvedSvcID, strings.TrimSpace(svcName))
 	if cerr := tx.Commit(ctx); cerr != nil {
 		return res, cerr
 	}
@@ -2245,6 +2255,12 @@ func (s *Server) tryHandleOwnerDPVerificationReply(ctx context.Context, p waHook
 		slog.Warn("owner ACC payment callback did not verify", "order_id", orderID, "pay_status", payStatusStr)
 		return true, map[string]any{"status": "payment_not_verified", "payment_result": payRes, "order_id": orderID, "changed": false}, http.StatusOK
 	}
+	// Refresh orderCode in case processPaymentCallback promoted DRAFT-XXXXXX -> ORD-YYYY-NNN-XXX.
+	if pc, ok := payRes["order_code"].(string); ok && pc != "" {
+		orderCode = pc
+	} else {
+		_ = s.pool.QueryRow(ctx, `SELECT order_code FROM orders WHERE id = $1`, orderID).Scan(&orderCode)
+	}
 
 	sendDev := strings.TrimSpace(notifyDev)
 	if sendDev == "" {
@@ -2483,6 +2499,7 @@ func (s *Server) runStage1Turn(
 	// Fallback: if no active Stage 1 order exists yet, check ONLY the single MOST RECENT outbound text message
 	// (within 2 hours) when client approves DP / asks payment destination so custom Owner quotes emit real Dynamic QRIS
 	// WITHOUT ever re-triggering on thank-you replies or past payment-check / confirmation messages.
+	resetAt := s.loadConversationMemoryResetAt(ctx, convID)
 	customOrderMaterialized := false
 	if err != nil && (isDPApprovalAnswer(trimmed) || isPaymentDestinationRequest(trimmed)) {
 		var lastOutBody string
@@ -2492,9 +2509,10 @@ func (s *Server) runStage1Turn(
 			FROM messages
 			WHERE conversation_id = $1 AND direction = 'outbound' AND content_type = 'text'
 			  AND sent_at >= NOW() - interval '2 hours'
+			  AND ($2::timestamptz IS NULL OR sent_at >= $2)
 			ORDER BY sent_at DESC
 			LIMIT 1
-		`, convID).Scan(&lastOutBody, &lastOutAt)
+		`, convID, resetAt).Scan(&lastOutBody, &lastOutAt)
 		if qerr == nil && isOutboundDPOfferMessage(lastOutBody) {
 			var noLaterOrder bool
 			_ = s.pool.QueryRow(ctx, `
@@ -2530,7 +2548,7 @@ func (s *Server) runStage1Turn(
 
 		// Stage 2: Recognize references to previous orders ("kayak kemarin", "seperti sebelumnya", "order lagi", etc.)
 		if isPastOrderReference(trimmed) {
-			hist := s.loadClientHistoryContext(ctx, brandID, custID, convID)
+			hist := s.loadClientHistoryContextForMessage(ctx, brandID, custID, convID, trimmed, nil)
 			relevant := make([]ai.PastOrderSummary, 0)
 			if !hist.HistoryUnavailable {
 				relevant = findRelevantPastOrders(hist.PastOrders, trimmed, matchedSvcID, svcName)
@@ -2549,18 +2567,16 @@ func (s *Server) runStage1Turn(
 				}, fallback)
 				if ok {
 					newOrderID := uuid.New()
-					var seq int64
-					_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) + 1 FROM orders WHERE brand_id = $1`, brandID).Scan(&seq)
-					newCode := fmt.Sprintf("ORD-%d-%03d-%s", time.Now().Year(), seq, strings.ToUpper(newOrderID.String()[:3]))
+					newCode := stagingOrderCode(newOrderID)
 					_, _ = s.pool.Exec(ctx, `
 						INSERT INTO orders (
 							id, brand_id, conversation_id, order_code, customer_id, service_id, title, status, payment_status,
 							total_amount, discount_amount, net_amount, dp_percent, dp_amount, paid_amount, remaining_amount,
-							latest_source, agent_stage, is_repeat_order
+							latest_source, agent_stage, is_repeat_order, is_recorded
 						) VALUES (
 							$1,$2,$3,$4,$5,$6,$7,'draft','unpaid',
 							$8,0,$8,0,0,0,$8,
-							'whatsapp',$9,FALSE
+							'whatsapp',$9,FALSE,FALSE
 						)
 					`, newOrderID, brandID, convID, newCode, custID, matchedSvcID, svcName, svcPrice, StageSapaanAwal)
 					_, _ = s.pool.Exec(ctx, `UPDATE conversations SET active_order_id = $2, updated_at = NOW() WHERE id = $1`, convID, newOrderID)
@@ -2583,9 +2599,7 @@ func (s *Server) runStage1Turn(
 			// Case 2: Multiple relevant past orders -> ask short disambiguation (stored in DB for restart durability!)
 			if len(relevant) > 1 {
 				newOrderID := uuid.New()
-				var seq int64
-				_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) + 1 FROM orders WHERE brand_id = $1`, brandID).Scan(&seq)
-				newCode := fmt.Sprintf("ORD-%d-%03d-%s", time.Now().Year(), seq, strings.ToUpper(newOrderID.String()[:3]))
+				newCode := stagingOrderCode(newOrderID)
 				candJSON, _ := json.Marshal(relevant)
 				fdMap := map[string]string{"_past_candidates": string(candJSON)}
 				fdBytes, _ := json.Marshal(fdMap)
@@ -2605,23 +2619,17 @@ func (s *Server) runStage1Turn(
 					title = svcName
 					initPrice = svcPrice
 				}
-				cNum, _ := allocateClientOrderNumberPool(ctx, s.pool, brandID, custID)
-				var cNumPtr *int
-				if cNum > 0 {
-					cn := cNum
-					cNumPtr = &cn
-				}
 				_, _ = s.pool.Exec(ctx, `
 					INSERT INTO orders (
 						id, brand_id, conversation_id, order_code, customer_id, service_id, title, status, payment_status,
 						total_amount, discount_amount, net_amount, dp_percent, dp_amount, paid_amount, remaining_amount,
-						latest_source, agent_stage, is_repeat_order, form_data, open_questions, last_question_type, last_question_key, client_order_number
+						latest_source, agent_stage, is_repeat_order, form_data, open_questions, last_question_type, last_question_key, client_order_number, is_recorded
 					) VALUES (
 						$1,$2,$3,$4,$5,$6,$7,'draft','unpaid',
 						$8,0,$8,0,0,0,$8,
-						'whatsapp',$9,TRUE,$10,$11,'clarify_past_order','select_past_order',$12
+						'whatsapp',$9,TRUE,$10,$11,'clarify_past_order','select_past_order',NULL,FALSE
 					)
-				`, newOrderID, brandID, convID, newCode, custID, svcPtr, title, initPrice, StageGaliKebutuhan, fdBytes, oqBytes, cNumPtr)
+				`, newOrderID, brandID, convID, newCode, custID, svcPtr, title, initPrice, StageGaliKebutuhan, fdBytes, oqBytes)
 				_, _ = s.pool.Exec(ctx, `UPDATE conversations SET active_order_id = $2, updated_at = NOW() WHERE id = $1`, convID, newOrderID)
 
 				var sb strings.Builder
@@ -2694,9 +2702,7 @@ func (s *Server) runStage1Turn(
 			}
 
 			newOrderID := uuid.New()
-			var seq int64
-			_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) + 1 FROM orders WHERE brand_id = $1`, brandID).Scan(&seq)
-			newCode := fmt.Sprintf("ORD-%d-%03d-%s", time.Now().Year(), seq, strings.ToUpper(newOrderID.String()[:3]))
+			newCode := stagingOrderCode(newOrderID)
 			notes := []StageBriefNote{{
 				Text:        fmt.Sprintf("Referensi order sebelumnya (%s): %s", past.OrderCode, reusable),
 				SourceMsgID: inboundMsgID,
@@ -2720,12 +2726,12 @@ func (s *Server) runStage1Turn(
 						id, brand_id, conversation_id, order_code, customer_id, service_id, title, status, payment_status,
 						total_amount, discount_amount, net_amount, dp_percent, dp_amount, paid_amount, remaining_amount,
 						latest_source, agent_stage, is_repeat_order, brief_notes, open_questions,
-						last_question_type, last_question_key, summary_text, summary_version
+						last_question_type, last_question_key, summary_text, summary_version, is_recorded
 					) VALUES (
 						$1,$2,$3,$4,$5,$6,$7,'draft','unpaid',
 						$8,0,$8,0,0,0,$8,
 						'whatsapp',$9,TRUE,$10,$11,
-						'specific','repeat_topic_and_changes',$12,1
+						'specific','repeat_topic_and_changes',$12,1,FALSE
 					)
 				`, newOrderID, brandID, convID, newCode, custID, resolvedSvcID, resolvedSvcName, currentPrice, StageGaliKebutuhan, notesB, oqsB, initSum)
 				_ = s.syncOrderBriefTx(ctx, tx, newOrderID, resolvedSvcName, map[string]string{}, notes, oqs, initSum, inboundMsgID)
@@ -2802,11 +2808,9 @@ func (s *Server) runStage1Turn(
 			return res, nil
 		}
 
-		// Create Stage 1 draft order bound strictly to brand_id + conversation_id + customer_id
+		// Create Stage 1 staging draft (is_recorded=FALSE until DP/full payment ACC)
 		newOrderID := uuid.New()
-		var seq int64
-		_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) + 1 FROM orders WHERE brand_id = $1`, brandID).Scan(&seq)
-		newCode := fmt.Sprintf("ORD-%d-%03d-%s", time.Now().Year(), seq, strings.ToUpper(newOrderID.String()[:3]))
+		newCode := stagingOrderCode(newOrderID)
 		rawFCBytes, _ := json.Marshal(rawSvcFC)
 		fc := s.resolveServiceFormConfig(ctx, brandID, matchedSvcID, rawFCBytes)
 
@@ -2832,30 +2836,25 @@ func (s *Server) runStage1Turn(
 			reply = s1Reply(stageCtx, fallback)
 		}
 
-		cNum, _ := allocateClientOrderNumberPool(ctx, s.pool, brandID, custID)
-		var cNumPtr *int
-		if cNum > 0 {
-			cn := cNum
-			cNumPtr = &cn
-		}
 		_, insErr := s.pool.Exec(ctx, `
 			INSERT INTO orders (
 				id, brand_id, conversation_id, order_code, customer_id, service_id, title, status, payment_status,
 				total_amount, discount_amount, net_amount, dp_percent, dp_amount, paid_amount, remaining_amount,
-				latest_source, agent_stage, last_question_type, client_order_number
+				latest_source, agent_stage, last_question_type, client_order_number, is_recorded
 			) VALUES (
 				$1,$2,$3,$4,$5,$6,$7,'draft','unpaid',
 				$8,0,$8,0,0,0,$8,
-				'whatsapp',$9,$10,$11
+				'whatsapp',$9,$10,NULL,FALSE
 			)
-		`, newOrderID, brandID, convID, newCode, custID, matchedSvcID, svcName, svcPrice, initialStage, initialQType, cNumPtr)
+		`, newOrderID, brandID, convID, newCode, custID, matchedSvcID, svcName, svcPrice, initialStage, initialQType)
 		if insErr != nil {
 			return res, insErr
 		}
 		_, _ = s.pool.Exec(ctx, `UPDATE conversations SET active_order_id = $2, updated_at = NOW() WHERE id = $1`, convID, newOrderID)
 		// Fast-track: if this is an upfront check service (CEK-*) and client already sent a document, emit QRIS immediately on Turn 1!
 		if isUpfrontFullPaymentService(matchedSvcCode, svcName) && svcPrice > 0 && s.hasRecentDocumentForConv(ctx, brandID, convID, att) {
-			if qRes, qErr := s.issueUpfrontFullCheckQRIS(ctx, brandID, convID, newOrderID, newCode, svcName, deviceID, waJID, svcPrice); qErr == nil {
+			mID := matchedSvcID
+			if qRes, qErr := s.issueUpfrontFullCheckQRIS(ctx, brandID, convID, newOrderID, newCode, svcName, deviceID, waJID, svcPrice, &mID); qErr == nil {
 				markEvent(newOrderID, "stage1_upfront_qris_sent")
 				return qRes, nil
 			}
@@ -2948,10 +2947,12 @@ func (s *Server) runStage1Turn(
 	}
 
 	// Flexible Service Switching before payment is verified:
-	// Also allows switching away from a stale unpaid MENUNGGU_SETUJU_DP / MENUNGGU_BAYAR_DP order (when no pending/verified ACC exists).
+	// Also allows switching away from a stale unpaid MENUNGGU_SETUJU_DP / MENUNGGU_BAYAR_DP order
+	// AND automatically syncs any unpaid generic "Tugas Custom" (service_id IS NULL) draft to a matched catalog service!
 	canSwitchStage := orderStage == StageSapaanAwal || orderStage == StageMenungguForm || orderStage == StageValidasiForm ||
 		orderStage == StageMenungguSetujuDP || orderStage == StageMenungguBayarDP
-	wantsSwitch := isExplicitServiceSwitch(trimmed)
+	isGenericCustomDraft := resolvedSvcID == uuid.Nil || strings.EqualFold(strings.TrimSpace(orderTitle), "Tugas Custom")
+	wantsSwitch := isExplicitServiceSwitch(trimmed) || isGenericCustomDraft
 	if !wantsSwitch && (orderStage == StageMenungguSetujuDP || orderStage == StageMenungguBayarDP) {
 		wantsSwitch = isStaleUnpaidSwitchIntent(trimmed)
 	}
@@ -2990,7 +2991,8 @@ func (s *Server) runStage1Turn(
 				`, orderID, newSvcID, newSvcName, newSvcPrice, StageSapaanAwal)
 				// Fast-track: switching to upfront check service (CEK-*) with document already sent -> emit Dynamic QRIS immediately!
 				if isUpfrontFullPaymentService(newSvcCode, newSvcName) && newSvcPrice > 0 && s.hasRecentDocumentForConv(ctx, brandID, convID, att) {
-					if qRes, qErr := s.issueUpfrontFullCheckQRIS(ctx, brandID, convID, orderID, orderCode, newSvcName, deviceID, waJID, newSvcPrice); qErr == nil {
+					nID := newSvcID
+					if qRes, qErr := s.issueUpfrontFullCheckQRIS(ctx, brandID, convID, orderID, orderCode, newSvcName, deviceID, waJID, newSvcPrice, &nID); qErr == nil {
 						markEvent(orderID, "stage1_service_switched_upfront_qris")
 						return qRes, nil
 					}
@@ -3027,8 +3029,9 @@ func (s *Server) runStage1Turn(
 		_ = s.pool.QueryRow(ctx, `
 			SELECT COALESCE(body, '') FROM messages
 			WHERE conversation_id = $1 AND direction = 'outbound'
+			  AND ($2::timestamptz IS NULL OR sent_at >= $2)
 			ORDER BY sent_at DESC LIMIT 1
-		`, convID).Scan(&prevOutbound)
+		`, convID, resetAt).Scan(&prevOutbound)
 		prevLower := strings.ToLower(prevOutbound)
 		prevOfferedDP := lastQType == "confirm_dp" || (strings.Contains(prevLower, "dp") && (strings.Contains(prevLower, "lanjut dp") || strings.Contains(prevLower, "mau dp") || strings.Contains(prevLower, "ok dp") || strings.Contains(prevLower, "rp")))
 		if prevOfferedDP && dpQRISSentAt == nil && svcIsFixedPrice {
@@ -3071,7 +3074,12 @@ func (s *Server) runStage1Turn(
 	case StageSapaanAwal:
 		// Fast-track upfront check service (CEK-*) once client already sent their file -> emit Dynamic QRIS right away!
 		if isUpfrontFullPaymentService(svcCode, svcNameLookup) && netAmt > 0 && s.hasRecentDocumentForConv(ctx, brandID, convID, att) {
-			if qRes, qErr := s.issueUpfrontFullCheckQRIS(ctx, brandID, convID, orderID, orderCode, svcName, deviceID, waJID, netAmt); qErr == nil {
+			var sPtr *uuid.UUID
+			if resolvedSvcID != uuid.Nil {
+				sid := resolvedSvcID
+				sPtr = &sid
+			}
+			if qRes, qErr := s.issueUpfrontFullCheckQRIS(ctx, brandID, convID, orderID, orderCode, svcName, deviceID, waJID, netAmt, sPtr); qErr == nil {
 				markEvent(orderID, "stage1_upfront_qris_sent")
 				return qRes, nil
 			}
@@ -3111,8 +3119,9 @@ func (s *Server) runStage1Turn(
 			_ = s.pool.QueryRow(ctx, `
 				SELECT COALESCE(body, '') FROM messages
 				WHERE conversation_id = $1 AND direction = 'outbound'
+				  AND ($2::timestamptz IS NULL OR sent_at >= $2)
 				ORDER BY sent_at DESC LIMIT 1
-			`, convID).Scan(&prevOut)
+			`, convID, resetAt).Scan(&prevOut)
 			if strings.Contains(strings.ToLower(prevOut), "form") {
 				prevOfferedForm = true
 			}
@@ -3483,8 +3492,50 @@ func (s *Server) runStage1Turn(
 			}
 
 			// If client asks where to pay or asks to send QRIS while already in MENUNGGU_BAYAR_DP,
-			// ALWAYS emit the real Dynamic QRIS image immediately (never let LLM write a fake promise!).
+			// first reconcile any stale generic "Tugas Custom" (service_id IS NULL) draft against recent inbound messages
+			// (e.g. client mentioned "cek turnitin" moments ago before asking "mana qris nya kak"),
+			// then ALWAYS emit the real Dynamic QRIS image immediately (never let LLM write a fake promise!).
 			if isPaymentDestinationRequest(trimmed) || isDPApprovalAnswer(trimmed) {
+				if resolvedSvcID == uuid.Nil || strings.EqualFold(strings.TrimSpace(orderTitle), "Tugas Custom") {
+					if mRows, merr := s.pool.Query(ctx, `
+						SELECT COALESCE(body, '') FROM messages
+						WHERE conversation_id = $1 AND direction = 'inbound'
+						  AND sent_at >= NOW() - interval '60 minutes'
+						  AND ($2::timestamptz IS NULL OR sent_at >= $2)
+						ORDER BY sent_at DESC LIMIT 5
+					`, convID, resetAt); merr == nil {
+						var recentBodies []string
+						for mRows.Next() {
+							var rb string
+							if mRows.Scan(&rb) == nil && strings.TrimSpace(rb) != "" {
+								recentBodies = append(recentBodies, rb)
+							}
+						}
+						mRows.Close()
+						for _, rb := range recentBodies {
+							if rSvcID, rSvcCode, rSvcName, rSvcPrice, _, matched := s.matchBrandServiceForMessage(ctx, brandID, rb); matched && rSvcPrice > 0 {
+								resolvedSvcID = rSvcID
+								svcCode = rSvcCode
+								svcName = rSvcName
+								orderTitle = rSvcName
+								netAmt = rSvcPrice
+								_, _ = s.pool.Exec(ctx, `
+									UPDATE orders
+									SET service_id = $2, title = $3, total_amount = $4, net_amount = $4,
+									    remaining_amount = GREATEST($4 - paid_amount, 0), updated_at = NOW()
+									WHERE id = $1 AND is_recorded = FALSE AND payment_status = 'unpaid'
+								`, orderID, rSvcID, rSvcName, rSvcPrice)
+								if isUpfrontFullPaymentService(rSvcCode, rSvcName) {
+									_, _ = s.pool.Exec(ctx, `
+										UPDATE invoices SET invoice_type = 'full', amount = $2, updated_at = NOW()
+										WHERE order_id = $1 AND invoice_type IN ('dp','full') AND status IN ('created','pending')
+									`, orderID, rSvcPrice)
+								}
+								break
+							}
+						}
+					}
+				}
 				var invCode string
 				var invAmt int64
 				qerr := s.pool.QueryRow(ctx, `
@@ -4167,7 +4218,7 @@ func (s *Server) composeStageReplyWithAI(
 		agent, _ = s.resolveAgentForDevice(ctx, deviceID)
 	}
 
-	histCtx := s.loadClientHistoryContext(ctx, brandID, custID, convID)
+	histCtx := s.loadClientHistoryContextForMessage(ctx, brandID, custID, convID, userMsg, nil)
 	recentHistory := make([]string, 0, 6)
 	startIdx := len(histCtx.Messages) - 6
 	if startIdx < 0 {
@@ -4176,11 +4227,14 @@ func (s *Server) composeStageReplyWithAI(
 	for _, m := range histCtx.Messages[startIdx:] {
 		recentHistory = append(recentHistory, fmt.Sprintf("[%s] %s: %s", m.Timestamp, m.Role, m.Body))
 	}
-	ret := s.retrieveAgentContext(ctx, agent.ID, waJID, userMsg, recentHistory)
+	ret := s.retrieveAgentContextWithOptions(ctx, agent.ID, waJID, userMsg, recentHistory, histCtx.MemoryRecallActive)
 
 	personality := strings.TrimSpace(agent.Personality)
 	if personality == "" {
 		personality = ai.DefaultGreetingSystemPrompt
+	}
+	if histCtx.MemoryRecallActive {
+		personality += "\n\n[RECALL MEMORI AKTIF] Percakapan ini sebelumnya pernah di-reset memorinya, namun klien/admin secara eksplisit meminta menelusuri riwayat sebelumnya. Gunakan riwayat chat & order lama yang tersedia dengan akurat."
 	}
 	model := eff.Model
 	if strings.TrimSpace(agent.ModelOverride) != "" {

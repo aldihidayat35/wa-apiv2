@@ -220,7 +220,7 @@ func (s *Server) handleGenerateAIDraft(w http.ResponseWriter, r *http.Request) {
 	// Knowledge base published entries, brand service catalog & budgeted Stage 2 history
 	kn := s.loadAIPublishedKnowledge(ctx)
 	catalog := s.loadAIServiceCatalog(ctx, convBrandID)
-	histCtx := s.loadClientHistoryContext(ctx, convBrandID, custID, convID)
+	histCtx := s.loadClientHistoryContextForMessage(ctx, convBrandID, custID, convID, req.MessageText, nil)
 
 	effAI := s.loadEffectiveAIConfig(ctx)
 	out, aiErr := s.aiProvider(ctx).GenerateDraft(ctx, ai.Request{

@@ -723,6 +723,18 @@ func (s *Server) processPaymentCallback(ctx context.Context, p paymentHookPayloa
 		WHERE id = $1
 	`, orderID, totalPaid, rem, newPayStatus, newOrderStatus)
 
+	// Atomically promote unrecorded staging drafts to official recorded orders once DP or full payment is verified.
+	var promotedOrderCode string
+	var promotedClientOrderNum int
+	if newPayStatus == "dp_paid" || newPayStatus == "paid_full" {
+		if pCode, pNum, perr := promoteOrderToRecordedTx(ctx, tx, orderID); perr == nil {
+			promotedOrderCode = pCode
+			promotedClientOrderNum = pNum
+		} else {
+			return nil, http.StatusInternalServerError, perr
+		}
+	}
+
 	// Ensure assignment exists once order becomes active
 	if newOrderStatus == "active" {
 		_, _ = tx.Exec(ctx, `
@@ -758,14 +770,16 @@ func (s *Server) processPaymentCallback(ctx context.Context, p paymentHookPayloa
 		}
 	}
 	return map[string]any{
-		"status":           "verified",
-		"payment_id":       payID,
-		"order_id":         orderID,
-		"order_status":     newOrderStatus,
-		"payment_status":   newPayStatus,
-		"paid_amount":      totalPaid,
-		"remaining_amount": rem,
-		"delivery":         deliveryResult,
+		"status":              "verified",
+		"payment_id":          payID,
+		"order_id":            orderID,
+		"order_code":          promotedOrderCode,
+		"client_order_number": promotedClientOrderNum,
+		"order_status":        newOrderStatus,
+		"payment_status":      newPayStatus,
+		"paid_amount":         totalPaid,
+		"remaining_amount":    rem,
+		"delivery":            deliveryResult,
 	}, http.StatusOK, nil
 }
 

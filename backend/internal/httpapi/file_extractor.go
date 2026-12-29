@@ -959,11 +959,32 @@ func (s *Server) downloadAndReadGowaAttachment(ctx context.Context, deviceID, ch
 	return io.ReadAll(io.LimitReader(resp.Body, maxAttachmentExtractBytes+1))
 }
 
+// isPaymentProofCaption returns true when an image caption indicates a payment/transfer receipt
+// so the bot never replies "Kami cek dulu file nya ya Kak" to a payment screenshot.
+func isPaymentProofCaption(caption string) bool {
+	low := strings.ToLower(strings.TrimSpace(caption))
+	if low == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"bukti pembayaran", "bukti bayar", "bukti tf", "bukti transfer",
+		"struk transfer", "struk pembayaran", "struk tf", "struk qris",
+		"sudah bayar", "udah bayar", "sudah tf", "udah tf", "sudah transfer",
+		"udah transfer", "ss transfer", "ss pembayaran", "ss bayar", "ss tf",
+		"bukti qris", "resit", "resi transfer",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 // sendFileReadingAckIfEligible sends a single short quoted reply ("Kami cek dulu file nya ya Kak")
 // directly replying to the client's file message when AI begins reading it in auto mode.
-// Skips groups, manual/copilot conversations, payment-proof images during active payment wait,
+// Skips groups, manual/copilot conversations, payment-proof images (caption or active payment wait),
 // and deduplicates concurrent/burst uploads within 30 seconds per conversation.
-func (s *Server) sendFileReadingAckIfEligible(ctx context.Context, brandID, convID uuid.UUID, deviceID, chatJID, gwMsgID, mediaType string) {
+func (s *Server) sendFileReadingAckIfEligible(ctx context.Context, brandID, convID uuid.UUID, deviceID, chatJID, gwMsgID, mediaType, caption string) {
 	if s.pool == nil || convID == uuid.Nil || strings.TrimSpace(gwMsgID) == "" {
 		return
 	}
@@ -971,6 +992,9 @@ func (s *Server) sendFileReadingAckIfEligible(ctx context.Context, brandID, conv
 		return
 	}
 	if strings.HasSuffix(chatJID, "@g.us") {
+		return
+	}
+	if mediaType == "image" && isPaymentProofCaption(caption) {
 		return
 	}
 	eff := s.loadEffectiveAIConfig(ctx)
@@ -1055,7 +1079,9 @@ func (s *Server) processInboundChatAttachment(
 	defer cancel()
 
 	_, _ = s.pool.Exec(ctx, `UPDATE chat_attachments SET processing_status='reading', updated_at=NOW() WHERE id=$1`, attID)
-	s.sendFileReadingAckIfEligible(ctx, brandID, convID, deviceID, chatJID, gwMsgID, mediaType)
+	var attCaption string
+	_ = s.pool.QueryRow(ctx, `SELECT COALESCE(caption, '') FROM chat_attachments WHERE id=$1`, attID).Scan(&attCaption)
+	s.sendFileReadingAckIfEligible(ctx, brandID, convID, deviceID, chatJID, gwMsgID, mediaType, attCaption)
 
 	raw, err := s.downloadAndReadGowaAttachment(ctx, deviceID, chatJID, gwMsgID, sourcePath)
 	if err != nil {

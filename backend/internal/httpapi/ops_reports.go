@@ -304,7 +304,7 @@ func (s *Server) computeReportSummary(r *http.Request, brandFilter *uuid.UUID) m
 	var uniqueFirstPayers, repeatOrders, ordersCount, convCount int64
 
 	if brandFilter != nil {
-		_ = s.pool.QueryRow(ctx, `SELECT COUNT(*)::bigint, COALESCE(SUM(net_amount),0)::bigint, COALESCE(SUM(remaining_amount),0)::bigint, COUNT(*) FILTER (WHERE is_repeat_order=TRUE)::bigint FROM orders WHERE brand_id=$3 AND created_at >= $1 AND created_at < $2 AND status <> 'cancelled'`, startUTC, endUTC, *brandFilter).Scan(&ordersCount, &orderVal, &receivables, &repeatOrders)
+		_ = s.pool.QueryRow(ctx, `SELECT COUNT(*)::bigint, COALESCE(SUM(net_amount),0)::bigint, COALESCE(SUM(remaining_amount),0)::bigint, COUNT(*) FILTER (WHERE is_repeat_order=TRUE)::bigint FROM orders WHERE brand_id=$3 AND is_recorded = TRUE AND created_at >= $1 AND created_at < $2 AND status <> 'cancelled'`, startUTC, endUTC, *brandFilter).Scan(&ordersCount, &orderVal, &receivables, &repeatOrders)
 		_ = s.pool.QueryRow(ctx, `SELECT COALESCE(SUM(allocated_amount),0)::bigint FROM allocations WHERE brand_id=$3 AND created_at >= $1 AND created_at < $2`, startUTC, endUTC, *brandFilter).Scan(&cashIn)
 		_ = s.pool.QueryRow(ctx, `SELECT COALESCE(SUM(amount),0)::bigint FROM refunds WHERE brand_id=$3 AND created_at >= $1 AND created_at < $2`, startUTC, endUTC, *brandFilter).Scan(&refunds)
 		_ = s.pool.QueryRow(ctx, `SELECT COALESCE(SUM(delta_amount),0)::bigint FROM wallet_entries WHERE brand_id=$3 AND bucket='pending' AND created_at >= $1 AND created_at < $2`, startUTC, endUTC, *brandFilter).Scan(&commPending)
@@ -315,7 +315,7 @@ func (s *Server) computeReportSummary(r *http.Request, brandFilter *uuid.UUID) m
 		_ = s.pool.QueryRow(ctx, `SELECT COUNT(DISTINCT o.customer_id)::bigint FROM allocations a JOIN orders o ON o.id=a.order_id WHERE o.brand_id=$3 AND o.is_repeat_order=FALSE AND a.created_at >= $1 AND a.created_at < $2`, startUTC, endUTC, *brandFilter).Scan(&uniqueFirstPayers)
 		_ = s.pool.QueryRow(ctx, `SELECT COUNT(*)::bigint FROM conversations WHERE brand_id=$3 AND created_at >= $1 AND created_at < $2`, startUTC, endUTC, *brandFilter).Scan(&convCount)
 	} else {
-		_ = s.pool.QueryRow(ctx, `SELECT COUNT(*)::bigint, COALESCE(SUM(net_amount),0)::bigint, COALESCE(SUM(remaining_amount),0)::bigint, COUNT(*) FILTER (WHERE is_repeat_order=TRUE)::bigint FROM orders WHERE created_at >= $1 AND created_at < $2 AND status <> 'cancelled'`, startUTC, endUTC).Scan(&ordersCount, &orderVal, &receivables, &repeatOrders)
+		_ = s.pool.QueryRow(ctx, `SELECT COUNT(*)::bigint, COALESCE(SUM(net_amount),0)::bigint, COALESCE(SUM(remaining_amount),0)::bigint, COUNT(*) FILTER (WHERE is_repeat_order=TRUE)::bigint FROM orders WHERE is_recorded = TRUE AND created_at >= $1 AND created_at < $2 AND status <> 'cancelled'`, startUTC, endUTC).Scan(&ordersCount, &orderVal, &receivables, &repeatOrders)
 		_ = s.pool.QueryRow(ctx, `SELECT COALESCE(SUM(allocated_amount),0)::bigint FROM allocations WHERE created_at >= $1 AND created_at < $2`, startUTC, endUTC).Scan(&cashIn)
 		_ = s.pool.QueryRow(ctx, `SELECT COALESCE(SUM(amount),0)::bigint FROM refunds WHERE created_at >= $1 AND created_at < $2`, startUTC, endUTC).Scan(&refunds)
 		_ = s.pool.QueryRow(ctx, `SELECT COALESCE(SUM(delta_amount),0)::bigint FROM wallet_entries WHERE bucket='pending' AND created_at >= $1 AND created_at < $2`, startUTC, endUTC).Scan(&commPending)
@@ -345,8 +345,8 @@ func (s *Server) computeReportSummary(r *http.Request, brandFilter *uuid.UUID) m
 	byBrand := make([]brandFin, 0)
 	if brows, berr := s.pool.Query(ctx, `
 		SELECT b.id, b.name, b.color_token,
-			COALESCE((SELECT COUNT(*) FROM orders o WHERE o.brand_id=b.id AND o.created_at >= $1 AND o.created_at < $2 AND o.status <> 'cancelled'),0)::bigint,
-			COALESCE((SELECT SUM(o.net_amount) FROM orders o WHERE o.brand_id=b.id AND o.created_at >= $1 AND o.created_at < $2 AND o.status <> 'cancelled'),0)::bigint,
+			COALESCE((SELECT COUNT(*) FROM orders o WHERE o.brand_id=b.id AND o.is_recorded = TRUE AND o.created_at >= $1 AND o.created_at < $2 AND o.status <> 'cancelled'),0)::bigint,
+			COALESCE((SELECT SUM(o.net_amount) FROM orders o WHERE o.brand_id=b.id AND o.is_recorded = TRUE AND o.created_at >= $1 AND o.created_at < $2 AND o.status <> 'cancelled'),0)::bigint,
 			COALESCE((SELECT SUM(a.allocated_amount) FROM allocations a WHERE a.brand_id=b.id AND a.created_at >= $1 AND a.created_at < $2),0)::bigint,
 			COALESCE((SELECT SUM(r.amount) FROM refunds r WHERE r.brand_id=b.id AND r.created_at >= $1 AND r.created_at < $2),0)::bigint,
 			COALESCE((SELECT SUM(asn.worker_fee) FROM assignments asn WHERE asn.brand_id=b.id AND asn.status='approved' AND asn.updated_at >= $1 AND asn.updated_at < $2),0)::bigint,

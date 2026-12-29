@@ -836,7 +836,7 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 		       cv.customer_id, c.name, c.phone, c.wa_jid, c.avatar_seed, c.latest_source,
 		       cv.ai_mode, cv.is_muted, cv.unread_count, cv.last_message_at, cv.last_message_preview,
 		       cv.active_order_id, cv.chat_version,
-		       (SELECT COUNT(*)::bigint FROM orders o WHERE o.customer_id = c.id AND o.brand_id = cv.brand_id AND o.status IN ('draft','awaiting_initial_payment','active')) AS active_orders_count,
+		       (SELECT COUNT(*)::bigint FROM orders o WHERE o.customer_id = c.id AND o.brand_id = cv.brand_id AND o.is_recorded = TRUE AND o.status IN ('draft','awaiting_initial_payment','active')) AS active_orders_count,
 		       (SELECT COUNT(*)::bigint FROM ai_runs ar WHERE ar.conversation_id = cv.id AND ar.status = 'drafted') AS draft_count
 		FROM conversations cv
 		JOIN customers c ON c.id = cv.customer_id
@@ -995,7 +995,7 @@ func (s *Server) handleGetConversationMessages(w http.ResponseWriter, r *http.Re
 		FROM orders o
 		LEFT JOIN assignments a ON a.order_id = o.id
 		LEFT JOIN order_groups og ON og.id = o.group_id
-		WHERE o.customer_id = $1
+		WHERE o.customer_id = $1 AND o.is_recorded = TRUE
 		ORDER BY o.created_at DESC
 	`, custID)
 	if err == nil {
@@ -1048,10 +1048,13 @@ func (s *Server) handleGetConversationMessages(w http.ResponseWriter, r *http.Re
 			"is_muted":        isMuted,
 			"active_order_id": activeOrderID,
 			"chat_version":    chatVersion,
+			"memory_reset_at": s.loadConversationMemoryResetAt(ctx, convID),
 		},
-		"messages":  msgs,
-		"orders":    orders,
-		"ai_drafts": drafts,
+		"messages":        msgs,
+		"orders":          orders,
+		"pending_draft":   s.loadConversationPendingDraft(ctx, convID),
+		"memory_reset_at": s.loadConversationMemoryResetAt(ctx, convID),
+		"ai_drafts":       drafts,
 	})
 }
 

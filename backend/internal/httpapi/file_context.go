@@ -171,12 +171,17 @@ func (s *Server) loadAttachmentsForBatch(ctx context.Context, brandID, convID uu
 		fileBabRefRe.MatchString(combinedText) || fileRevisionReqRe.MatchString(combinedText) ||
 		fileCorrectionRe.MatchString(combinedText)
 	if refersToRecentFile {
+		var attCutoff *time.Time
+		if resetAt := s.loadConversationMemoryResetAt(ctx, convID); resetAt != nil && !isMemoryRecallRequested(combinedText) {
+			attCutoff = resetAt
+		}
 		queryRows(selectCols+`
 			WHERE brand_id = $1 AND conversation_id = $2
 			  AND received_at >= NOW() - interval '30 minutes'
+			  AND ($3::timestamptz IS NULL OR received_at >= $3)
 			ORDER BY received_at ASC
 			LIMIT 5
-		`, brandID, convID)
+		`, brandID, convID, attCutoff)
 	}
 
 	out := make([]chatAttachmentRow, 0, len(attMap))
@@ -328,7 +333,8 @@ func (s *Server) analyzeBatchAttachments(
 	lowMsg := strings.ToLower(combinedText)
 	multiOrderPair := len(atts) >= 2 && (fileOrdinalPairRe.MatchString(combinedText) || fileOrdinalSecondRe.MatchString(combinedText))
 
-	// Check active orders strictly within this (brand, customer).
+	// Check active RECORDED orders strictly within this (brand, customer).
+	// Unrecorded pre-DP staging drafts must NOT trigger multi-order file clarification.
 	type ordLite struct {
 		ID     uuid.UUID
 		Num    int
@@ -339,7 +345,9 @@ func (s *Server) analyzeBatchAttachments(
 	if orows, oerr := s.pool.Query(ctx, `
 		SELECT id, COALESCE(client_order_number, 0), title, status
 		FROM orders
-		WHERE brand_id = $1 AND customer_id = $2 AND status IN ('draft','awaiting_initial_payment','active')
+		WHERE brand_id = $1 AND customer_id = $2
+		  AND is_recorded = TRUE
+		  AND status IN ('draft','awaiting_initial_payment','active')
 		ORDER BY COALESCE(client_order_number, 0) ASC, created_at ASC
 	`, brandID, custID); oerr == nil {
 		for orows.Next() {
@@ -368,9 +376,19 @@ func (s *Server) analyzeBatchAttachments(
 		id := activeOrders[0].ID
 		targetOrderID = &id
 	}
+	// Determine if all attachments in this batch are payment proofs so we never ask "file ini untuk yang mana ya?" for a transfer receipt.
+	allPaymentProof := len(atts) > 0
+	for _, a := range atts {
+		hint := strings.TrimSpace(combinedText + " " + a.Caption)
+		if a.InferredRole != "payment_proof" && !isPaymentProofCaption(hint) {
+			allPaymentProof = false
+			break
+		}
+	}
+
 	// If multiple active orders exist and user didn't identify which order the file belongs to:
 	// NEVER mutate any order — ask for clarification using permanent Orderan XX labels!
-	if targetOrderID == nil && len(activeOrders) > 1 && !fileCapabilityAskRe.MatchString(combinedText) {
+	if !allPaymentProof && targetOrderID == nil && len(activeOrders) > 1 && !fileCapabilityAskRe.MatchString(combinedText) {
 		res.NeedsOrderClarification = true
 		var opts []string
 		var optIDs []string

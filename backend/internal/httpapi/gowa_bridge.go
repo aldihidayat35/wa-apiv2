@@ -500,7 +500,7 @@ func (s *Server) handleGowaListChats(w http.ResponseWriter, r *http.Request) {
 	if len(jids) > 0 {
 		rows, err := s.pool.Query(r.Context(), `
 			SELECT c.wa_jid, c.id, COALESCE(cv.ai_mode, 'manual'),
-			       (SELECT COUNT(*)::bigint FROM orders o WHERE o.customer_id=c.id AND o.status IN ('draft','awaiting_initial_payment','active'))
+			       (SELECT COUNT(*)::bigint FROM orders o WHERE o.customer_id=c.id AND o.is_recorded = TRUE AND o.status IN ('draft','awaiting_initial_payment','active'))
 			FROM customers c
 			LEFT JOIN conversations cv ON cv.customer_id = c.id
 			WHERE c.wa_jid = ANY($1::text[])
@@ -779,7 +779,7 @@ func (s *Server) handleGowaGetChatMessages(w http.ResponseWriter, r *http.Reques
 			FROM orders o
 			LEFT JOIN assignments a ON a.order_id = o.id
 			LEFT JOIN order_groups og ON og.id = o.group_id
-			WHERE o.customer_id = $1
+			WHERE o.customer_id = $1 AND o.is_recorded = TRUE
 			ORDER BY o.created_at DESC
 			LIMIT 50
 		`, customerID); qerr == nil {
@@ -838,19 +838,30 @@ func (s *Server) handleGowaGetChatMessages(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
+	var pendingDraft *pendingDraftDTO
+	var memoryResetAt *time.Time
+	if convID != "" {
+		if parsedCID, perr := uuid.Parse(convID); perr == nil && parsedCID != uuid.Nil {
+			pendingDraft = s.loadConversationPendingDraft(r.Context(), parsedCID)
+			memoryResetAt = s.loadConversationMemoryResetAt(r.Context(), parsedCID)
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"device_id":    deviceID,
-		"jid":          jid,
-		"is_group":     strings.HasSuffix(jid, "@g.us"),
-		"archived":     archived,
-		"chat_info":    parsed.Results.ChatInfo,
-		"messages":     msgs,
-		"pagination":   parsed.Results.Pagination,
-		"customer_id":  customerID,
-		"conv_id":      convID,
-		"ai_mode":      aiMode,
-		"orders":       orders,
-		"ai_drafts":    drafts,
+		"device_id":       deviceID,
+		"jid":             jid,
+		"is_group":        strings.HasSuffix(jid, "@g.us"),
+		"archived":        archived,
+		"chat_info":       parsed.Results.ChatInfo,
+		"messages":        msgs,
+		"pagination":      parsed.Results.Pagination,
+		"customer_id":     customerID,
+		"conv_id":         convID,
+		"ai_mode":         aiMode,
+		"orders":          orders,
+		"pending_draft":   pendingDraft,
+		"memory_reset_at": memoryResetAt,
+		"ai_drafts":       drafts,
 	})
 }
 

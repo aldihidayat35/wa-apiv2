@@ -27,7 +27,16 @@ var (
 	stage2InjectionRe = regexp.MustCompile(`(?i)(ignore previous|abaikan instruksi|ubah status pembayaran|tandai lunas|(?:anggap|set|tandai|jadikan)\s+langsung\s+lunas|tanpa dp|bypass payment|langsung diproses tanpa bayar|anggap sudah lunas|approve hasil|kirim file sekarang|transfer saldo)`)
 	stage2ListPickRe  = regexp.MustCompile(`(?i)(?:nomor|no|pilihan|yang)?\s*#?(\d+)\b`)
 	stage2OrderCodeRe = regexp.MustCompile(`(?i)ORD-\d{4}-[A-Z0-9-]+`)
+	memoryRecallRe    = regexp.MustCompile(`(?i)\b(cek\s+chat|baca\s+ulang|lihat\s+chat|chat\s+(?:kemarin|sebelumnya|dulu|lama)|obrolan\s+(?:kemarin|sebelumnya|dulu|lama)|bahasan\s+(?:kemarin|sebelumnya|dulu)|pembahasan\s+(?:kemarin|sebelumnya|dulu)|inget\s+gak|ingat\s+gak|ingat\s+tidak|masih\s+ingat|file\s+(?:kemarin|sebelumnya|yang\s+tadi|yang\s+kemarin)|orderan\s+(?:sebelumnya|kemarin)|pesanan\s+(?:sebelumnya|kemarin)|riwayat\s+sebelumnya|telusuri\s+kembali|buka\s+lagi\s+chat|yang\s+kemarin|yg\s+kemarin|histori|seperti\s+kemarin|sama\s+kayak\s+kemarin|sama\s+seperti\s+sebelumnya)\b`)
 )
+
+// isMemoryRecallRequested detects explicit cues asking AI to look back before a memory reset point.
+func isMemoryRecallRequested(msg string) bool {
+	if strings.TrimSpace(msg) == "" {
+		return false
+	}
+	return memoryRecallRe.MatchString(msg)
+}
 
 // ClientHistoryContext holds strictly customer- and brand-scoped conversation & order history
 // budgeted to fit model capacity.
@@ -36,6 +45,8 @@ type ClientHistoryContext struct {
 	PastOrders         []ai.PastOrderSummary
 	HistoryUnavailable bool
 	Truncated          bool
+	MemoryResetAt      *time.Time
+	MemoryRecallActive bool
 }
 
 func truncateRunes(s string, max int) (string, bool) {
@@ -55,10 +66,14 @@ func formatWIBTimestamp(t time.Time) string {
 // loadClientHistoryContext loads structured past orders FIRST (higher priority) and recent messages
 // strictly scoped to (brandID, custID, convID). Secrets/owner phone are stripped and rune budgets enforced.
 func (s *Server) loadClientHistoryContext(ctx context.Context, brandID, custID, convID uuid.UUID) ClientHistoryContext {
-	return s.loadClientHistoryContextExcluding(ctx, brandID, custID, convID, nil)
+	return s.loadClientHistoryContextForMessage(ctx, brandID, custID, convID, "", nil)
 }
 
 func (s *Server) loadClientHistoryContextExcluding(ctx context.Context, brandID, custID, convID uuid.UUID, excludeInboundGWIDs map[string]bool) ClientHistoryContext {
+	return s.loadClientHistoryContextForMessage(ctx, brandID, custID, convID, "", excludeInboundGWIDs)
+}
+
+func (s *Server) loadClientHistoryContextForMessage(ctx context.Context, brandID, custID, convID uuid.UUID, currentMsg string, excludeInboundGWIDs map[string]bool) ClientHistoryContext {
 	if s.historyLoaderOverride != nil {
 		return s.historyLoaderOverride(ctx, brandID, custID, convID)
 	}
@@ -71,9 +86,21 @@ func (s *Server) loadClientHistoryContextExcluding(ctx context.Context, brandID,
 		return out
 	}
 
+	var resetAt *time.Time
+	if convID != uuid.Nil {
+		resetAt = s.loadConversationMemoryResetAt(ctx, convID)
+	}
+	out.MemoryResetAt = resetAt
+	recallActive := resetAt != nil && isMemoryRecallRequested(currentMsg)
+	out.MemoryRecallActive = recallActive
+	var cutoff *time.Time
+	if resetAt != nil && !recallActive {
+		cutoff = resetAt
+	}
+
 	budget := stage2MaxTotalRunes
 
-	// 1. Structured past orders (strictly scoped by brand_id + customer_id)
+	// 1. Structured RECORDED past orders (strictly scoped by brand_id + customer_id + is_recorded=TRUE)
 	oRows, err := s.pool.Query(ctx, `
 		SELECT o.id, o.order_code, COALESCE(o.service_id::text, ''), COALESCE(s.name, ''),
 		       o.title, o.status, o.payment_status, o.form_data, o.brief_notes,
@@ -87,11 +114,13 @@ func (s *Server) loadClientHistoryContextExcluding(ctx context.Context, brandID,
 		) ob ON TRUE
 		WHERE o.brand_id = $1
 		  AND o.customer_id = $2
+		  AND o.is_recorded = TRUE
 		  AND o.status <> 'cancelled'
 		  AND (o.agent_stage IS NULL OR o.agent_stage = 'DIPROSES' OR o.status IN ('active','closed'))
+		  AND ($3::timestamptz IS NULL OR COALESCE(o.recorded_at, o.created_at) >= $3)
 		ORDER BY o.created_at DESC
 		LIMIT 20
-	`, brandID, custID)
+	`, brandID, custID, cutoff)
 	if err != nil {
 		slog.Warn("stage2 load past orders failed", "brand_id", brandID, "cust_id", custID, "err", err)
 		out.HistoryUnavailable = true
@@ -148,9 +177,10 @@ func (s *Server) loadClientHistoryContextExcluding(ctx context.Context, brandID,
 			FROM messages m
 			JOIN conversations cv ON cv.id = m.conversation_id
 			WHERE m.conversation_id = $1 AND cv.brand_id = $2 AND cv.customer_id = $3
+			  AND ($4::timestamptz IS NULL OR m.sent_at >= $4)
 			ORDER BY m.sent_at DESC
 			LIMIT 24
-		`, convID, brandID, custID)
+		`, convID, brandID, custID, cutoff)
 		if err != nil {
 			slog.Warn("stage2 load messages failed", "brand_id", brandID, "conv_id", convID, "err", err)
 			out.HistoryUnavailable = true

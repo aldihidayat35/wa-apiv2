@@ -179,6 +179,7 @@ func (s *Server) buildRouter() chi.Router {
 				ow.Get("/orders", s.handleListOrders)
 				ow.Post("/orders", s.handleCreateOrder)
 				ow.Get("/orders/{id}", s.handleGetOrderDetail)
+				ow.Delete("/orders/{id}/draft", s.handleDiscardOrderDraft)
 				ow.Patch("/orders/{id}", s.handlePatchOrderDetails)
 				ow.Post("/orders/{id}/approve-price", s.handleApproveOrderPrice)
 				ow.Post("/orders/{id}/accept-quote", s.handleAcceptQuote)
@@ -333,6 +334,8 @@ func (s *Server) buildRouter() chi.Router {
 				cs.Post("/gowa/chats/{jid}/send", s.handleGowaSendText)
 				cs.Post("/gowa/chats/{jid}/send-media", s.handleGowaSendMedia)
 				cs.Post("/gowa/chats/{jid}/send-template", s.handleGowaSendTemplate)
+				cs.Post("/gowa/chats/{jid}/memory-reset", s.handleGowaChatMemoryReset)
+				cs.Post("/inbox/conversations/{id}/memory-reset", s.handleConvMemoryReset)
 				cs.Post("/gowa/messages/{message_id}/reaction", s.handleGowaMessageReaction)
 				cs.Post("/gowa/messages/{message_id}/read", s.handleGowaMessageAction("read"))
 				cs.Get("/gowa/messages/{message_id}/download", s.handleGowaMessageDownload)
@@ -1425,6 +1428,7 @@ func (s *Server) handleListOrders(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := strings.TrimSpace(strings.ToLower(r.URL.Query().Get("q")))
+	includeDrafts := r.URL.Query().Get("include_drafts") == "true"
 	var rows pgx.Rows
 	var err error
 	if brandFilter != nil {
@@ -1439,9 +1443,9 @@ func (s *Server) handleListOrders(w http.ResponseWriter, r *http.Request) {
 			JOIN customers c ON c.id = o.customer_id
 			LEFT JOIN assignments a ON a.order_id = o.id
 			LEFT JOIN order_groups og ON og.id = o.group_id
-			WHERE o.brand_id = $1 AND ($2 = '' OR LOWER(o.order_code) LIKE '%' || $2 || '%' OR LOWER(o.title) LIKE '%' || $2 || '%' OR LOWER(c.name) LIKE '%' || $2 || '%')
+			WHERE o.brand_id = $1 AND ($3 OR o.is_recorded = TRUE) AND ($2 = '' OR LOWER(o.order_code) LIKE '%' || $2 || '%' OR LOWER(o.title) LIKE '%' || $2 || '%' OR LOWER(c.name) LIKE '%' || $2 || '%')
 			ORDER BY o.created_at DESC
-		`, *brandFilter, q)
+		`, *brandFilter, q, includeDrafts)
 	} else {
 		rows, err = s.pool.Query(r.Context(), `
 			SELECT o.id, o.brand_id, b.name, b.color_token, o.order_code, COALESCE(o.client_order_number, 0),
@@ -1454,9 +1458,9 @@ func (s *Server) handleListOrders(w http.ResponseWriter, r *http.Request) {
 			JOIN customers c ON c.id = o.customer_id
 			LEFT JOIN assignments a ON a.order_id = o.id
 			LEFT JOIN order_groups og ON og.id = o.group_id
-			WHERE ($1 = '' OR LOWER(o.order_code) LIKE '%' || $1 || '%' OR LOWER(o.title) LIKE '%' || $1 || '%' OR LOWER(c.name) LIKE '%' || $1 || '%')
+			WHERE ($2 OR o.is_recorded = TRUE) AND ($1 = '' OR LOWER(o.order_code) LIKE '%' || $1 || '%' OR LOWER(o.title) LIKE '%' || $1 || '%' OR LOWER(c.name) LIKE '%' || $1 || '%')
 			ORDER BY o.created_at DESC
-		`, q)
+		`, q, includeDrafts)
 	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "db_error"})

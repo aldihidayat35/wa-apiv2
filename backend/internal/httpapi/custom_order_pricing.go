@@ -331,36 +331,28 @@ func (s *Server) upsertCustomOrderForDPOffer(
 		clientOrderNum = existingNum
 	} else {
 		newID := uuid.New()
-		var seq int64
-		_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) + 1 FROM orders WHERE brand_id = $1`, brandID).Scan(&seq)
-		newCode := fmt.Sprintf("ORD-%d-%03d-%s", time.Now().Year(), seq, strings.ToUpper(newID.String()[:3]))
-		cNum, _ := allocateClientOrderNumberPool(ctx, s.pool, brandID, custID)
-		var cNumPtr *int
-		if cNum > 0 {
-			cn := cNum
-			cNumPtr = &cn
-		}
+		newCode := stagingOrderCode(newID)
 		_, err = s.pool.Exec(ctx, `
 			INSERT INTO orders (
 				id, brand_id, conversation_id, order_code, client_order_number, customer_id, service_id,
 				title, topic, status, payment_status,
 				total_amount, discount_amount, net_amount, dp_percent, dp_amount, paid_amount, remaining_amount,
 				latest_source, agent_stage, last_question_type, summary_text, summary_version,
-				dp_offered_amount, dp_offered_at
+				dp_offered_amount, dp_offered_at, is_recorded
 			) VALUES (
-				$1,$2,$3,$4,$5,$6,NULL,
-				$7,$7,'draft','unpaid',
-				$8,0,$8,$9,$10,0,$8,
-				'whatsapp',$11,'confirm_dp',$12,1,
-				$10,$13
+				$1,$2,$3,$4,NULL,$5,NULL,
+				$6,$6,'draft','unpaid',
+				$7,0,$7,$8,$9,0,$7,
+				'whatsapp',$10,'confirm_dp',$11,1,
+				$9,$12,FALSE
 			)
-		`, newID, brandID, convID, newCode, cNumPtr, custID, cleanTitle, totalAmt, dpPct, dpAmt, StageMenungguSetujuDP, cleanSum, now)
+		`, newID, brandID, convID, newCode, custID, cleanTitle, totalAmt, dpPct, dpAmt, StageMenungguSetujuDP, cleanSum, now)
 		if err != nil {
 			return uuid.Nil, "", 0, err
 		}
 		orderID = newID
 		orderCode = newCode
-		clientOrderNum = cNum
+		clientOrderNum = 0
 	}
 
 	_, _ = s.pool.Exec(ctx, `UPDATE conversations SET active_order_id = $2, updated_at = NOW() WHERE id = $1`, convID, orderID)

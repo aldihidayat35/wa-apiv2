@@ -6,6 +6,7 @@ import {
   ArchiveRestore,
   ArrowDown,
   Bot,
+  Brain,
   Check,
   CheckCheck,
   ChevronDown,
@@ -269,6 +270,21 @@ export function InboxPage() {
   const [activeConvID, setActiveConvID] = useState('');
   const [activeAIMode, setActiveAIMode] = useState<'manual' | 'copilot' | 'auto'>('manual');
   const [activeOrders, setActiveOrders] = useState<OrderSum[]>([]);
+  const [pendingDraft, setPendingDraft] = useState<{
+    id: string;
+    title: string;
+    service_name: string;
+    agent_stage: string;
+    total_amount: number;
+    dp_amount: number;
+    dp_qris_sent_at?: string | null;
+    payment_reported_at?: string | null;
+    has_pending_verification: boolean;
+    updated_at: string;
+  } | null>(null);
+  const [discardingDraft, setDiscardingDraft] = useState(false);
+  const [activeMemoryResetAt, setActiveMemoryResetAt] = useState<string | null>(null);
+  const [resettingMemory, setResettingMemory] = useState(false);
   const [expandedOrderId, setExpandedOrderId] = useState('');
   const [orderFilter, setOrderFilter] = useState<'all' | 'active' | 'done'>('all');
   const [activeDrafts, setActiveDrafts] = useState<AIDraft[]>([]);
@@ -518,6 +534,8 @@ export function InboxPage() {
         customer_id: string;
         conv_id: string;
         orders: OrderSum[];
+        pending_draft?: typeof pendingDraft;
+        memory_reset_at?: string | null;
         ai_drafts: AIDraft[];
       }>(`/api/v1/gowa/chats/${encodeURIComponent(jid)}/messages?device_id=${encodeURIComponent(deviceId)}&limit=50`);
       setLiveMessages(res.messages || []);
@@ -529,6 +547,8 @@ export function InboxPage() {
       setActiveCustomerID(res.customer_id || '');
       setActiveConvID(res.conv_id || '');
       setActiveOrders(res.orders || []);
+      setPendingDraft(res.pending_draft || null);
+      setActiveMemoryResetAt(res.memory_reset_at || null);
       setExpandedOrderId((prev) =>
         prev && (res.orders || []).some((o) => o.id === prev) ? prev : ''
       );
@@ -546,6 +566,8 @@ export function InboxPage() {
   useEffect(() => {
     setExpandedOrderId('');
     setOrderFilter('all');
+    setPendingDraft(null);
+    setActiveMemoryResetAt(null);
     setFailedMediaIds({});
     setLightbox(null);
     setReactTargetId(null);
@@ -624,9 +646,17 @@ export function InboxPage() {
     if (sourceMode !== 'sim' || !simConvId) return;
     setExpandedOrderId('');
     setOrderFilter('all');
-    apiFetch<{ messages: typeof simMessages; orders: OrderSum[]; ai_drafts: AIDraft[] }>(`/api/v1/inbox/conversations/${simConvId}/messages`).then((r) => {
+    apiFetch<{
+      messages: typeof simMessages;
+      orders: OrderSum[];
+      pending_draft?: typeof pendingDraft;
+      memory_reset_at?: string | null;
+      ai_drafts: AIDraft[];
+    }>(`/api/v1/inbox/conversations/${simConvId}/messages`).then((r) => {
       setSimMessages(r.messages || []);
       setActiveOrders(r.orders || []);
+      setPendingDraft(r.pending_draft || null);
+      setActiveMemoryResetAt(r.memory_reset_at || null);
       setActiveDrafts(r.ai_drafts || []);
       setEditedDraft(r.ai_drafts?.[0]?.draft_reply || '');
     }).catch(() => {});
@@ -911,6 +941,50 @@ export function InboxPage() {
       void loadLiveChats(0, false);
     } catch (e) {
       toast.error(e instanceof ApiError ? e.message : 'Gagal mengubah status sematan.');
+    }
+  };
+
+  const handleMemoryResetAction = async (mode: 'reset' | 'restore') => {
+    if (resettingMemory) return;
+    if (sourceMode === 'live' && (!activeJID || activeIsGroup)) return;
+    if (sourceMode === 'sim' && !simConvId) return;
+    setResettingMemory(true);
+    try {
+      const res = sourceMode === 'live'
+        ? await apiFetch<{ memory_reset_at: string | null }>(`/api/v1/gowa/chats/${encodeURIComponent(activeJID)}/memory-reset`, {
+            method: 'POST',
+            body: JSON.stringify({ device_id: deviceId, mode }),
+          })
+        : await apiFetch<{ memory_reset_at: string | null }>(`/api/v1/inbox/conversations/${simConvId}/memory-reset`, {
+            method: 'POST',
+            body: JSON.stringify({ mode }),
+          });
+      setActiveMemoryResetAt(res.memory_reset_at || null);
+      if (mode === 'reset') {
+        setPendingDraft(null);
+        toast.success('Memori AI direset — AI mulai segar (chat tetap tersimpan & bisa dibaca ulang jika diminta).');
+      } else {
+        toast.success('Memori AI dipulihkan kembali.');
+      }
+    } catch (e) {
+      toast.error(e instanceof ApiError ? e.message : 'Gagal memperbarui memori AI.');
+    } finally {
+      setResettingMemory(false);
+    }
+  };
+
+  const handleDiscardPendingDraft = async () => {
+    if (!pendingDraft || discardingDraft) return;
+    setDiscardingDraft(true);
+    try {
+      await apiFetch(`/api/v1/orders/${pendingDraft.id}/draft`, { method: 'DELETE' });
+      setPendingDraft(null);
+      toast.success('Draft calon order dibatalkan.');
+      if (sourceMode === 'live' && activeJID) void loadLiveMessages(activeJID);
+    } catch (e) {
+      toast.error(e instanceof ApiError ? e.message : 'Gagal membatalkan draft.');
+    } finally {
+      setDiscardingDraft(false);
     }
   };
 
@@ -1340,6 +1414,21 @@ export function InboxPage() {
                   >
                     {activePinned ? <PinOff className="h-3.5 w-3.5" /> : <Pin className="h-3.5 w-3.5" />}
                   </button>
+                  {!activeIsGroup && (
+                    <button
+                      type="button"
+                      disabled={resettingMemory}
+                      aria-pressed={Boolean(activeMemoryResetAt)}
+                      title="Reset Memori AI (mulai obrolan segar, riwayat tetap aman & bisa dibaca ulang jika diminta)"
+                      onClick={() => void handleMemoryResetAction('reset')}
+                      className={cn(
+                        'pop-btn flex h-8 w-8 items-center justify-center disabled:opacity-50',
+                        activeMemoryResetAt ? 'bg-lemon' : 'bg-paper'
+                      )}
+                    >
+                      <Brain className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                   <button
                     type="button"
                     aria-pressed={activeArchived}
@@ -1405,6 +1494,25 @@ export function InboxPage() {
               </button>
             </div>
           </div>
+
+          {activeMemoryResetAt && !(sourceMode === 'live' && activeIsGroup) && (
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b-2 border-ink bg-lemon-soft px-3.5 py-1.5 text-[11px] font-bold text-ink">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <Brain className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">
+                  Memori AI direset ({formatTimeID(activeMemoryResetAt)}) · mulai segar, tetap bisa baca ulang jika diminta
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={resettingMemory}
+                onClick={() => void handleMemoryResetAction('restore')}
+                className="pop-btn inline-flex shrink-0 items-center gap-1 bg-paper px-2 py-0.5 text-[10px] font-black disabled:opacity-50"
+              >
+                <RotateCcw className="h-3 w-3" /> Pulihkan Memori
+              </button>
+            </div>
+          )}
 
           <div className="relative flex min-h-0 flex-1 flex-col">
             <div
@@ -1982,6 +2090,39 @@ export function InboxPage() {
           )}
 
           <div className="mt-3 flex-1 space-y-2.5">
+            {pendingDraft && (
+              <div className="rounded-[12px] border-2 border-ink bg-lemon-soft p-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <span className={cn(
+                      'inline-flex items-center gap-1 rounded-full border border-ink px-2 py-0.5 text-[10px] font-black',
+                      pendingDraft.has_pending_verification ? 'bg-lemon' : 'bg-mint'
+                    )}>
+                      <Clock className="h-2.5 w-2.5" />
+                      {pendingDraft.has_pending_verification ? 'Menunggu ACC Owner' : 'Menunggu DP'}
+                    </span>
+                    <div className="mt-1 truncate text-xs font-black text-ink">
+                      {pendingDraft.title || pendingDraft.service_name}
+                    </div>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] font-bold text-ink/75">
+                      {pendingDraft.total_amount > 0 && <span>Total {formatRupiah(pendingDraft.total_amount)}</span>}
+                      {pendingDraft.dp_amount > 0 && <span>· DP {formatRupiah(pendingDraft.dp_amount)}</span>}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={discardingDraft}
+                    onClick={() => void handleDiscardPendingDraft()}
+                    className="pop-btn shrink-0 bg-paper px-2 py-1 text-[10px] font-black text-coral disabled:opacity-50"
+                  >
+                    Batalkan Draft
+                  </button>
+                </div>
+                <p className="mt-1.5 text-[10px] font-bold text-ink/60">
+                  Baru tercatat ke Daftar Pesanan setelah DP di-ACC.
+                </p>
+              </div>
+            )}
             {activeOrders.length === 0 ? (
               <div className="rounded-[10px] border-2 border-dashed border-ink/40 p-4 text-center text-xs font-bold text-ink/60">
                 Belum ada pesanan tertaut untuk chat ini. Klik <strong>+ Order</strong> di atas untuk membuat pesanan baru.

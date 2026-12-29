@@ -369,6 +369,29 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 	if len(waitedAtts) > 0 {
 		fileAnalysis = s.analyzeBatchAttachments(ctx, convBrandID, convID, custID, combinedInbound, waitedAtts)
 
+		// If a payment-proof screenshot arrives shortly after Owner already ACC'd (no unpaid order awaiting payment),
+		// send a warm confirmation reply instead of multi-order clarification or LLM guesswork.
+		if preloadedProof != nil && !awaitingPay {
+			if handled, lateReply, _ := s.tryHandleLatePaymentProofAfterACC(ctx, convBrandID, convID, deviceID, waJID, preloadedProof, aiMode == "auto"); handled {
+				runID := uuid.New()
+				lOut := ai.StructuredResponse{
+					Intent:     "late_payment_proof_ack",
+					DraftReply: lateReply,
+					ModelID:    "payment-proof-late-ack",
+				}
+				lb, _ := json.Marshal(lOut)
+				st := "sent"
+				if aiMode != "auto" {
+					st = "drafted"
+				}
+				_, _ = s.pool.Exec(ctx, `
+					INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+					VALUES ($1,$2,$3,$4,'payment-proof-late-ack','v1','late_payment_proof_ack',$5,$6,$7)
+				`, runID, convBrandID, convID, chatVersion, lateReply, lb, st)
+				return nil
+			}
+		}
+
 		if fileAnalysis.NeedsOrderClarification && strings.TrimSpace(fileAnalysis.ClarificationReply) != "" {
 			if isSuperseded() {
 				return context.Canceled
@@ -707,7 +730,7 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 		}
 	}
 
-	histCtx := s.loadClientHistoryContextExcluding(ctx, convBrandID, custID, convID, excludeGWIDs)
+	histCtx := s.loadClientHistoryContextForMessage(ctx, convBrandID, custID, convID, combinedInbound, excludeGWIDs)
 	// Build concise pre-batch history (up to last 6 prior turns) strictly from histCtx so batch messages never duplicate.
 	history := make([]string, 0, 6)
 	startIdx := len(histCtx.Messages) - 6
@@ -723,10 +746,13 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 	}
 
 	agent, _ := s.resolveAgentForDevice(ctx, deviceID)
-	ret := s.retrieveAgentContext(ctx, agent.ID, waJID, combinedInbound, history)
+	ret := s.retrieveAgentContextWithOptions(ctx, agent.ID, waJID, combinedInbound, history, histCtx.MemoryRecallActive)
 	personality := strings.TrimSpace(agent.Personality)
 	if personality == "" {
 		personality = ai.DefaultGreetingSystemPrompt
+	}
+	if histCtx.MemoryRecallActive {
+		personality += "\n\n[RECALL MEMORI AKTIF] Percakapan ini sebelumnya pernah di-reset memorinya, namun klien/admin secara eksplisit meminta menelusuri riwayat sebelumnya. Gunakan riwayat chat & order lama yang tersedia dengan akurat."
 	}
 	model := eff.Model
 	if strings.TrimSpace(agent.ModelOverride) != "" {

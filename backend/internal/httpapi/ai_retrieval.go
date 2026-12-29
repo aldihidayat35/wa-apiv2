@@ -172,6 +172,10 @@ func (s *Server) applyAutoMemories(ctx context.Context, agentID uuid.UUID, waJID
 }
 
 func (s *Server) retrieveAgentContext(ctx context.Context, agentID uuid.UUID, waJID, queryText string, recentHistory []string) agentRetrievalResult {
+	return s.retrieveAgentContextWithOptions(ctx, agentID, waJID, queryText, recentHistory, false)
+}
+
+func (s *Server) retrieveAgentContextWithOptions(ctx context.Context, agentID uuid.UUID, waJID, queryText string, recentHistory []string, includeArchivedMemories bool) agentRetrievalResult {
 	out := agentRetrievalResult{
 		SkillSnips:       make([]string, 0),
 		KnowledgeSnips:   make([]string, 0),
@@ -333,15 +337,25 @@ func (s *Server) retrieveAgentContext(ctx context.Context, agentID uuid.UUID, wa
 		})
 	}
 
-	// 3. Customer Memory (strictly scoped to agent_id + customer_wa_jid).
+	// 3. Customer Memory (strictly scoped to agent_id + customer_wa_jid; excludes archived unless recall active).
 	if strings.TrimSpace(waJID) != "" {
-		if rows, err := s.pool.Query(ctx, `
+		memSQL := `
 			SELECT id, memory_key, memory_value, source
 			FROM ai_agent_memories
-			WHERE agent_id = $1 AND customer_wa_jid = $2
+			WHERE agent_id = $1 AND customer_wa_jid = $2 AND archived_at IS NULL
 			ORDER BY updated_at DESC
 			LIMIT 10
-		`, agentID, strings.TrimSpace(waJID)); err == nil {
+		`
+		if includeArchivedMemories {
+			memSQL = `
+				SELECT id, memory_key, memory_value, source
+				FROM ai_agent_memories
+				WHERE agent_id = $1 AND customer_wa_jid = $2
+				ORDER BY updated_at DESC
+				LIMIT 10
+			`
+		}
+		if rows, err := s.pool.Query(ctx, memSQL, agentID, strings.TrimSpace(waJID)); err == nil {
 			for rows.Next() {
 				var mm matchedMemoryMeta
 				if rows.Scan(&mm.ID, &mm.Key, &mm.Value, &mm.Source) == nil {

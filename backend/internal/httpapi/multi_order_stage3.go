@@ -1226,9 +1226,7 @@ func (s *Server) tryHandleStage3MultiOrderTurn(
 				return res, nerr
 			}
 			oid := uuid.New()
-			var seq int64
-			_ = tx.QueryRow(ctx, `SELECT COUNT(*) + 1 FROM orders WHERE brand_id = $1`, brandID).Scan(&seq)
-			ordCode := fmt.Sprintf("ORD-%d-%03d-%s", time.Now().Year(), seq, strings.ToUpper(oid.String()[:4]))
+			ordCode := stagingOrderCode(oid)
 			var dlPtr *time.Time
 			if act.Fields.DeadlineDate != "" {
 				if t, perr := time.ParseInLocation("2006-01-02", act.Fields.DeadlineDate, loc); perr == nil {
@@ -1250,13 +1248,13 @@ func (s *Server) tryHandleStage3MultiOrderTurn(
 					status, payment_status, total_amount, discount_amount, net_amount,
 					dp_percent, dp_amount, paid_amount, remaining_amount, deadline_at,
 					latest_source, agent_stage, client_order_number, group_id, group_position,
-					topic, description, page_count, special_instructions, missing_fields, source_message_ref, version
+					topic, description, page_count, special_instructions, missing_fields, source_message_ref, version, is_recorded
 				) VALUES (
 					$1,$2,$3,$4,$5,$6,$7,
 					'draft','unpaid',$8,0,$8,
 					0,0,0,$8,$9,
 					'whatsapp',$10,$11,$12,$13,
-					$14,$15,$16,$17,$18,$19,1
+					$14,$15,$16,$17,$18,$19,1,FALSE
 				)
 			`, oid, brandID, convID, ordCode, custID, svc.ID, title, svc.BasePrice, dlPtr, StageSapaanAwal, num, groupID, groupPos, topic, act.Fields.Description, act.Fields.Pages, act.Fields.SpecialInstructions, missB, srcRef); ierr != nil {
 				_ = tx.Rollback(ctx)
@@ -1265,7 +1263,7 @@ func (s *Server) tryHandleStage3MultiOrderTurn(
 			recordOrderChangeHistoryTx(ctx, tx, brandID, oid, &convID, "CREATE_ORDER", srcRef, nil, map[string]any{
 				"client_order_number": num, "service": svc.Name, "topic": topic, "pages": act.Fields.Pages,
 				"deadline_date": act.Fields.DeadlineDate, "special_instructions": act.Fields.SpecialInstructions,
-			}, "Dibuat dari pesan WhatsApp")
+			}, "Draft staging dibuat dari pesan WhatsApp (belum tercatat sebelum DP ACC)")
 			if cerr := tx.Commit(ctx); cerr != nil {
 				return res, cerr
 			}
