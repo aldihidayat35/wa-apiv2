@@ -366,6 +366,7 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 			waitedAtts, preloadedProof = s.applySmartImageGateAndVision(ctx, convBrandID, convID, custID, deviceID, waJID, combinedInbound, wa, awaitingPay, expectedPayAmt)
 		}
 	}
+	hasValidProof := hasValidPaymentProofPayload(preloadedProof)
 	if len(waitedAtts) > 0 {
 		fileAnalysis = s.analyzeBatchAttachments(ctx, convBrandID, convID, custID, combinedInbound, waitedAtts)
 
@@ -414,7 +415,7 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 			}
 		}
 
-		if fileAnalysis.NeedsOrderClarification && strings.TrimSpace(fileAnalysis.ClarificationReply) != "" {
+		if !hasValidProof && fileAnalysis.NeedsOrderClarification && strings.TrimSpace(fileAnalysis.ClarificationReply) != "" {
 			if isSuperseded() {
 				return context.Canceled
 			}
@@ -446,7 +447,7 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 			return nil
 		}
 
-		if fileAnalysis.AllUnclearNoText {
+		if !hasValidProof && fileAnalysis.AllUnclearNoText {
 			if isSuperseded() {
 				return context.Canceled
 			}
@@ -504,7 +505,7 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 			  AND agent_stage IN ('MENUNGGU_SETUJU_DP', 'MENUNGGU_BAYAR_DP', 'MENUNGGU_VERIFIKASI_OWNER')
 		)
 	`, convBrandID, convID).Scan(&hasActivePaymentStage)
-	if hasActivePaymentStage {
+	if hasActivePaymentStage || hasValidProof {
 		skipOrderEngines = false
 	}
 	// Reply cleanly (or close with 🙏 / silence) to brief acks & thanks messages
@@ -607,30 +608,32 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 			return nil
 		}
 	}
-	if !skipOrderEngines && !isPureConsultationNoOrderIntent(combinedInbound) {
-		if s3Res, s3Err := s.tryHandleStage3MultiOrderTurn(ctx, convBrandID, convID, custID, deviceID, waJID, custName, batch, aiMode == "auto"); s3Err != nil {
-			if ctx.Err() == context.Canceled {
-				return context.Canceled
-			}
-			slog.Warn("stage3 multi-order failed", "conv_id", convID, "err", s3Err)
-		} else if s3Res.Handled {
-			if aiMode == "copilot" && strings.TrimSpace(s3Res.ReplyText) != "" {
-				runID := uuid.New()
-				s3Out := ai.StructuredResponse{
-					Intent:     s3Res.Intent,
-					DraftReply: s3Res.ReplyText,
-					ModelID:    "stage3-engine",
+	if !skipOrderEngines && (!isPureConsultationNoOrderIntent(combinedInbound) || hasActivePaymentStage || hasValidProof) {
+		if !hasValidProof {
+			if s3Res, s3Err := s.tryHandleStage3MultiOrderTurn(ctx, convBrandID, convID, custID, deviceID, waJID, custName, batch, aiMode == "auto"); s3Err != nil {
+				if ctx.Err() == context.Canceled {
+					return context.Canceled
 				}
-				sb, _ := json.Marshal(s3Out)
-				_, _ = s.pool.Exec(ctx, `
-					INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
-					VALUES ($1,$2,$3,$4,'stage3-engine','stage3-v1',$5,$6,$7,'drafted')
-				`, runID, convBrandID, convID, chatVersion, s3Res.Intent, s3Res.ReplyText, sb)
-				s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
-					"event": "ai.draft", "device_id": deviceID, "chat_jid": waJID, "ai_run_id": runID,
-				}}, "owner")
+				slog.Warn("stage3 multi-order failed", "conv_id", convID, "err", s3Err)
+			} else if s3Res.Handled {
+				if aiMode == "copilot" && strings.TrimSpace(s3Res.ReplyText) != "" {
+					runID := uuid.New()
+					s3Out := ai.StructuredResponse{
+						Intent:     s3Res.Intent,
+						DraftReply: s3Res.ReplyText,
+						ModelID:    "stage3-engine",
+					}
+					sb, _ := json.Marshal(s3Out)
+					_, _ = s.pool.Exec(ctx, `
+						INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+						VALUES ($1,$2,$3,$4,'stage3-engine','stage3-v1',$5,$6,$7,'drafted')
+					`, runID, convBrandID, convID, chatVersion, s3Res.Intent, s3Res.ReplyText, sb)
+					s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+						"event": "ai.draft", "device_id": deviceID, "chat_jid": waJID, "ai_run_id": runID,
+					}}, "owner")
+				}
+				return nil
 			}
-			return nil
 		}
 
 		if isSuperseded() {
@@ -639,10 +642,11 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 
 		// Stage 1 deterministic pipeline (Sapaan -> Form -> Gali Kebutuhan -> DP 20-30% -> QRIS -> Verifikasi Owner).
 		var stage1Att *stageInboundAttachment
-		if len(fileAnalysis.AIContexts) > 0 || preloadedProof != nil {
+		if len(fileAnalysis.AIContexts) > 0 || preloadedProof != nil || len(waitedAtts) > 0 {
 			stage1Att = &stageInboundAttachment{
-				AIContexts:   fileAnalysis.AIContexts,
-				PaymentProof: preloadedProof,
+				AIContexts:       fileAnalysis.AIContexts,
+				PaymentProof:     preloadedProof,
+				BatchAttachments: waitedAtts,
 			}
 			if preloadedProof != nil && strings.TrimSpace(preloadedProof.Filename) != "" {
 				stage1Att.Filename = preloadedProof.Filename

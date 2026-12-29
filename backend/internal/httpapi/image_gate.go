@@ -24,6 +24,23 @@ type paymentProofAlertPayload struct {
 	Analysis     *ai.PaymentProofAnalysis
 }
 
+func isConfirmedPaymentProofAnalysis(a *ai.PaymentProofAnalysis) bool {
+	if a == nil || !a.Analyzed {
+		return false
+	}
+	return a.IsPaymentProof || a.Amount > 0 || a.Status == "berhasil" || a.Status == "pending"
+}
+
+func hasValidPaymentProofPayload(p *paymentProofAlertPayload) bool {
+	if p == nil {
+		return false
+	}
+	if p.Analysis == nil || !p.Analysis.Analyzed {
+		return true
+	}
+	return isConfirmedPaymentProofAnalysis(p.Analysis)
+}
+
 func isImageAttachmentRow(a chatAttachmentRow) bool {
 	return strings.EqualFold(strings.TrimSpace(a.MediaType), "image") ||
 		strings.EqualFold(strings.TrimSpace(a.DetectedKind), "image") ||
@@ -240,85 +257,103 @@ func (s *Server) applySmartImageGateAndVision(
 	}
 	explicitPayReport := isPaymentReportMessage(combinedInbound, true) && (strings.TrimSpace(combinedInbound) != "" || awaitingPayment)
 	if len(freshPayImgIndices) > 0 && (awaitingPayment || explicitPayReport || captionPayProof) {
-		// Pick the latest fresh image as the primary proof screenshot.
-		targetIdx := freshPayImgIndices[len(freshPayImgIndices)-1]
-		target := &atts[targetIdx]
-		raw, err := s.downloadAndReadGowaAttachment(ctx, target.DeviceID, waJID, target.GatewayMessageID, target.SourcePath)
-		if err != nil {
-			slog.Warn("image_gate.proof_download_failed", "attachment_id", target.ID, "err", err)
-			return atts, nil
+		// Check fresh images from latest to oldest so a proof sent alongside another image is still found,
+		// and non-receipt images fall through to Layer 2 instead of falsely alerting the owner.
+		for ri := len(freshPayImgIndices) - 1; ri >= 0; ri-- {
+			targetIdx := freshPayImgIndices[ri]
+			target := &atts[targetIdx]
+			raw, err := s.downloadAndReadGowaAttachment(ctx, target.DeviceID, waJID, target.GatewayMessageID, target.SourcePath)
+			if err != nil {
+				slog.Warn("image_gate.proof_download_failed", "attachment_id", target.ID, "err", err)
+				continue
+			}
+			capText := strings.TrimSpace(target.Caption)
+			if capText == "" {
+				capText = strings.TrimSpace(combinedInbound)
+			}
+			vStart := time.Now()
+			analysis := s.analyzePaymentProofWithActiveModel(ctx, raw, target.MimeType, expectedAmt, capText)
+			if ctx.Err() != nil {
+				return atts, nil
+			}
+			vLat := int(time.Since(vStart).Milliseconds())
+			summaryLine := "Bukti pembayaran diterima"
+			if analysis.Analyzed {
+				summaryLine = fmt.Sprintf("Bukti pembayaran terdeteksi (status: %s, nominal: %s, kanal: %s)", analysis.Status, formatRupiahID(analysis.Amount), analysis.Channel)
+			}
+			vStatus := "sent"
+			vErr := ""
+			if !analysis.Analyzed {
+				vStatus = "failed"
+				vErr = analysis.FallbackNote
+			}
+			cidPtr := convID
+			s.recordAIUsage(ctx, aiUsageRecord{
+				BrandID:        brandID,
+				ConversationID: &cidPtr,
+				ModelID:        analysis.ModelID,
+				PromptVersion:  "vision-proof-v1",
+				UsagePurpose:   "vision_payment_proof",
+				UsageDetail:    fmt.Sprintf("Baca bukti pembayaran · %s (status: %s, nominal: %s)", target.Filename, analysis.Status, formatRupiahID(analysis.Amount)),
+				Intent:         "vision_payment_proof",
+				DraftReply:     summaryLine,
+				TokensIn:       analysis.TokensIn,
+				TokensOut:      analysis.TokensOut,
+				CostIDR:        analysis.CostIDR,
+				LatencyMS:      vLat,
+				Status:         vStatus,
+				ErrorMessage:   vErr,
+			})
+			if s.pool != nil && (analysis.TokensIn > 0 || analysis.TokensOut > 0) {
+				_, _ = s.pool.Exec(ctx, `
+					UPDATE attachment_extraction_metrics
+					SET ai_calls = ai_calls + 1, tokens_in = tokens_in + $2, tokens_out = tokens_out + $3
+					WHERE attachment_id = $1
+				`, target.ID, analysis.TokensIn, analysis.TokensOut)
+			}
+			if analysis.Analyzed && !isConfirmedPaymentProofAnalysis(&analysis) {
+				slog.Info("image_gate.layer1_not_payment_proof",
+					"conversation_id", convID,
+					"attachment_id", target.ID,
+					"status", analysis.Status,
+				)
+				continue
+			}
+			pageMethod := "vision"
+			if !analysis.Analyzed {
+				pageMethod = "vision_failed"
+			}
+			target.InferredRole = "payment_proof"
+			target.RoleReason = "bukti pembayaran terdeteksi"
+			target.Pages = []AttachmentPage{{Page: 1, Heading: "Bukti Pembayaran", Text: summaryLine, Method: pageMethod}}
+			target.WordCount = countWords(summaryLine)
+			if s.pool != nil {
+				pb, _ := json.Marshal(target.Pages)
+				_, _ = s.pool.Exec(ctx, `
+					UPDATE chat_attachments
+					SET inferred_role='payment_proof', role_reason='bukti pembayaran terdeteksi',
+					    extracted_pages=$2, word_count=$3, updated_at=NOW()
+					WHERE id=$1
+				`, target.ID, pb, target.WordCount)
+			}
+			payload := &paymentProofAlertPayload{
+				AttachmentID: target.ID,
+				SourceMsgID:  target.GatewayMessageID,
+				ImageBytes:   raw,
+				Filename:     target.Filename,
+				MimeType:     target.MimeType,
+				Analysis:     &analysis,
+			}
+			slog.Info("image_gate.payment_proof_analyzed",
+				"conversation_id", convID,
+				"attachment_id", target.ID,
+				"analyzed", analysis.Analyzed,
+				"status", analysis.Status,
+				"amount", analysis.Amount,
+				"expected", expectedAmt,
+			)
+			return atts, payload
 		}
-		capText := strings.TrimSpace(target.Caption)
-		if capText == "" {
-			capText = strings.TrimSpace(combinedInbound)
-		}
-		vStart := time.Now()
-		analysis := s.analyzePaymentProofWithActiveModel(ctx, raw, target.MimeType, expectedAmt, capText)
-		vLat := int(time.Since(vStart).Milliseconds())
-		summaryLine := "Bukti pembayaran diterima"
-		if analysis.Analyzed {
-			summaryLine = fmt.Sprintf("Bukti pembayaran terdeteksi (status: %s, nominal: %s, kanal: %s)", analysis.Status, formatRupiahID(analysis.Amount), analysis.Channel)
-		}
-		vStatus := "sent"
-		vErr := ""
-		if !analysis.Analyzed {
-			vStatus = "failed"
-			vErr = analysis.FallbackNote
-		}
-		cidPtr := convID
-		s.recordAIUsage(ctx, aiUsageRecord{
-			BrandID:        brandID,
-			ConversationID: &cidPtr,
-			ModelID:        analysis.ModelID,
-			PromptVersion:  "vision-proof-v1",
-			UsagePurpose:   "vision_payment_proof",
-			UsageDetail:    fmt.Sprintf("Baca bukti pembayaran · %s (status: %s, nominal: %s)", target.Filename, analysis.Status, formatRupiahID(analysis.Amount)),
-			Intent:         "vision_payment_proof",
-			DraftReply:     summaryLine,
-			TokensIn:       analysis.TokensIn,
-			TokensOut:      analysis.TokensOut,
-			CostIDR:        analysis.CostIDR,
-			LatencyMS:      vLat,
-			Status:         vStatus,
-			ErrorMessage:   vErr,
-		})
-		if s.pool != nil && (analysis.TokensIn > 0 || analysis.TokensOut > 0) {
-			_, _ = s.pool.Exec(ctx, `
-				UPDATE attachment_extraction_metrics
-				SET ai_calls = ai_calls + 1, tokens_in = tokens_in + $2, tokens_out = tokens_out + $3
-				WHERE attachment_id = $1
-			`, target.ID, analysis.TokensIn, analysis.TokensOut)
-		}
-		target.InferredRole = "payment_proof"
-		target.RoleReason = "bukti pembayaran terdeteksi"
-		target.Pages = []AttachmentPage{{Page: 1, Heading: "Bukti Pembayaran", Text: summaryLine, Method: "vision"}}
-		target.WordCount = countWords(summaryLine)
-		if s.pool != nil {
-			pb, _ := json.Marshal(target.Pages)
-			_, _ = s.pool.Exec(ctx, `
-				UPDATE chat_attachments
-				SET inferred_role='payment_proof', role_reason='bukti pembayaran terdeteksi',
-				    extracted_pages=$2, word_count=$3, updated_at=NOW()
-				WHERE id=$1
-			`, target.ID, pb, target.WordCount)
-		}
-		payload := &paymentProofAlertPayload{
-			AttachmentID: target.ID,
-			SourceMsgID:  target.GatewayMessageID,
-			ImageBytes:   raw,
-			Filename:     target.Filename,
-			MimeType:     target.MimeType,
-			Analysis:     &analysis,
-		}
-		slog.Info("image_gate.payment_proof_analyzed",
-			"conversation_id", convID,
-			"attachment_id", target.ID,
-			"analyzed", analysis.Analyzed,
-			"status", analysis.Status,
-			"amount", analysis.Amount,
-			"expected", expectedAmt,
-		)
-		return atts, payload
 	}
 
 	// --- LAYER 2: Non-Payment Smart Image Gate (Token Saver) ---
@@ -366,6 +401,9 @@ func (s *Server) applySmartImageGateAndVision(
 		}
 		vStart := time.Now()
 		vres := s.analyzeGeneralImageWithActiveModel(ctx, raw, a.MimeType, a.Caption, combinedInbound)
+		if ctx.Err() != nil {
+			return atts, nil
+		}
 		vLat := int(time.Since(vStart).Milliseconds())
 		vStatus := "sent"
 		if !vres.Analyzed {
@@ -434,6 +472,9 @@ func (s *Server) applySmartImageGateAndVision(
 			}
 			pStart := time.Now()
 			analysis := s.analyzePaymentProofWithActiveModel(ctx, raw, a.MimeType, expectedAmt, capText)
+			if ctx.Err() != nil {
+				return atts, nil
+			}
 			pLat := int(time.Since(pStart).Milliseconds())
 			summaryLine := "Bukti pembayaran terdeteksi"
 			if analysis.Analyzed {

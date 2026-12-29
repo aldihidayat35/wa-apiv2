@@ -79,13 +79,14 @@ type BrandDPRule struct {
 }
 
 type stageInboundAttachment struct {
-	Filename     string
-	MimeType     string
-	SizeBytes    int64
-	BodyBase64   string
-	StorageKey   string
-	AIContexts   []ai.AttachmentContext
-	PaymentProof *paymentProofAlertPayload
+	Filename         string
+	MimeType         string
+	SizeBytes        int64
+	BodyBase64       string
+	StorageKey       string
+	AIContexts       []ai.AttachmentContext
+	PaymentProof     *paymentProofAlertPayload
+	BatchAttachments []chatAttachmentRow
 }
 
 type stageTurnResult struct {
@@ -2416,7 +2417,7 @@ func (s *Server) tryHandleClientSettlementPaymentReport(
 	}
 	hasAtt := proof != nil && len(proof.ImageBytes) > 0
 	trimmed := strings.TrimSpace(text)
-	if !isPaymentReportMessage(trimmed, hasAtt) {
+	if !hasValidPaymentProofPayload(proof) && !isPaymentReportMessage(trimmed, hasAtt) {
 		return res, false
 	}
 	var orderID, invID uuid.UUID
@@ -3352,7 +3353,7 @@ func (s *Server) runStage1Turn(
 	if !wantsSwitch && (orderStage == StageMenungguSetujuDP || orderStage == StageMenungguBayarDP) {
 		wantsSwitch = isStaleUnpaidSwitchIntent(trimmed)
 	}
-	if canSwitchStage && wantsSwitch {
+	if canSwitchStage && wantsSwitch && !(att != nil && hasValidPaymentProofPayload(att.PaymentProof)) {
 		var hasActiveVer bool
 		var ordPaySt string
 		_ = s.pool.QueryRow(ctx, `SELECT COALESCE(payment_status,'unpaid') FROM orders WHERE id=$1`, orderID).Scan(&ordPaySt)
@@ -3805,7 +3806,8 @@ func (s *Server) runStage1Turn(
 		return res, nil
 
 	case StageMenungguBayarDP:
-		if !isPaymentReportMessage(trimmed, att != nil) {
+		hasValidProof := att != nil && hasValidPaymentProofPayload(att.PaymentProof)
+		if !hasValidProof && !isPaymentReportMessage(trimmed, att != nil) {
 			// Allow client to upgrade from DP -> higher DP or full upfront even AFTER initial QRIS was sent (if still unpaid)!
 			minDP := int64(0)
 			if dpOfferedAmt != nil && *dpOfferedAmt > 0 {
@@ -4011,6 +4013,9 @@ func (s *Server) runStage1Turn(
 		var proof *paymentProofAlertPayload
 		if att != nil {
 			proof = att.PaymentProof
+			for _, ba := range att.BatchAttachments {
+				_, _ = s.pool.Exec(ctx, `UPDATE chat_attachments SET linked_order_id = $2, updated_at = NOW() WHERE id = $1 AND linked_order_id IS NULL`, ba.ID, orderID)
+			}
 		}
 		gcfg := s.loadGlobalSettings(ctx)
 		ownerPhone := normalizeOwnerWAPhone(gcfg.OwnerWANumber)
@@ -4039,6 +4044,10 @@ func (s *Server) runStage1Turn(
 			OrderCode: orderCode, InvCode: invCode, DeviceID: deviceID,
 			Amount: expectedAmt, PaymentRef: savedAssetName, Proof: proof,
 		})
+		slog.Info("stage1.payment_verification_owner_notified",
+			"conversation_id", convID, "order_id", orderID, "order_code", orderCode,
+			"invoice_code", invCode, "amount", expectedAmt, "owner_msg_id", notifyMsgID,
+			"has_proof_image", proof != nil && len(proof.ImageBytes) > 0, "err", nerr)
 		if nerr != nil {
 			_, _ = s.pool.Exec(ctx, `
 				UPDATE dp_verification_requests SET status='failed', notify_device_id=$2, last_error=$3, updated_at=NOW()
@@ -4072,6 +4081,73 @@ func (s *Server) runStage1Turn(
 
 	case StageMenungguVerifikasiOwner:
 		// Never confirm payment based on client messages (even if client types "ACC"!).
+		// Recover automatically if dp_verification_requests has no pending/verified row (e.g. missed/failed prior notify).
+		var hasPendingOrVerified bool
+		_ = s.pool.QueryRow(ctx, `
+			SELECT EXISTS(SELECT 1 FROM dp_verification_requests WHERE order_id = $1 AND status IN ('pending', 'verified'))
+		`, orderID).Scan(&hasPendingOrVerified)
+		if !hasPendingOrVerified {
+			var invID uuid.UUID
+			var invCode string
+			var expectedAmt int64
+			if qerr := s.pool.QueryRow(ctx, `
+				SELECT id, invoice_code, amount FROM invoices
+				WHERE order_id = $1 AND invoice_type IN ('dp', 'full') AND status IN ('created','pending')
+				ORDER BY created_at DESC LIMIT 1
+			`, orderID).Scan(&invID, &invCode, &expectedAmt); qerr == nil {
+				var proof *paymentProofAlertPayload
+				if att != nil {
+					proof = att.PaymentProof
+					for _, ba := range att.BatchAttachments {
+						_, _ = s.pool.Exec(ctx, `UPDATE chat_attachments SET linked_order_id = $2, updated_at = NOW() WHERE id = $1 AND linked_order_id IS NULL`, ba.ID, orderID)
+					}
+				}
+				gcfg := s.loadGlobalSettings(ctx)
+				ownerPhone := normalizeOwnerWAPhone(gcfg.OwnerWANumber)
+				verID := uuid.New()
+				_, _ = s.pool.Exec(ctx, `
+					INSERT INTO dp_verification_requests (
+						id, brand_id, order_id, conversation_id, invoice_id, expected_amount, payment_ref, owner_phone_snapshot, status
+					) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pending')
+					ON CONFLICT (invoice_id) WHERE status = 'pending' DO NOTHING
+				`, verID, brandID, orderID, convID, invID, expectedAmt, savedAssetName, ownerPhone)
+				notifyDev, notifyMsgID, nerr := s.sendOwnerPaymentVerificationAlert(ctx, ownerPaymentAlertParams{
+					BrandID: brandID, OrderID: orderID, ConvID: convID, InvID: invID,
+					OrderCode: orderCode, InvCode: invCode, DeviceID: deviceID,
+					Amount: expectedAmt, PaymentRef: savedAssetName, Proof: proof,
+				})
+				slog.Info("stage1.payment_verification_owner_recovered",
+					"conversation_id", convID, "order_id", orderID, "order_code", orderCode,
+					"invoice_code", invCode, "amount", expectedAmt, "owner_msg_id", notifyMsgID,
+					"has_proof_image", proof != nil && len(proof.ImageBytes) > 0, "err", nerr)
+				if nerr != nil {
+					_, _ = s.pool.Exec(ctx, `
+						UPDATE dp_verification_requests SET status='failed', notify_device_id=$2, last_error=$3, updated_at=NOW()
+						WHERE invoice_id=$1 AND status='pending'
+					`, invID, notifyDev, nerr.Error())
+				} else {
+					_, _ = s.pool.Exec(ctx, `
+						UPDATE dp_verification_requests SET notify_device_id=$2, notify_gateway_message_id=$3, updated_at=NOW()
+						WHERE invoice_id=$1 AND status='pending'
+					`, invID, notifyDev, notifyMsgID)
+					var pendingVerID uuid.UUID
+					if qerr := s.pool.QueryRow(ctx, `SELECT id FROM dp_verification_requests WHERE invoice_id=$1 AND status='pending' LIMIT 1`, invID).Scan(&pendingVerID); qerr == nil && pendingVerID != uuid.Nil {
+						s.scheduleOwnerCallReminder(ctx, ownerCallReminderInput{
+							SourceType:             "dp_verification",
+							SourceID:               &pendingVerID,
+							BrandID:                &brandID,
+							ConversationID:         &convID,
+							OwnerPhone:             ownerPhone,
+							DeviceID:               notifyDev,
+							NotifyGatewayMessageID: notifyMsgID,
+							Summary:                fmt.Sprintf("Verifikasi DP Rp%d (%s)", expectedAmt, orderCode),
+						})
+					}
+					res.OwnerNotified = true
+					res.OwnerMsgID = notifyMsgID
+				}
+			}
+		}
 		reply := s1Reply(map[string]any{
 			"stage":       StageMenungguVerifikasiOwner,
 			"action":      "still_checking_payment_with_owner",
