@@ -510,6 +510,8 @@ func resolveReferenceSearchTargetCode(low string) string {
 	return "TKT-REF-S"
 }
 
+var aiTermRe = regexp.MustCompile(`(?i)\b(?:cek\s+ai|ai|gpt\s*zero|gptzero|humanize|deteksi\s+ai)\b`)
+
 func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.UUID, msg string) (uuid.UUID, string, string, int64, ServiceFormConfig, bool) {
 	cleaned := stripNegatedServiceMentions(msg)
 	if cleaned == "" {
@@ -582,31 +584,62 @@ func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.U
 		{"bikin jurnal", "TKT-JURNAL"},
 		{"jurnal ilmiah", "TKT-JURNAL"},
 	}
-	if strings.Contains(low, "parafrase") {
-		pageCount := 0
-		for _, m := range parafrasePagesRe.FindAllStringSubmatch(low, -1) {
-			if n, err := strconv.Atoi(m[1]); err == nil && n > pageCount {
-				pageCount = n
-			}
-		}
-		is200Plus := pageCount >= 200 || strings.Contains(low, ">=200") || strings.Contains(low, "≥200") || strings.Contains(low, "di atas 200") || strings.Contains(low, "mulai 200")
+	hasTurnitinTerm := strings.Contains(low, "turnitin") ||
+		strings.Contains(low, "tuerntin") ||
+		strings.Contains(low, "turnitn") ||
+		strings.Contains(low, "trunitin") ||
+		strings.Contains(low, "turnit") ||
+		strings.Contains(low, "plagiasi") ||
+		strings.Contains(low, "plagiat")
+	hasAITerm := aiTermRe.MatchString(low)
+	hasParafraseTerm := strings.Contains(low, "parafrase") ||
+		strings.Contains(low, "parafase") ||
+		strings.Contains(low, "menurunkan ai") ||
+		strings.Contains(low, "turunkan ai") ||
+		strings.Contains(low, "turunin ai") ||
+		strings.Contains(low, "humanize")
+
+	if hasParafraseTerm {
 		var targetCode string
 		switch {
-		case is200Plus && (strings.Contains(low, "10%") || strings.Contains(low, "10 persen") || strings.Contains(low, "di bawah 10")):
-			targetCode = "PRF-200P-10"
-		case is200Plus && (strings.Contains(low, "15%") || strings.Contains(low, "15 persen") || strings.Contains(low, "di bawah 15")):
-			targetCode = "PRF-200P-15"
-		case is200Plus:
-			targetCode = "PRF-200P"
-		case strings.Contains(low, "10%") || strings.Contains(low, "10 persen") || strings.Contains(low, "di bawah 10"):
-			targetCode = "PRF-10"
-		case strings.Contains(low, "15%") || strings.Contains(low, "15 persen") || strings.Contains(low, "di bawah 15"):
-			targetCode = "PRF-15"
+		case hasTurnitinTerm && hasAITerm:
+			targetCode = "PRF-PAKET-TA"
+		case hasAITerm:
+			targetCode = "PRF-AI-20"
 		default:
-			targetCode = "PRF-20"
+			pageCount := 0
+			for _, m := range parafrasePagesRe.FindAllStringSubmatch(low, -1) {
+				if n, err := strconv.Atoi(m[1]); err == nil && n > pageCount {
+					pageCount = n
+				}
+			}
+			is200Plus := pageCount >= 200 || strings.Contains(low, ">=200") || strings.Contains(low, "≥200") || strings.Contains(low, "di atas 200") || strings.Contains(low, "mulai 200")
+			switch {
+			case is200Plus && (strings.Contains(low, "10%") || strings.Contains(low, "10 persen") || strings.Contains(low, "di bawah 10")):
+				targetCode = "PRF-200P-10"
+			case is200Plus && (strings.Contains(low, "15%") || strings.Contains(low, "15 persen") || strings.Contains(low, "di bawah 15")):
+				targetCode = "PRF-200P-15"
+			case is200Plus:
+				targetCode = "PRF-200P"
+			case strings.Contains(low, "10%") || strings.Contains(low, "10 persen") || strings.Contains(low, "di bawah 10"):
+				targetCode = "PRF-10"
+			case strings.Contains(low, "15%") || strings.Contains(low, "15 persen") || strings.Contains(low, "di bawah 15"):
+				targetCode = "PRF-15"
+			default:
+				targetCode = "PRF-20"
+			}
 		}
 		for _, c := range cands {
 			if strings.EqualFold(c.code, targetCode) {
+				return resolveMatch(c)
+			}
+		}
+	}
+
+	// Combo check package (Turnitin + Cek AI) takes priority over single CEK-TURNITIN / CEK-AI-GPTZERO.
+	if !hasParafraseTerm && hasTurnitinTerm && hasAITerm {
+		for _, c := range cands {
+			if strings.EqualFold(c.code, "CEK-PAKET-TA") {
 				return resolveMatch(c)
 			}
 		}
@@ -663,6 +696,7 @@ func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.U
 		{"trunitin", "CEK-TURNITIN"},
 		{"turnit", "CEK-TURNITIN"},
 		{"parafrase", "PRF-20"},
+		{"parafase", "PRF-20"},
 		{"video animasi", "VID-ANIM-S"},
 		{"animasi", "VID-ANIM-S"},
 		{"video editing", "VID-EDIT"},
@@ -793,6 +827,7 @@ func (s *Server) matchInactiveBrandServiceForMessage(ctx context.Context, brandI
 			{"cek ai", "CEK-AI-GPTZERO"},
 			{"turnitin", "CEK-TURNITIN"},
 			{"parafrase", "PRF-20"},
+		{"parafase", "PRF-20"},
 			{"video animasi", "VID-ANIM-S"},
 			{"animasi", "VID-ANIM-S"},
 			{"video editing", "VID-EDIT"},
@@ -1711,7 +1746,7 @@ func isStaleUnpaidSwitchIntent(msg string) bool {
 		return true
 	}
 	low := strings.ToLower(strings.TrimSpace(msg))
-	for _, kw := range []string{"yang baru", "yg baru", "order baru", "gak jadi", "ga jadi", "nggak jadi", "tidak jadi", "cek plagiat", "cek turnitin", "cek tuerntin", "cek ithenticate", "cek ai"} {
+	for _, kw := range []string{"yang baru", "yg baru", "order baru", "gak jadi", "ga jadi", "nggak jadi", "tidak jadi", "cek plagiat", "cek turnitin", "cek tuerntin", "cek ithenticate", "cek ai", "parafrase", "parafase", "paket cek"} {
 		if strings.Contains(low, kw) {
 			return true
 		}
