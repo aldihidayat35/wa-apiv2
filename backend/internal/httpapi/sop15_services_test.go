@@ -305,8 +305,8 @@ func TestSOP15MigrationCatalogKBAndFullUpfrontFlow(t *testing.T) {
 	if gotPct != 100 || gotDPAmt != 25000 {
 		t.Fatalf("expected upfront 100%% (25000), got %d%% (%d)", gotPct, gotDPAmt)
 	}
-	if !strings.Contains(strings.ToLower(rOffer.ReplyText), "lunas di awal") {
-		t.Fatalf("expected reply to mention 'lunas di awal', got %q", rOffer.ReplyText)
+	if !strings.Contains(strings.ToLower(rOffer.ReplyText), "pembayarannya di awal") {
+		t.Fatalf("expected reply to mention 'pembayarannya di awal', got %q", rOffer.ReplyText)
 	}
 
 	// 2. Client approves -> MUST create invoice_type='full' (INV-FULL-*) and emit QRIS Rp25.000

@@ -1801,7 +1801,7 @@ func (s *Server) issueUpfrontFullCheckQRIS(
 	if cerr := tx.Commit(ctx); cerr != nil {
 		return res, cerr
 	}
-	caption := fmt.Sprintf("Siap Kak, file-nya sudah kami terima untuk %s ya 😊 Pembayaran lunas di awal %s — silakan scan QRIS di atas, kalau sudah bayar kabari kami ya.", svcName, formatRupiahID(amount))
+	caption := fmt.Sprintf("Siap Kak, file-nya sudah kami terima untuk %s ya 😊 Untuk pembayarannya di awal ya Kak (%s), silakan payment di sini. Kalau sudah bayar kabari kami ya.", svcName, formatRupiahID(amount))
 	qrisMsgID, qerr := s.sendOutboundStageQRISWithCaption(ctx, convID, deviceID, waJID, orderID, orderCode, invCode, brandID, amount, caption)
 	if qerr != nil {
 		_, _ = s.pool.Exec(ctx, `UPDATE orders SET agent_stage=$2, dp_qris_sent_at=NULL WHERE id=$1`, orderID, StageMenungguSetujuDP)
@@ -3328,8 +3328,8 @@ func (s *Server) runStage1Turn(
 			fallback := fmt.Sprintf("Benar, Kak. Untuk pesanan ini DP-nya %s, dan sisanya dibayar setelah tugasnya selesai. Kalau oke, kami kirimkan QRIS-nya ya, Kak?", dpLabel)
 			instr := "Jawab pertanyaan klien terkait DP dengan exact_dp_amount_str dan jelaskan sisa dibayar setelah selesai. Jangan kirim QRIS dulu."
 			if fullUpfront {
-				fallback = fmt.Sprintf("Benar Kak, khusus layanan pengecekan wajib lunas di awal ya sebesar %s (tanpa DP). Kalau oke, langsung kami kirim QRIS-nya ya Kak.", dpLabel)
-				instr = "Jawab pertanyaan klien bahwa jasa pengecekan wajib lunas di awal sebesar exact_dp_amount_str (tanpa DP). Jangan kirim QRIS dulu."
+				fallback = fmt.Sprintf("Benar Kak, untuk layanan pengecekan pembayarannya di awal ya sebesar %s. Kalau oke, langsung kami kirim QRIS-nya ya Kak.", dpLabel)
+				instr = "Jawab pertanyaan klien dengan ramah bahwa untuk jasa pengecekan pembayarannya di awal sebesar exact_dp_amount_str (jangan pakai frasa kaku 'wajib lunas di awal'). Jangan kirim QRIS dulu."
 			}
 			reply := s1Reply(map[string]any{
 				"stage":               StageMenungguSetujuDP,
@@ -4189,9 +4189,9 @@ func (s *Server) attemptAtomicDPOffer(
 		"instruction":         "Tawarkan DP tepat sebesar exact_dp_amount_str dan jelaskan sisa dibayar setelah tugas selesai. Jangan kirim QRIS sebelum disetujui.",
 	}
 	if fullUpfront {
-		fallback = fmt.Sprintf("Oke Kak, untuk layanan pengecekan wajib lunas di awal ya sebesar %s (tanpa DP). Kalau sudah oke, langsung kami kirim QRIS-nya ya Kak.", dpStr)
+		fallback = fmt.Sprintf("Untuk pembayarannya di awal ya Kak sebesar %s, silakan payment ya. Kalau sudah oke, langsung kami kirim QRIS-nya.", dpStr)
 		stageCtx["payment_mode"] = "full_upfront"
-		stageCtx["instruction"] = "Jelaskan bahwa khusus layanan pengecekan wajib lunas di awal sebesar exact_dp_amount_str (tanpa DP). Jangan kirim QRIS sebelum disetujui."
+		stageCtx["instruction"] = "Jelaskan secara singkat & ramah bahwa untuk pembayarannya di awal sebesar exact_dp_amount_str (jangan pakai frasa kaku 'wajib lunas di awal' atau 'tanpa DP'). Jangan kirim QRIS sebelum disetujui."
 	}
 	reply := s.composeStageReplyWithAI(ctx, brandID, convID, uuid.Nil, deviceID, waJID, custName, "", stageCtx, fallback)
 	if autoSend {

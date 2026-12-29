@@ -1349,8 +1349,8 @@ func (s *Server) handleSendAILabMessage(w http.ResponseWriter, r *http.Request) 
 					st.MinDPAmount = st.NetAmount
 					st.DPPercent = 100
 					zoneAfter = ZoneMenungguSetujuDP
-					zoneReason = "Layanan pengecekan → wajib lunas di awal 100%"
-					replyText = fmt.Sprintf("Siap Kak, khusus layanan %s wajib lunas di awal ya sebesar %s (tanpa DP). Kalau cocok, langsung kami kirimkan QRIS-nya ya Kak.", st.ServiceName, formatRupiahID(st.NetAmount))
+					zoneReason = "Layanan pengecekan → pembayaran di awal 100%"
+					replyText = fmt.Sprintf("Untuk pembayarannya di awal ya Kak (%s), silakan payment di sini. Kalau sudah oke, langsung kami kirimkan QRIS-nya ya Kak.", formatRupiahID(st.NetAmount))
 					meta = &aiLabTurnMeta{Intent: "offer_full_upfront", ModelID: "sandbox-engine"}
 					break
 				}
@@ -1635,7 +1635,7 @@ func (s *Server) handleAILabOwnerAction(w http.ResponseWriter, r *http.Request) 
 			reason = fmt.Sprintf("Owner menetapkan harga %s, DP/bayar awal %s (%d%%)", formatRupiahID(totalAmt), formatRupiahID(dpAmt), st.DPPercent)
 		}
 		if dpAmt >= totalAmt {
-			replyText = fmt.Sprintf("Sudah dicek tim ya Kak. Untuk %s total biayanya %s (lunas di awal). Kalau cocok, langsung kami kirimkan QRIS-nya ya Kak.", st.ServiceName, formatRupiahID(totalAmt))
+			replyText = fmt.Sprintf("Sudah dicek tim ya Kak. Untuk %s total biayanya %s (pembayaran di awal). Kalau cocok, langsung kami kirimkan QRIS-nya ya Kak.", st.ServiceName, formatRupiahID(totalAmt))
 		} else {
 			replyText = fmt.Sprintf("Sudah dicek tim ya Kak. Untuk %s total biayanya %s, DP-nya %s (%d%%), sisanya dibayar setelah selesai. Kalau cocok (atau mau DP lebih besar / langsung lunas), kabari ya Kak.", st.ServiceName, formatRupiahID(totalAmt), formatRupiahID(dpAmt), st.DPPercent)
 		}

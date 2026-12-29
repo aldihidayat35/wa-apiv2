@@ -124,7 +124,7 @@ func TestQRISFastTrackAndStaleSwitchAndResend(t *testing.T) {
 	c2, cv2, j2 := newChat("Klien Cek Baru")
 	attachPDF(c2, cv2)
 	r3, err := srv.runStage1Turn(ctx, brandID, cv2, c2, dev, j2, "Klien Cek Baru", "QFT-3", "mau cek turnitin file ini kak", nil, true)
-	if err != nil || !r3.QRISSent || r3.QRISAmount != 10000 || !strings.Contains(strings.ToLower(r3.ReplyText), "lunas di awal") {
+	if err != nil || !r3.QRISSent || r3.QRISAmount != 10000 || !strings.Contains(strings.ToLower(r3.ReplyText), "pembayarannya di awal") {
 		t.Fatalf("expected Turn-1 Turnitin QRIS Rp10.000, got res=%+v err=%v", r3, err)
 	}
 

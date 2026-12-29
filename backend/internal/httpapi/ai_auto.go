@@ -485,8 +485,8 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 	if hasActivePaymentStage {
 		skipOrderEngines = false
 	}
-	// Reply warmly to pure thank-you / tiny ack messages right away when an order is already DIPROSES
-	// and no pre-DIPROSES Stage 1 order is awaiting confirmation/payment (prevents Stage 1 fallback misreads!).
+	// Reply cleanly (or close with 🙏 / silence) to brief acks & thanks messages
+	// when an order is already DIPROSES OR the prior outbound reply was a non-question statement (e.g. revision ETA confirmation).
 	if !hasActivePaymentStage && len(fileAnalysis.Attachments) == 0 {
 		if ackReply, isAck := isTinyEmojiOrThanksAck(combinedInbound); isAck {
 			var hasDiproses, hasPendingPreDiproses bool
@@ -504,35 +504,53 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 					  AND agent_stage IS NOT NULL AND agent_stage <> 'DIPROSES'
 				)
 			`, convBrandID, convID).Scan(&hasPendingPreDiproses)
-			if hasDiproses && !hasPendingPreDiproses {
-				if isSuperseded() {
-					return context.Canceled
-				}
-				runID := uuid.New()
-				sOut := ai.StructuredResponse{
-					Intent:              "tiny_ack_fastpath",
-					CandidateOrderCodes: codes,
-					DraftReply:          ackReply,
-					ModelID:             "ack-fastpath",
-				}
-				sb, _ := json.Marshal(sOut)
-				if aiMode == "auto" {
-					if _, serr := s.sendOutboundStageText(ctx, convBrandID, convID, deviceID, waJID, ackReply, "ai"); serr == nil {
+			if !hasPendingPreDiproses {
+				resetAt := s.loadConversationMemoryResetAt(ctx, convID)
+				var prevOut string
+				_ = s.pool.QueryRow(ctx, `
+					SELECT COALESCE(body, '') FROM messages
+					WHERE conversation_id = $1 AND direction = 'outbound'
+					  AND ($2::timestamptz IS NULL OR sent_at >= $2)
+					ORDER BY sent_at DESC LIMIT 1
+				`, convID, resetAt).Scan(&prevOut)
+				if hasDiproses || isPriorOutboundNonQuestionStatement(prevOut) {
+					if isSuperseded() {
+						return context.Canceled
+					}
+					finalReply, shouldSend, intentName := resolveClosingAckReply(combinedInbound, prevOut, ackReply)
+					runID := uuid.New()
+					if !shouldSend {
 						_, _ = s.pool.Exec(ctx, `
-							INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
-							VALUES ($1,$2,$3,$4,'ack-fastpath','ack-fastpath-v1','tiny_ack_fastpath',$5,$6,'sent')
-						`, runID, convBrandID, convID, chatVersion, ackReply, sb)
+							INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status, usage_purpose, usage_detail)
+							VALUES ($1,$2,$3,$4,'ack-fastpath','ack-fastpath-v2','closing_chat_ended','','{}'::jsonb,'sent','fastpath_0token','Penutupan chat singkat (0 token · diakhiri)')
+						`, runID, convBrandID, convID, chatVersion)
 						return nil
 					}
-				} else {
-					_, _ = s.pool.Exec(ctx, `
-						INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
-						VALUES ($1,$2,$3,$4,'ack-fastpath','ack-fastpath-v1','tiny_ack_fastpath',$5,$6,'drafted')
-					`, runID, convBrandID, convID, chatVersion, ackReply, sb)
-					s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
-						"event": "ai.draft", "device_id": deviceID, "chat_jid": waJID, "ai_run_id": runID,
-					}}, "owner")
-					return nil
+					sOut := ai.StructuredResponse{
+						Intent:              intentName,
+						CandidateOrderCodes: codes,
+						DraftReply:          finalReply,
+						ModelID:             "ack-fastpath",
+					}
+					sb, _ := json.Marshal(sOut)
+					if aiMode == "auto" {
+						if _, serr := s.sendOutboundStageText(ctx, convBrandID, convID, deviceID, waJID, finalReply, "ai"); serr == nil {
+							_, _ = s.pool.Exec(ctx, `
+								INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status, usage_purpose, usage_detail)
+								VALUES ($1,$2,$3,$4,'ack-fastpath','ack-fastpath-v2',$5,$6,$7,'sent','fastpath_0token','Penutupan chat singkat (0 token)')
+							`, runID, convBrandID, convID, chatVersion, intentName, finalReply, sb)
+							return nil
+						}
+					} else {
+						_, _ = s.pool.Exec(ctx, `
+							INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status, usage_purpose, usage_detail)
+							VALUES ($1,$2,$3,$4,'ack-fastpath','ack-fastpath-v2',$5,$6,$7,'drafted','fastpath_0token','Penutupan chat singkat (0 token)')
+						`, runID, convBrandID, convID, chatVersion, intentName, finalReply, sb)
+						s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+							"event": "ai.draft", "device_id": deviceID, "chat_jid": waJID, "ai_run_id": runID,
+						}}, "owner")
+						return nil
+					}
 				}
 			}
 		}
@@ -623,31 +641,47 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 					WHERE brand_id = $1 AND customer_id = $2 AND status = 'active' AND COALESCE(agent_stage, '') = 'DIPROSES'
 				)
 			`, convBrandID, custID).Scan(&hasDiproses)
-			if hasDiproses {
+			resetAt := s.loadConversationMemoryResetAt(ctx, convID)
+			var prevOut string
+			_ = s.pool.QueryRow(ctx, `
+				SELECT COALESCE(body, '') FROM messages
+				WHERE conversation_id = $1 AND direction = 'outbound'
+				  AND ($2::timestamptz IS NULL OR sent_at >= $2)
+				ORDER BY sent_at DESC LIMIT 1
+			`, convID, resetAt).Scan(&prevOut)
+			if hasDiproses || isPriorOutboundNonQuestionStatement(prevOut) {
 				if isSuperseded() {
 					return context.Canceled
 				}
+				finalReply, shouldSend, intentName := resolveClosingAckReply(combinedInbound, prevOut, ackReply)
 				runID := uuid.New()
+				if !shouldSend {
+					_, _ = s.pool.Exec(ctx, `
+						INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status, usage_purpose, usage_detail)
+						VALUES ($1,$2,$3,$4,'ack-fastpath','ack-fastpath-v2','closing_chat_ended','','{}'::jsonb,'sent','fastpath_0token','Penutupan chat singkat (0 token · diakhiri)')
+					`, runID, convBrandID, convID, chatVersion)
+					return nil
+				}
 				sOut := ai.StructuredResponse{
-					Intent:              "tiny_ack_fastpath",
+					Intent:              intentName,
 					CandidateOrderCodes: codes,
-					DraftReply:          ackReply,
+					DraftReply:          finalReply,
 					ModelID:             "ack-fastpath",
 				}
 				sb, _ := json.Marshal(sOut)
 				if aiMode == "auto" {
-					if _, serr := s.sendOutboundStageText(ctx, convBrandID, convID, deviceID, waJID, ackReply, "ai"); serr == nil {
+					if _, serr := s.sendOutboundStageText(ctx, convBrandID, convID, deviceID, waJID, finalReply, "ai"); serr == nil {
 						_, _ = s.pool.Exec(ctx, `
-							INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
-							VALUES ($1,$2,$3,$4,'ack-fastpath','ack-fastpath-v1','tiny_ack_fastpath',$5,$6,'sent')
-						`, runID, convBrandID, convID, chatVersion, ackReply, sb)
+							INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status, usage_purpose, usage_detail)
+							VALUES ($1,$2,$3,$4,'ack-fastpath','ack-fastpath-v2',$5,$6,$7,'sent','fastpath_0token','Penutupan chat singkat (0 token)')
+						`, runID, convBrandID, convID, chatVersion, intentName, finalReply, sb)
 						return nil
 					}
 				} else {
 					_, _ = s.pool.Exec(ctx, `
-						INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
-						VALUES ($1,$2,$3,$4,'ack-fastpath','ack-fastpath-v1','tiny_ack_fastpath',$5,$6,'drafted')
-					`, runID, convBrandID, convID, chatVersion, ackReply, sb)
+						INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status, usage_purpose, usage_detail)
+						VALUES ($1,$2,$3,$4,'ack-fastpath','ack-fastpath-v2',$5,$6,$7,'drafted','fastpath_0token','Penutupan chat singkat (0 token)')
+					`, runID, convBrandID, convID, chatVersion, intentName, finalReply, sb)
 					s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
 						"event": "ai.draft", "device_id": deviceID, "chat_jid": waJID, "ai_run_id": runID,
 					}}, "owner")
@@ -1026,7 +1060,7 @@ func isTinyEmojiOrThanksAck(msg string) (string, bool) {
 		hasVisible = true
 	}
 	if hasVisible && onlyEmojiOrPunct {
-		return "Siap, Kak 😊", true
+		return "Siap Kak 🙏", true
 	}
 
 	clean := strings.Trim(low, ".!?,😊🙏👍👌❤️🙌✨🥰😁😄 ")
@@ -1040,14 +1074,91 @@ func isTinyEmojiOrThanksAck(msg string) (string, bool) {
 		"ok kak ditunggu yaa", "ok kak ditunggu ya", "ok kak ditunggu",
 		"siap kak ditunggu yaa", "siap kak ditunggu ya", "siap kak ditunggu",
 		"ditunggu ya kak", "ditunggu yaa kak", "ditunggu yaa", "ditunggu ya", "ditunggu",
-		"siap kak", "siap min", "oke kak", "okey kak", "ok kak", "baik kak",
+		"siap kak", "siap kk", "siap min",
+		"oke kak", "oke kk", "okey kak", "okey kk", "ok kak", "ok kk", "ok min", "oke min",
+		"baik kak", "baik kk", "baik min",
+		"iy kk", "iya kk", "iy kak", "iya kak", "iyaa kak", "iyaa kk", "y kk", "ya kk", "ya kak",
+		"sip kk", "sip kak", "sipp kk", "sipp kak",
+		"noted kak", "noted kk", "noted",
+		"aman kak", "aman kk", "aman",
+		"iy", "iya", "iyaa",
 		"oke", "okey", "ok", "siap", "sip", "sipp", "baik",
 	} {
 		if clean == ack {
-			return "Siap, Kak 😊", true
+			return "Siap Kak 🙏", true
 		}
 	}
 	return "", false
+}
+
+func isPureEmojiOrPunct(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return false
+	}
+	hasVisible := false
+	for _, r := range trimmed {
+		if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\u200d' || r == '\ufe0f' || r == '\ufe0e' {
+			continue
+		}
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			return false
+		}
+		hasVisible = true
+	}
+	return hasVisible
+}
+
+func isPriorOutboundNonQuestionStatement(prevOut string) bool {
+	trimmed := strings.TrimSpace(prevOut)
+	if trimmed == "" || strings.Contains(trimmed, "?") {
+		return false
+	}
+	low := strings.ToLower(trimmed)
+	for _, offer := range []string{
+		"mau lanjut dp", "kirim form", "isi form", "form pemesanan",
+		"apakah ada tambahan", "ada tambahan lain", "kirimkan file", "kirim filenya",
+		"kirim file", "boleh dikirim lagi", "kabari kami ya", "silakan scan qris",
+	} {
+		if strings.Contains(low, offer) {
+			return false
+		}
+	}
+	return true
+}
+
+func isPriorOutboundClosingAck(prevOut string) bool {
+	trimmed := strings.TrimSpace(prevOut)
+	if trimmed == "" || strings.Contains(trimmed, "?") {
+		return false
+	}
+	if isPureEmojiOrPunct(trimmed) {
+		return true
+	}
+	low := strings.ToLower(trimmed)
+	for _, cue := range []string{
+		"siap kak", "siap, kak", "sama-sama", "baik kak", "oke kak", "aman kak",
+	} {
+		if strings.HasPrefix(low, cue) && len([]rune(trimmed)) <= 45 {
+			return true
+		}
+	}
+	return len([]rune(trimmed)) <= 35 && isPriorOutboundNonQuestionStatement(trimmed)
+}
+
+func resolveClosingAckReply(inbound, prevOut, defaultAck string) (reply string, shouldSend bool, intent string) {
+	if isPriorOutboundClosingAck(prevOut) {
+		if strings.TrimSpace(prevOut) == "🙏" || isPureEmojiOrPunct(prevOut) || isPureEmojiOrPunct(inbound) {
+			return "", false, "closing_chat_ended"
+		}
+		return "🙏", true, "closing_chat_emoji"
+	}
+	lowIn := strings.ToLower(inbound)
+	isThanks := strings.Contains(lowIn, "makasih") || strings.Contains(lowIn, "terima kasih") || strings.Contains(lowIn, "terimakasih") || strings.Contains(lowIn, "thanks")
+	if !isThanks && strings.Contains(strings.ToLower(prevOut), "revisi") {
+		return "Siap Kak, kami revisi ya 🙏", true, "tiny_ack_fastpath"
+	}
+	return defaultAck, true, "tiny_ack_fastpath"
 }
 
 // buildClientOrderStatusContext builds compact, live status lines attached to (brandID, custID)
