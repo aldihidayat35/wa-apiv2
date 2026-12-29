@@ -4441,87 +4441,47 @@ func (s *Server) composeStageReplyWithAI(
 }
 
 // escalateLiveAIIssueToOwner suppresses any static/fallback reply to the client on real WhatsApp,
-// records an escalated ai_runs audit row + dashboard notification, and sends an internal alert to owner_wa_number.
+// records an escalated ai_runs audit row, and routes the internal alert through triggerAIEscalation
+// so Owner WA replies (quoted or single-open fallback) are automatically polished and relayed to the client.
 func (s *Server) escalateLiveAIIssueToOwner(
 	ctx context.Context,
 	brandID, convID, agentID uuid.UUID,
 	deviceID, clientWAJID, clientName, userMsg, modelID, reason string,
 ) {
-	brandName, _ := s.loadBrandNameAndColor(ctx, brandID)
 	var agentIDPtr *uuid.UUID
 	if agentID != uuid.Nil {
 		aid := agentID
 		agentIDPtr = &aid
 	}
-	_, _ = s.pool.Exec(ctx, `
+	runID := uuid.New()
+	var runPtr *uuid.UUID
+	if _, rerr := s.pool.Exec(ctx, `
 		INSERT INTO ai_runs (id, brand_id, agent_id, conversation_id, chat_version, model_id, prompt_version, intent, status, error_message)
 		VALUES ($1,$2,$3,$4,1,$5,'ui-training-v1','escalated_owner','escalated_owner',$6)
-	`, uuid.New(), brandID, agentIDPtr, convID, modelID, reason)
+	`, runID, brandID, agentIDPtr, convID, modelID, reason); rerr == nil {
+		runPtr = &runID
+	} else {
+		slog.Warn("ai_runs audit insert failed on live AI hold", "brand_id", brandID, "conv_id", convID, "err", rerr)
+	}
 
 	clientPhone := strings.Split(strings.TrimSpace(clientWAJID), "@")[0]
-	label := strings.TrimSpace(clientName)
-	if label == "" {
-		label = clientPhone
-	} else if clientPhone != "" {
-		label = fmt.Sprintf("%s (%s)", label, clientPhone)
-	}
-	preview := strings.TrimSpace(userMsg)
-	if len([]rune(preview)) > 160 {
-		preview = string([]rune(preview)[:160]) + "…"
-	}
-	title := "AI Tahan Balasan • " + brandName
-	alertBody := fmt.Sprintf("[Perlu Balas Manual — %s]\nKlien: %s\nPesan: \"%s\"\nAlasan: %s\n\nAI menahan pesan otomatis agar klien tidak menerima balasan keliru/statis. Mohon balas manual dari Ping! Inbox.", brandName, label, preview, reason)
-
-	s.notifyOwnersEscalation(ctx, brandID, title, alertBody, convID.String())
-
-	gcfg := s.loadGlobalSettings(ctx)
-	ownerPhone := normalizeOwnerWAPhone(gcfg.OwnerWANumber)
-	if ownerPhone == "" {
-		slog.Warn("cannot send WA escalation alert: owner_wa_number not set", "brand_id", brandID, "conv_id", convID)
-		return
-	}
-	ownerJID := ownerPhone + "@s.whatsapp.net"
-	dev := strings.TrimSpace(deviceID)
-	if dev == "" {
-		if devs := s.listDeviceIDsForBrand(ctx, brandID); len(devs) > 0 {
-			dev = devs[0]
-		}
-	}
-	var gwMsgID string
-	var sendOK bool
-	if live, ok := s.liveGOWA(); ok {
-		dev = s.resolveLiveSendDevice(ctx, live, dev)
-		if code, raw, err := live.ProxyJSON(ctx, http.MethodPost, "/send/message", dev, map[string]any{
-			"phone":   ownerJID,
-			"message": alertBody,
-		}); err != nil || code < 200 || code >= 300 {
-			slog.Warn("failed to send live WA escalation alert to owner", "owner", ownerJID, "code", code, "err", err, "raw", string(raw))
-		} else {
-			var parsed struct {
-				Results struct {
-					MessageID string `json:"message_id"`
-				} `json:"results"`
-			}
-			_ = json.Unmarshal(raw, &parsed)
-			gwMsgID = parsed.Results.MessageID
-			sendOK = true
-		}
-	} else {
-		if resp, err := s.gw.SendText(ctx, gateway.SendTextRequest{To: ownerJID, Body: alertBody}); err == nil {
-			gwMsgID = resp.GatewayMessageID
-			sendOK = true
-		}
-	}
-	if sendOK {
-		s.scheduleOwnerCallReminder(ctx, ownerCallReminderInput{
-			SourceType:             "ai_hold_alert",
-			BrandID:                &brandID,
-			ConversationID:         &convID,
-			OwnerPhone:             ownerPhone,
-			DeviceID:               dev,
-			NotifyGatewayMessageID: gwMsgID,
-			Summary:                title,
-		})
+	convPtr := convID
+	_, err := s.triggerAIEscalation(ctx, escalationParams{
+		BrandID:        brandID,
+		ConversationID: &convPtr,
+		AIRunID:        runPtr,
+		DeviceID:       strings.TrimSpace(deviceID),
+		CustomerName:   strings.TrimSpace(clientName),
+		CustomerPhone:  clientPhone,
+		CustomerWAJID:  strings.TrimSpace(clientWAJID),
+		ClientMessage:  strings.TrimSpace(userMsg),
+		IdempotencyKey: fmt.Sprintf("live-hold:%s:%s", convID.String(), runID.String()),
+		ReasonCategory: "fallback_owner",
+		Summary:        fmt.Sprintf("AI menahan balasan (%s). Mohon arahan untuk membalas klien.", reason),
+		Question:       strings.TrimSpace(userMsg),
+	})
+	if err != nil {
+		slog.Warn("failed to trigger escalation from live AI hold", "brand_id", brandID, "conv_id", convID, "err", err)
 	}
 }
 
