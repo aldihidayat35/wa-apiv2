@@ -5,11 +5,13 @@ import {
   Archive,
   ArchiveRestore,
   ArrowDown,
+  ArrowLeft,
   Bot,
   Brain,
   Check,
   CheckCheck,
   ChevronDown,
+  CircleAlert,
   Clock,
   Copy,
   Download,
@@ -17,6 +19,7 @@ import {
   GraduationCap,
   Hand,
   Lock,
+  MoreVertical,
   Paperclip,
   Pin,
   PinOff,
@@ -44,6 +47,7 @@ import { FileAttachmentCard } from '../components/mint/FileAttachmentCard';
 import { PopSelect } from '../components/mint/PopSelect';
 import { OrderControlPanel } from '../components/orders/OrderControlPanel';
 import { AdminCopilotPanel } from '../components/inbox/AdminCopilotPanel';
+import { useIsMobileInbox, useMobileSwipeBack } from '../hooks/useMobileSwipeBack';
 
 interface GowaDevice {
   id: string;
@@ -453,6 +457,139 @@ export function InboxPage() {
   const [simConvs, setSimConvs] = useState<SimConvItem[]>([]);
   const [simConvId, setSimConvId] = useState(params.get('conv') || '');
   const [simMessages, setSimMessages] = useState<Array<{ id: string; direction: string; origin: string; body: string; delivery_status: string; sent_at: string }>>([]);
+
+  // --- MOBILE LAYERED NAVIGATION (0: Chat List, 1: Chat Box, 2: Manajemen Pesanan) ---
+  const isMobile = useIsMobileInbox();
+  const [mobileLayer, setMobileLayer] = useState<0 | 1 | 2>(() =>
+    params.get('jid') || params.get('conv') ? 1 : 0
+  );
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
+  const mobileMoreRef = useRef<HTMLDivElement | null>(null);
+  const mobileLayerRef = useRef<0 | 1 | 2>(mobileLayer);
+  mobileLayerRef.current = mobileLayer;
+
+  const openMobileLayer = useCallback(
+    (target: 0 | 1 | 2) => {
+      if (!isMobile) {
+        setMobileLayer(target);
+        return;
+      }
+      setMobileMoreOpen(false);
+      const curr = mobileLayerRef.current;
+      if (target > curr) {
+        try {
+          window.history.pushState({ inboxLayer: target }, '');
+        } catch {
+          // ignore history errors in sandboxed iframes
+        }
+      }
+      setMobileLayer(target);
+    },
+    [isMobile]
+  );
+
+  const stepMobileBack = useCallback(() => {
+    setMobileMoreOpen(false);
+    const curr = mobileLayerRef.current;
+    if (curr === 0) return;
+    const histLayer = (window.history.state as { inboxLayer?: number } | null)?.inboxLayer;
+    if (typeof histLayer === 'number' && histLayer === curr) {
+      window.history.back();
+      return;
+    }
+    setMobileLayer((curr - 1) as 0 | 1 | 2);
+  }, []);
+
+  useEffect(() => {
+    if (!isMobile) {
+      setMobileMoreOpen(false);
+      return;
+    }
+    const onPopState = (e: PopStateEvent) => {
+      const next = (e.state as { inboxLayer?: number } | null)?.inboxLayer;
+      if (typeof next === 'number' && next >= 0 && next <= 2) {
+        setMobileLayer(next as 0 | 1 | 2);
+      } else if (mobileLayerRef.current > 0) {
+        setMobileLayer(0);
+      }
+      setMobileMoreOpen(false);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [isMobile]);
+
+  useEffect(() => {
+    if (!mobileMoreOpen) return;
+    const onOutside = (e: MouseEvent) => {
+      if (mobileMoreRef.current && !mobileMoreRef.current.contains(e.target as Node)) {
+        setMobileMoreOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onOutside);
+    return () => document.removeEventListener('mousedown', onOutside);
+  }, [mobileMoreOpen]);
+
+  const chatSwipe = useMobileSwipeBack({
+    enabled: isMobile && mobileLayer === 1,
+    onBack: stepMobileBack,
+  });
+  const orderSwipe = useMobileSwipeBack({
+    enabled: isMobile && mobileLayer === 2,
+    onBack: stepMobileBack,
+  });
+
+  const mobileActiveOrderCount = useMemo(
+    () => activeOrders.filter((o) => o.status !== 'closed' && o.status !== 'cancelled').length,
+    [activeOrders]
+  );
+  const mobileHasRevisionBadge = useMemo(
+    () => activeRevisions.some((r) => r.status === 'approved' || r.status === 'pending'),
+    [activeRevisions]
+  );
+  const mobileViewportW = typeof window !== 'undefined' ? window.innerWidth || 390 : 390;
+  const panel1MobileStyle = isMobile
+    ? {
+        transform:
+          mobileLayer === 0
+            ? 'translate3d(0, 0, 0)'
+            : mobileLayer === 1 && chatSwipe.isDragging
+              ? `translate3d(${-Math.max(0, 1 - chatSwipe.dragX / mobileViewportW) * 18}%, 0, 0)`
+              : 'translate3d(-18%, 0, 0)',
+        transition: chatSwipe.isDragging ? 'none' : 'transform 280ms cubic-bezier(0.32, 0.72, 0, 1)',
+        willChange: 'transform',
+      }
+    : undefined;
+  const panel2MobileStyle = isMobile
+    ? {
+        transform:
+          mobileLayer === 0
+            ? 'translate3d(100%, 0, 0)'
+            : mobileLayer === 1
+              ? chatSwipe.isDragging
+                ? `translate3d(${chatSwipe.dragX}px, 0, 0)`
+                : 'translate3d(0, 0, 0)'
+              : orderSwipe.isDragging
+                ? `translate3d(${-Math.max(0, 1 - orderSwipe.dragX / mobileViewportW) * 18}%, 0, 0)`
+                : 'translate3d(-18%, 0, 0)',
+        transition:
+          chatSwipe.isDragging || orderSwipe.isDragging
+            ? 'none'
+            : 'transform 280ms cubic-bezier(0.32, 0.72, 0, 1)',
+        willChange: 'transform',
+      }
+    : undefined;
+  const panel3MobileStyle = isMobile
+    ? {
+        transform:
+          mobileLayer === 2
+            ? orderSwipe.isDragging
+              ? `translate3d(${orderSwipe.dragX}px, 0, 0)`
+              : 'translate3d(0, 0, 0)'
+            : 'translate3d(100%, 0, 0)',
+        transition: orderSwipe.isDragging ? 'none' : 'transform 280ms cubic-bezier(0.32, 0.72, 0, 1)',
+        willChange: 'transform',
+      }
+    : undefined;
 
   useEffect(() => {
     const bq = activeBrandId !== 'all' ? `?brand_id=${encodeURIComponent(activeBrandId)}` : '';
@@ -1236,9 +1373,9 @@ export function InboxPage() {
   };
 
   return (
-    <div className="mx-auto flex w-full max-w-[1460px] flex-col gap-2.5 lg:h-full lg:min-h-0 lg:overflow-hidden">
+    <div className="mx-auto flex h-full min-h-0 w-full max-w-[1460px] flex-col gap-2 overflow-hidden">
       {/* Source & Device Top Bar */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 sm:gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <span className="inline-flex h-9 items-center gap-1.5 rounded-[12px] border-2 border-ink bg-mint px-3.5 text-xs font-black shadow-pop-sm">
             {sourceMode === 'live' ? `WhatsApp Live · ${liveTotal}` : 'Mode Simulasi'}
@@ -1287,6 +1424,7 @@ export function InboxPage() {
                           setActiveJID('');
                           setActiveArchived(false);
                           setSessionDropdownOpen(false);
+                          if (isMobile) setMobileLayer(0);
                         }}
                         className={cn(
                           'flex w-full items-center justify-between gap-2.5 rounded-[10px] border-2 px-2.5 py-2 text-left transition-colors',
@@ -1366,10 +1504,13 @@ export function InboxPage() {
         )}
       </div>
 
-      {/* 3-Panel Mint Pop Inbox */}
-      <div className="grid min-h-0 flex-1 grid-cols-1 gap-3.5 lg:grid-cols-12">
-        {/* Panel 1: Chat List */}
-        <section className="pop-card flex h-[72vh] min-h-0 flex-col overflow-hidden lg:col-span-3 lg:h-full">
+      {/* 3-Panel Mint Pop Inbox (Desktop: 3 columns, Mobile: 3-layer slide-over stack) */}
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden lg:grid lg:grid-cols-12 lg:gap-3.5">
+        {/* Panel 1: Chat List (Layer 0) */}
+        <section
+          style={panel1MobileStyle}
+          className="pop-card flex min-h-0 flex-1 flex-col overflow-hidden lg:col-span-3 lg:h-full"
+        >
           <div className="border-b-2 border-ink bg-paper p-3">
             <h1 className="text-lg font-black">{sourceMode === 'live' ? 'Chat WhatsApp' : 'Inbox Simulasi'}</h1>
             {sourceMode === 'live' && (
@@ -1412,6 +1553,7 @@ export function InboxPage() {
                       setActiveArchived(Boolean(c.archived));
                       setReplyTo(null);
                       setEditTarget(null);
+                      if (isMobile) openMobileLayer(1);
                     }}
                     className={cn(
                       'flex w-full items-center gap-2.5 rounded-[12px] p-2.5 text-left transition-colors',
@@ -1468,7 +1610,10 @@ export function InboxPage() {
                 <button
                   key={c.id}
                   type="button"
-                  onClick={() => setSimConvId(c.id)}
+                  onClick={() => {
+                    setSimConvId(c.id);
+                    if (isMobile) openMobileLayer(1);
+                  }}
                   className={cn(
                     'flex w-full items-center gap-2.5 rounded-[12px] p-2.5 text-left',
                     simConvId === c.id ? 'border-2 border-ink bg-mint-soft' : 'border-2 border-transparent hover:bg-paper-muted'
@@ -1490,9 +1635,173 @@ export function InboxPage() {
           </div>
         </section>
 
-        {/* Panel 2: Thread */}
-        <section className="pop-card flex h-[72vh] min-h-0 flex-col overflow-hidden lg:col-span-5 lg:h-full">
-          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b-2 border-ink bg-paper-muted px-4 py-2.5">
+        {/* Mobile Layer 1 Backdrop */}
+        {isMobile && mobileLayer >= 1 && (
+          <div
+            aria-hidden="true"
+            onClick={() => {
+              if (mobileLayer === 1) stepMobileBack();
+            }}
+            style={{
+              opacity:
+                mobileLayer === 1 && chatSwipe.isDragging
+                  ? Math.max(0, 1 - chatSwipe.dragX / mobileViewportW)
+                  : 1,
+              transition: chatSwipe.isDragging ? 'none' : 'opacity 280ms ease',
+            }}
+            className="fixed inset-0 z-[54] bg-ink/35 lg:hidden"
+          />
+        )}
+
+        {/* Panel 2: Thread (Layer 1 full-screen slide-over on mobile) */}
+        <section
+          style={panel2MobileStyle}
+          {...(isMobile && mobileLayer === 1 ? chatSwipe.handlers : {})}
+          className={cn(
+            'fixed inset-0 z-[55] flex h-[100dvh] min-h-0 flex-col overflow-hidden bg-paper shadow-[-8px_0_24px_rgba(20,20,20,0.2)]',
+            'lg:static lg:inset-auto lg:z-auto lg:col-span-5 lg:h-full lg:rounded-[16px] lg:border-2 lg:border-ink lg:shadow-pop',
+            isMobile && mobileLayer === 0 && 'pointer-events-none'
+          )}
+        >
+          {/* Mobile Header: 1 clean row (← Name | AI Mode | (!) Orders | ⋮ Menu) */}
+          <div className="relative z-30 flex shrink-0 items-center justify-between gap-1.5 border-b-2 border-ink bg-paper-muted px-2.5 py-2 lg:hidden">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <button
+                type="button"
+                onClick={stepMobileBack}
+                aria-label="Kembali ke daftar chat"
+                className="pop-btn flex h-9 w-9 shrink-0 items-center justify-center bg-paper"
+              >
+                <ArrowLeft className="h-4 w-4" strokeWidth={2.6} />
+              </button>
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-sm font-black leading-tight text-ink">
+                  {sourceMode === 'live' ? (activeChatName || 'Pilih chat') : 'Thread Simulasi'}
+                </div>
+                <div className="truncate text-[10px] font-bold leading-tight text-ink/60">
+                  {sourceMode === 'live' ? activeJID.split('@')[0] : 'Mode simulasi'}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              {((sourceMode === 'live' && activeJID && !activeIsGroup) || (sourceMode === 'sim' && simConvId)) && (
+                <PopSelect
+                  ariaLabel="Mode AI percakapan"
+                  value={activeAIMode}
+                  onChange={(v) => void handleSetAIMode(v as 'manual' | 'copilot' | 'auto')}
+                  size="sm"
+                  align="right"
+                  className="w-[84px]"
+                  buttonClassName="h-9 rounded-[8px] px-2 text-[11px]"
+                  options={[
+                    { value: 'manual', label: 'Manual' },
+                    { value: 'copilot', label: 'Copilot' },
+                    { value: 'auto', label: 'Auto' },
+                  ]}
+                />
+              )}
+
+              {((sourceMode === 'live' && activeJID && !activeIsGroup) || (sourceMode === 'sim' && simConvId)) && (
+                <button
+                  type="button"
+                  onClick={() => openMobileLayer(2)}
+                  aria-label="Buka Manajemen Pesanan & Asisten AI"
+                  title="Manajemen Pesanan & Asisten AI"
+                  className="pop-btn relative flex h-9 w-9 shrink-0 items-center justify-center bg-lemon text-ink"
+                >
+                  <CircleAlert className="h-4 w-4" strokeWidth={2.6} />
+                  {mobileHasRevisionBadge ? (
+                    <span className="absolute -right-1 -top-1 h-3 w-3 rounded-full border border-ink bg-purple-600" />
+                  ) : mobileActiveOrderCount > 0 ? (
+                    <span className="absolute -right-1 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full border border-ink bg-mint px-1 text-[9px] font-black leading-none text-ink">
+                      {mobileActiveOrderCount}
+                    </span>
+                  ) : null}
+                </button>
+              )}
+
+              <div ref={mobileMoreRef} className="relative">
+                <button
+                  type="button"
+                  aria-label="Menu lainnya"
+                  aria-expanded={mobileMoreOpen}
+                  onClick={() => setMobileMoreOpen((v) => !v)}
+                  className="pop-btn flex h-9 w-9 shrink-0 items-center justify-center bg-paper text-ink"
+                >
+                  <MoreVertical className="h-4 w-4" strokeWidth={2.6} />
+                </button>
+                {mobileMoreOpen && (
+                  <div className="pop-card absolute right-0 top-11 z-50 w-52 space-y-1 p-1.5 shadow-pop">
+                    {sourceMode === 'live' && activeJID && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => { setMobileMoreOpen(false); void handleTogglePin(); }}
+                          className="flex w-full items-center gap-2 rounded-[8px] px-2.5 py-2 text-left text-xs font-black hover:bg-paper-muted"
+                        >
+                          {activePinned ? <PinOff className="h-4 w-4" /> : <Pin className="h-4 w-4" />}
+                          {activePinned ? 'Lepas Sematan' : 'Sematkan Chat'}
+                        </button>
+                        {!activeIsGroup && (
+                          <button
+                            type="button"
+                            disabled={resettingMemory}
+                            onClick={() => { setMobileMoreOpen(false); void handleMemoryResetAction('reset'); }}
+                            className="flex w-full items-center gap-2 rounded-[8px] px-2.5 py-2 text-left text-xs font-black hover:bg-lemon-soft disabled:opacity-50"
+                          >
+                            <Brain className="h-4 w-4" />
+                            Reset Memori AI
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => { setMobileMoreOpen(false); void handleToggleArchive(); }}
+                          className="flex w-full items-center gap-2 rounded-[8px] px-2.5 py-2 text-left text-xs font-black hover:bg-paper-muted"
+                        >
+                          {activeArchived ? <ArchiveRestore className="h-4 w-4" /> : <Archive className="h-4 w-4" />}
+                          {activeArchived ? 'Buka Arsip' : 'Arsipkan Chat'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => { setMobileMoreOpen(false); void handleToggleMute(); }}
+                          className="flex w-full items-center gap-2 rounded-[8px] px-2.5 py-2 text-left text-xs font-black hover:bg-paper-muted"
+                        >
+                          {activeMuted ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
+                          {activeMuted ? 'Bunyikan Chat' : 'Bisukan Chat'}
+                        </button>
+                      </>
+                    )}
+                    {!(sourceMode === 'live' && activeIsGroup) && (
+                      <>
+                        {activeAIMode !== 'manual' && (
+                          <button
+                            type="button"
+                            onClick={() => { setMobileMoreOpen(false); void handleSetAIMode('manual'); }}
+                            className="flex w-full items-center gap-2 rounded-[8px] bg-lemon-soft px-2.5 py-2 text-left text-xs font-black hover:bg-lemon"
+                          >
+                            <Hand className="h-4 w-4" />
+                            Ambil Alih Chat
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => { setMobileMoreOpen(false); void handleCreateAIDraft(); }}
+                          className="flex w-full items-center gap-2 rounded-[8px] bg-lilac/60 px-2.5 py-2 text-left text-xs font-black hover:bg-lilac"
+                        >
+                          <Sparkles className="h-4 w-4" />
+                          Buat Draf AI
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Desktop Header: unchanged */}
+          <div className="hidden shrink-0 flex-wrap items-center justify-between gap-2 border-b-2 border-ink bg-paper-muted px-4 py-2.5 lg:flex">
             <div className="min-w-0">
               <div className="truncate text-sm font-black">{sourceMode === 'live' ? (activeChatName || 'Pilih chat') : 'Thread Simulasi'}</div>
               <div className="truncate text-[11px] font-bold text-ink/65">{sourceMode === 'live' ? activeJID : 'Mode simulasi PostgreSQL'}</div>
@@ -1917,7 +2226,7 @@ export function InboxPage() {
           </div>
 
           {/* Composer */}
-          <div className="border-t-2 border-ink bg-paper-muted p-3">
+          <div className="shrink-0 border-t-2 border-ink bg-paper-muted p-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom))] lg:p-3 lg:pb-3">
             {(replyTo || editTarget) && (
               <div className="mb-2 flex items-center justify-between rounded-[8px] border border-ink bg-lemon-soft px-2.5 py-1 text-[11px] font-bold">
                 <span className="truncate">{editTarget ? 'Mengedit pesan: ' : 'Membalas: '}{editTarget?.content || replyTo?.content}</span>
@@ -2071,11 +2380,49 @@ export function InboxPage() {
           </div>
         </section>
 
-        {/* Panel 3: Manajemen Pesanan (Atas) + Asisten AI Admin (Bawah) */}
-        <section className="pop-card flex h-[78vh] min-h-0 flex-col overflow-hidden p-0 lg:col-span-4 lg:h-full">
+        {/* Mobile Layer 2 Backdrop */}
+        {isMobile && mobileLayer === 2 && (
+          <div
+            aria-hidden="true"
+            onClick={stepMobileBack}
+            style={{
+              opacity: orderSwipe.isDragging
+                ? Math.max(0, 1 - orderSwipe.dragX / mobileViewportW)
+                : 1,
+              transition: orderSwipe.isDragging ? 'none' : 'opacity 280ms ease',
+            }}
+            className="fixed inset-0 z-[64] bg-ink/35 lg:hidden"
+          />
+        )}
+
+        {/* Panel 3: Manajemen Pesanan (Atas) + Asisten AI Admin (Bawah) — Layer 2 slide-over on mobile */}
+        <section
+          style={panel3MobileStyle}
+          {...(isMobile && mobileLayer === 2 ? orderSwipe.handlers : {})}
+          className={cn(
+            'fixed inset-0 z-[65] flex h-[100dvh] min-h-0 flex-col overflow-hidden bg-paper p-0 shadow-[-8px_0_24px_rgba(20,20,20,0.22)]',
+            'lg:static lg:inset-auto lg:z-auto lg:col-span-4 lg:h-full lg:rounded-[16px] lg:border-2 lg:border-ink lg:shadow-pop',
+            isMobile && mobileLayer < 2 && 'pointer-events-none'
+          )}
+        >
           <div className="no-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto p-3.5">
           <div className="flex items-center justify-between gap-2">
-            <h2 className="text-base font-black">Manajemen Pesanan</h2>
+            <div className="flex min-w-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={stepMobileBack}
+                aria-label="Kembali ke chat"
+                className="pop-btn flex h-8 w-8 shrink-0 items-center justify-center bg-paper lg:hidden"
+              >
+                <ArrowLeft className="h-4 w-4" strokeWidth={2.6} />
+              </button>
+              <div className="min-w-0">
+                <h2 className="truncate text-base font-black leading-tight">Manajemen Pesanan</h2>
+                {sourceMode === 'live' && activeChatName && (
+                  <div className="truncate text-[10px] font-bold text-ink/60 lg:hidden">{activeChatName}</div>
+                )}
+              </div>
+            </div>
             {((sourceMode === 'live' && activeJID && !activeIsGroup) || (sourceMode === 'sim' && simConvId)) && (
               <button type="button" onClick={() => setOrderFormOpen((v) => !v)} className="pop-btn inline-flex items-center gap-1 bg-lemon px-2.5 py-1 text-[11px]">
                 {orderFormOpen ? <X className="h-3 w-3" /> : <Plus className="h-3 w-3" />}
@@ -2569,7 +2916,7 @@ export function InboxPage() {
       {/* Modal: Send Dynamic GoPay QRIS */}
       {qrisOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-ink/55 p-4"
+          className="fixed inset-0 z-[75] flex items-center justify-center bg-ink/55 p-4"
           role="dialog"
           aria-modal="true"
           onClick={(e) => {
@@ -2730,7 +3077,7 @@ export function InboxPage() {
       )}
 
       {correctModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink/55 p-4" role="dialog" aria-modal="true" aria-label="Koreksi Balasan AI">
+        <div className="fixed inset-0 z-[75] flex items-center justify-center bg-ink/55 p-4" role="dialog" aria-modal="true" aria-label="Koreksi Balasan AI">
           <form onSubmit={handleSaveCorrection} className="pop-card w-full max-w-lg space-y-3 p-5">
             <div className="flex items-start justify-between gap-2">
               <div>

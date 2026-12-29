@@ -326,7 +326,10 @@ export function AdminCopilotPanel({
       {dockMode !== 'collapsed' && (
         <>
           {/* Quick Prompts */}
-          <div className="no-scrollbar flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-ink/15 bg-paper px-3 py-1.5">
+          <div
+            data-no-swipe="true"
+            className="no-scrollbar flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-ink/15 bg-paper px-3 py-1.5"
+          >
             {QUICK_PROMPTS.map((qp) => (
               <button
                 key={qp.label}
@@ -707,7 +710,7 @@ export function AdminCopilotPanel({
           </div>
 
           {/* Composer */}
-          <div className="flex shrink-0 items-end gap-1.5 border-t border-ink/20 bg-paper p-2">
+          <div className="flex shrink-0 items-end gap-1.5 border-t border-ink/20 bg-paper p-2 pb-[calc(0.5rem+env(safe-area-inset-bottom))]">
             <textarea
               ref={textareaRef}
               rows={1}

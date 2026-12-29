@@ -324,7 +324,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   );
 
   return (
-    <div className={cn('flex flex-col bg-paper text-ink', isInbox ? 'min-h-screen lg:h-screen lg:overflow-hidden' : 'min-h-screen')}>
+    <div className={cn('flex flex-col bg-paper text-ink', isInbox ? 'h-[100dvh] overflow-hidden' : 'min-h-screen')}>
       {/* Header (fixed top, mint) */}
       <header className="fixed left-0 right-0 top-0 z-40 flex h-[72px] items-center justify-between border-b-2 border-ink bg-mint px-3 sm:px-5 lg:h-[82px]">
         <div className="flex min-w-0 items-center gap-2.5 sm:gap-3.5">
@@ -537,7 +537,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         className={cn(
           'flex min-h-0 flex-1 pt-[72px] transition-[padding] duration-200 lg:pt-[82px]',
           isCollapsed ? 'lg:pl-[76px]' : 'lg:pl-[246px]',
-          isInbox && 'lg:overflow-hidden'
+          isInbox && 'overflow-hidden'
         )}
       >
         {/* Desktop fixed sidebar */}
@@ -586,7 +586,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <main
           className={cn(
             'min-w-0 flex-1',
-            isInbox ? 'px-3 py-3 sm:px-5 lg:flex lg:h-full lg:flex-col lg:overflow-hidden' : 'px-4 py-4 sm:px-6 sm:py-5'
+            isInbox ? 'flex h-full min-h-0 flex-col overflow-hidden px-2.5 py-2 sm:px-5 lg:py-3' : 'px-4 py-4 sm:px-6 sm:py-5'
           )}
         >
           {user && user.role !== 'owner' && !loadingBrands && !hasBrandAccess ? (
