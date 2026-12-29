@@ -157,6 +157,7 @@ func (s *Server) summarizeOrderBriefFromHistory(ctx context.Context, orderID uui
 			"Abaikan layanan atau permintaan yang dibatalkan klien. Jangan menyapa klien. " +
 			"Balas STRICTLY JSON: {\"intent\": \"order_notes_summary\", \"draft_reply\": string}."
 		provider := ai.NewSumoPodProvider(eff.BaseURL, eff.APIKey, eff.Model)
+		sumStart := time.Now()
 		out, llmErr := provider.GenerateDraft(ctx, ai.Request{
 			CustomerName:    custName,
 			OmitProfileName: true,
@@ -169,9 +170,47 @@ func (s *Server) summarizeOrderBriefFromHistory(ctx context.Context, orderID uui
 			ReasoningEffort: eff.ReasoningEffort,
 			StageContext:    stageMeta,
 		})
-		if llmErr == nil && strings.TrimSpace(out.DraftReply) != "" {
-			summary = out.DraftReply
+		sumLat := int(time.Since(sumStart).Milliseconds())
+		var convPtr *uuid.UUID
+		if convID != uuid.Nil {
+			cp := convID
+			convPtr = &cp
+		}
+		ordPtr := orderID
+		if llmErr == nil {
+			s.recordAIUsage(ctx, aiUsageRecord{
+				BrandID:        brandID,
+				ConversationID: convPtr,
+				OrderID:        &ordPtr,
+				ModelID:        out.ModelID,
+				PromptVersion:  "order-notes-v1",
+				UsagePurpose:   "order_summary",
+				UsageDetail:    "Rangkum catatan formal order · " + orderCode,
+				Intent:         "order_notes_summary",
+				DraftReply:     out.DraftReply,
+				TokensIn:       out.TokensIn,
+				TokensOut:      out.TokensOut,
+				CostIDR:        out.CostIDR,
+				LatencyMS:      sumLat,
+				Status:         "sent",
+			})
+			if strings.TrimSpace(out.DraftReply) != "" {
+				summary = out.DraftReply
+			}
 		} else {
+			s.recordAIUsage(ctx, aiUsageRecord{
+				BrandID:        brandID,
+				ConversationID: convPtr,
+				OrderID:        &ordPtr,
+				ModelID:        eff.Model,
+				PromptVersion:  "order-notes-v1",
+				UsagePurpose:   "order_summary",
+				UsageDetail:    "Gagal rangkum catatan order · " + orderCode,
+				Intent:         "order_notes_summary",
+				LatencyMS:      sumLat,
+				Status:         "failed",
+				ErrorMessage:   llmErr.Error(),
+			})
 			slog.Warn("order notes LLM summary fallback", "order_id", orderID, "err", llmErr)
 		}
 	}

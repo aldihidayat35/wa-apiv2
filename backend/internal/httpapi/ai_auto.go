@@ -776,6 +776,7 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 			"pages_sent_to_model": fileAnalysis.TotalPagesSent,
 		}
 	}
+	aiStart := time.Now()
 	out, aiErr := provider.GenerateDraft(ctx, ai.Request{
 		BrandName:           brandDisplayName,
 		CustomerName:        custName,
@@ -809,15 +810,16 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 		agentIDPtr = &aid
 	}
 	runID := uuid.New()
+	aiLatMS := int(time.Since(aiStart).Milliseconds())
 	if aiErr != nil {
 		if ctx.Err() == context.Canceled || isSuperseded() {
 			return context.Canceled
 		}
 		slog.Warn("inbound auto AI failed", "conv_id", convID, "wa_jid", waJID, "agent", agent.Name, "err", aiErr)
 		_, _ = s.pool.Exec(ctx, `
-			INSERT INTO ai_runs (id, brand_id, agent_id, conversation_id, chat_version, model_id, intent, status, error_message)
-			VALUES ($1,$2,$3,$4,$5,$6,'fallback_owner','failed',$7)
-		`, runID, convBrandID, agentIDPtr, convID, chatVersion, model, aiErr.Error())
+			INSERT INTO ai_runs (id, brand_id, agent_id, conversation_id, chat_version, model_id, intent, status, error_message, usage_purpose, usage_detail, latency_ms)
+			VALUES ($1,$2,$3,$4,$5,$6,'fallback_owner','failed',$7,$8,$9,$10)
+		`, runID, convBrandID, agentIDPtr, convID, chatVersion, model, aiErr.Error(), "chat_auto_reply", "Gagal balas chat · "+custName, aiLatMS)
 		return aiErr
 	}
 
@@ -839,11 +841,16 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 		s.applyAutoMemories(ctx, agent.ID, waJID, custName, out.MemoryUpdates)
 	}
 
+	usagePurpose := "chat_auto_reply"
+	if aiMode == "copilot" {
+		usagePurpose = "chat_copilot_draft"
+	}
+	usageDetail := trimRunesMax(fmt.Sprintf("Balas chat · %s (%s)", custName, out.Intent), 300)
 	structBytes, _ := json.Marshal(out)
 	_, err = s.pool.Exec(ctx, `
-		INSERT INTO ai_runs (id, brand_id, agent_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, tokens_in, tokens_out, cost_idr, status)
-		VALUES ($1,$2,$3,$4,$5,$6,'v2',$7,$8,$9,$10,$11,$12,'drafted')
-	`, runID, convBrandID, agentIDPtr, convID, chatVersion, out.ModelID, out.Intent, out.DraftReply, structBytes, out.TokensIn, out.TokensOut, out.CostIDR)
+		INSERT INTO ai_runs (id, brand_id, agent_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, tokens_in, tokens_out, cost_idr, status, usage_purpose, usage_detail, latency_ms)
+		VALUES ($1,$2,$3,$4,$5,$6,'v2',$7,$8,$9,$10,$11,$12,'drafted',$13,$14,$15)
+	`, runID, convBrandID, agentIDPtr, convID, chatVersion, out.ModelID, out.Intent, out.DraftReply, structBytes, out.TokensIn, out.TokensOut, out.CostIDR, usagePurpose, usageDetail, aiLatMS)
 	if err != nil {
 		return err
 	}

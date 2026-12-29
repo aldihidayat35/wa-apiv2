@@ -21,6 +21,7 @@ import { CustomersPage } from './pages/CustomersPage';
 import { WorkersPage } from './pages/WorkersPage';
 import { FinancePage } from './pages/FinancePage';
 import { AutomationPage } from './pages/AutomationPage';
+import { AIUsagePage } from './pages/AIUsagePage';
 import { AITrainingPage } from './pages/AITrainingPage';
 import { AILabPage } from './pages/AILabPage';
 import { TemplatesPage } from './pages/TemplatesPage';
@@ -83,6 +84,7 @@ export function App() {
               <Route path="/ai-training" element={<Protected roles={['owner']}><AITrainingPage /></Protected>} />
               <Route path="/ai-lab" element={<Protected roles={['owner']}><AILabPage /></Protected>} />
               <Route path="/automation" element={<Protected roles={['owner']}><AutomationPage /></Protected>} />
+              <Route path="/ai-usage" element={<Protected roles={['owner']}><AIUsagePage /></Protected>} />
               <Route path="/templates" element={<Protected roles={['owner']}><TemplatesPage /></Protected>} />
               <Route path="/reports" element={<Protected roles={['owner']}><ReportsPage /></Protected>} />
               <Route path="/brands" element={<Protected roles={['owner']}><BrandsPage /></Protected>} />

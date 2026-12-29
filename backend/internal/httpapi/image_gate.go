@@ -245,10 +245,42 @@ func (s *Server) applySmartImageGateAndVision(
 		if capText == "" {
 			capText = strings.TrimSpace(combinedInbound)
 		}
+		vStart := time.Now()
 		analysis := s.analyzePaymentProofWithActiveModel(ctx, raw, target.MimeType, expectedAmt, capText)
+		vLat := int(time.Since(vStart).Milliseconds())
 		summaryLine := "Bukti pembayaran diterima"
 		if analysis.Analyzed {
 			summaryLine = fmt.Sprintf("Bukti pembayaran terdeteksi (status: %s, nominal: %s, kanal: %s)", analysis.Status, formatRupiahID(analysis.Amount), analysis.Channel)
+		}
+		vStatus := "sent"
+		vErr := ""
+		if !analysis.Analyzed {
+			vStatus = "failed"
+			vErr = analysis.FallbackNote
+		}
+		cidPtr := convID
+		s.recordAIUsage(ctx, aiUsageRecord{
+			BrandID:        brandID,
+			ConversationID: &cidPtr,
+			ModelID:        analysis.ModelID,
+			PromptVersion:  "vision-proof-v1",
+			UsagePurpose:   "vision_payment_proof",
+			UsageDetail:    fmt.Sprintf("Baca bukti pembayaran · %s (status: %s, nominal: %s)", target.Filename, analysis.Status, formatRupiahID(analysis.Amount)),
+			Intent:         "vision_payment_proof",
+			DraftReply:     summaryLine,
+			TokensIn:       analysis.TokensIn,
+			TokensOut:      analysis.TokensOut,
+			CostIDR:        analysis.CostIDR,
+			LatencyMS:      vLat,
+			Status:         vStatus,
+			ErrorMessage:   vErr,
+		})
+		if s.pool != nil && (analysis.TokensIn > 0 || analysis.TokensOut > 0) {
+			_, _ = s.pool.Exec(ctx, `
+				UPDATE attachment_extraction_metrics
+				SET ai_calls = ai_calls + 1, tokens_in = tokens_in + $2, tokens_out = tokens_out + $3
+				WHERE attachment_id = $1
+			`, target.ID, analysis.TokensIn, analysis.TokensOut)
 		}
 		target.InferredRole = "payment_proof"
 		target.RoleReason = "bukti pembayaran terdeteksi"
@@ -322,7 +354,37 @@ func (s *Server) applySmartImageGateAndVision(
 			slog.Warn("image_gate.vision_download_failed", "attachment_id", a.ID, "err", err)
 			continue
 		}
+		vStart := time.Now()
 		vres := s.analyzeGeneralImageWithActiveModel(ctx, raw, a.MimeType, a.Caption, combinedInbound)
+		vLat := int(time.Since(vStart).Milliseconds())
+		vStatus := "sent"
+		if !vres.Analyzed {
+			vStatus = "failed"
+		}
+		cidPtr := convID
+		s.recordAIUsage(ctx, aiUsageRecord{
+			BrandID:        brandID,
+			ConversationID: &cidPtr,
+			ModelID:        vres.ModelID,
+			PromptVersion:  "vision-image-v1",
+			UsagePurpose:   "vision_general_image",
+			UsageDetail:    fmt.Sprintf("Baca gambar · %s (kategori: %s)", a.Filename, vres.Category),
+			Intent:         "vision_general_image",
+			DraftReply:     vres.Summary,
+			TokensIn:       vres.TokensIn,
+			TokensOut:      vres.TokensOut,
+			CostIDR:        vres.CostIDR,
+			LatencyMS:      vLat,
+			Status:         vStatus,
+			ErrorMessage:   vres.Error,
+		})
+		if s.pool != nil && (vres.TokensIn > 0 || vres.TokensOut > 0) {
+			_, _ = s.pool.Exec(ctx, `
+				UPDATE attachment_extraction_metrics
+				SET ai_calls = ai_calls + 1, tokens_in = tokens_in + $2, tokens_out = tokens_out + $3
+				WHERE attachment_id = $1
+			`, a.ID, vres.TokensIn, vres.TokensOut)
+		}
 		if !vres.Analyzed {
 			a.ProcessingError = "Gambar diterima, analisis otomatis belum tersedia pada model aktif."
 			if s.pool != nil {

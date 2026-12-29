@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowRight,
+  BarChart3,
   CalendarClock,
   CheckCircle2,
   Copy,
@@ -304,9 +305,14 @@ export function AutomationPage() {
       <form onSubmit={saveSumoPod} className="pop-card space-y-3 p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="flex items-center gap-2 text-lg font-black"><Settings2 className="h-5 w-5" /> Konfigurasi Penyedia AI (SumoPod)</h2>
-          <span className={cn('rounded-full border border-ink px-2.5 py-0.5 text-[10px] font-black', settings.ai_api_key_set ? 'bg-success-bg text-success' : 'bg-lemon-soft')}>
-            {settings.ai_api_key_set ? `API Key Tersimpan (${settings.ai_api_key_masked})` : 'API Key Belum Diisi (Simulator)'}
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <Link to="/ai-usage" className="pop-btn inline-flex items-center gap-1.5 bg-lilac px-3 py-1.5 text-xs">
+              <BarChart3 className="h-3.5 w-3.5" /> Laporan Usage AI
+            </Link>
+            <span className={cn('rounded-full border border-ink px-2.5 py-0.5 text-[10px] font-black', settings.ai_api_key_set ? 'bg-success-bg text-success' : 'bg-lemon-soft')}>
+              {settings.ai_api_key_set ? `API Key Tersimpan (${settings.ai_api_key_masked})` : 'API Key Belum Diisi (Simulator)'}
+            </span>
+          </div>
         </div>
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
           <label className="block text-[11px] font-black uppercase">

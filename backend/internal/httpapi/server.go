@@ -190,6 +190,8 @@ func (s *Server) buildRouter() chi.Router {
 				ow.Post("/ai-runs/{id}/approve", s.handleApproveAIDraft)
 				ow.Post("/ai-runs/{id}/cancel", s.handleCancelAIDraft)
 				ow.Get("/ai-runs", s.handleListAIRuns)
+				ow.Get("/ai/usage", s.handleGetAIUsageReport)
+				ow.Get("/ai/usage/export", s.handleExportAIUsageCSV)
 				ow.Get("/ai/settings", s.handleGetAISettings)
 				ow.Put("/ai/settings", s.handleUpdateAISettings)
 				ow.Post("/ai/test-connection", s.handleTestAIConnection)

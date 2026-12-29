@@ -495,7 +495,22 @@ func (s *Server) extractSimulatorAttachments(
 
 		if isPayMode {
 			target := imgFiles[len(imgFiles)-1]
+			vStart := time.Now()
 			analysis := s.analyzePaymentProofWithActiveModel(ctx, target.Data, target.MimeType, expectedAmt, messageText)
+			s.recordAIUsage(ctx, aiUsageRecord{
+				BrandID:       defaultBrandID,
+				ModelID:       analysis.ModelID,
+				PromptVersion: "sim-vision-proof-v1",
+				UsagePurpose:  "ai_lab_simulator",
+				UsageDetail:   "Simulator Vision · bukti bayar (" + target.Filename + ")",
+				Intent:        "vision_payment_proof",
+				TokensIn:      analysis.TokensIn,
+				TokensOut:     analysis.TokensOut,
+				CostIDR:       analysis.CostIDR,
+				LatencyMS:     int(time.Since(vStart).Milliseconds()),
+				Status:        map[bool]string{true: "sent", false: "failed"}[analysis.Analyzed],
+				ErrorMessage:  analysis.FallbackNote,
+			})
 			report.VisionCallsUsed = 1
 			if analysis.Analyzed {
 				report.Action = "payment_proof_analyzed"
@@ -588,7 +603,22 @@ func (s *Server) extractSimulatorAttachments(
 		} else {
 			readOK := 0
 			for _, im := range imgFiles {
+				vStart := time.Now()
 				vres := s.analyzeGeneralImageWithActiveModel(ctx, im.Data, im.MimeType, messageText, messageText)
+				s.recordAIUsage(ctx, aiUsageRecord{
+					BrandID:       defaultBrandID,
+					ModelID:       vres.ModelID,
+					PromptVersion: "sim-vision-image-v1",
+					UsagePurpose:  "ai_lab_simulator",
+					UsageDetail:   "Simulator Vision · gambar (" + im.Filename + ")",
+					Intent:        "vision_general_image",
+					TokensIn:      vres.TokensIn,
+					TokensOut:     vres.TokensOut,
+					CostIDR:       vres.CostIDR,
+					LatencyMS:     int(time.Since(vStart).Milliseconds()),
+					Status:        map[bool]string{true: "sent", false: "failed"}[vres.Analyzed],
+					ErrorMessage:  vres.Error,
+				})
 				report.VisionCallsUsed++
 				role := "main_material"
 				roleReason := "dibaca AI Vision (≤5 gambar)"
@@ -919,6 +949,41 @@ func (s *Server) sandboxGenerateReply(
 		StageContext:     stageCtx,
 	})
 	lat := time.Since(start).Milliseconds()
+	var agPtr *uuid.UUID
+	if agentID != uuid.Nil {
+		aid := agentID
+		agPtr = &aid
+	}
+	if genErr == nil {
+		s.recordAIUsage(ctx, aiUsageRecord{
+			BrandID:       brandID,
+			AgentID:       agPtr,
+			ModelID:       out.ModelID,
+			PromptVersion: "ai-lab-v1",
+			UsagePurpose:  "ai_lab_simulator",
+			UsageDetail:   "AI Lab · simulasi chat (" + out.Intent + ")",
+			Intent:        out.Intent,
+			DraftReply:    out.DraftReply,
+			TokensIn:      out.TokensIn,
+			TokensOut:     out.TokensOut,
+			CostIDR:       out.CostIDR,
+			LatencyMS:     int(lat),
+			Status:        "sent",
+		})
+	} else {
+		s.recordAIUsage(ctx, aiUsageRecord{
+			BrandID:       brandID,
+			AgentID:       agPtr,
+			ModelID:       model,
+			PromptVersion: "ai-lab-v1",
+			UsagePurpose:  "ai_lab_simulator",
+			UsageDetail:   "AI Lab · gagal simulasi chat",
+			Intent:        "ai_lab_simulator",
+			LatencyMS:     int(lat),
+			Status:        "failed",
+			ErrorMessage:  genErr.Error(),
+		})
+	}
 	meta := &aiLabTurnMeta{
 		ModelID:          model,
 		LatencyMS:        lat,

@@ -804,8 +804,8 @@ func (s *Server) tryHandleOwnerEscalationReply(ctx context.Context, p waHookPayl
 	}
 	sb, _ := json.Marshal(sOut)
 	_, _ = s.pool.Exec(ctx, `
-		INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
-		SELECT $1, $2, $3, chat_version, 'owner-relay', 'owner-relay-v1', 'owner_escalation_reply', $4, $5, 'sent'
+		INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status, usage_purpose, usage_detail)
+		SELECT $1, $2, $3, chat_version, 'owner-relay', 'owner-relay-v1', 'owner_escalation_reply', $4, $5, 'sent', 'escalation_reply', 'Rapikan balasan eskalasi Owner'
 		FROM conversations WHERE id = $3
 	`, runID, brandID, convID, polished, sb)
 

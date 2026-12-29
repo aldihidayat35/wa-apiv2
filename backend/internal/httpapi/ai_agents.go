@@ -1613,10 +1613,42 @@ func (s *Server) handleSimulateAIAgent(w http.ResponseWriter, r *http.Request) {
 		out.DraftReply = sanitizeNoProfileName(sanitizeReplyNoOwnerNumber(ctx, s, out.DraftReply), custName)
 	}
 	latencyMS := time.Since(start).Milliseconds()
+	var simAgPtr *uuid.UUID
+	if agentID != uuid.Nil {
+		aid := agentID
+		simAgPtr = &aid
+	}
 	if genErr != nil {
+		s.recordAIUsage(ctx, aiUsageRecord{
+			BrandID:       agentBrandID,
+			AgentID:       simAgPtr,
+			ModelID:       eff.Model,
+			PromptVersion: "training-sim-v1",
+			UsagePurpose:  "ai_lab_simulator",
+			UsageDetail:   "Simulator AI Training · gagal",
+			Intent:        "ai_lab_simulator",
+			LatencyMS:     int(latencyMS),
+			Status:        "failed",
+			ErrorMessage:  genErr.Error(),
+		})
 		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "ai_failed", "message": genErr.Error(), "latency_ms": latencyMS})
 		return
 	}
+	s.recordAIUsage(ctx, aiUsageRecord{
+		BrandID:       agentBrandID,
+		AgentID:       simAgPtr,
+		ModelID:       out.ModelID,
+		PromptVersion: "training-sim-v1",
+		UsagePurpose:  "ai_lab_simulator",
+		UsageDetail:   "Simulator AI Training · " + out.Intent,
+		Intent:        out.Intent,
+		DraftReply:    out.DraftReply,
+		TokensIn:      out.TokensIn,
+		TokensOut:     out.TokensOut,
+		CostIDR:       out.CostIDR,
+		LatencyMS:     int(latencyMS),
+		Status:        "sent",
+	})
 
 	var savedMem []ai.MemoryUpdate
 	if req.SaveAutoMemory && strings.TrimSpace(req.CustomerWAJID) != "" && len(out.MemoryUpdates) > 0 {

@@ -4365,10 +4365,16 @@ func (s *Server) composeStageReplyWithAI(
 			intent = a
 		}
 	}
+	stageName, _ := stageCtx["stage"].(string)
+	actionName, _ := stageCtx["action"].(string)
+	usageDetail := strings.TrimSpace("Alur order Stage 1 · " + stageName)
+	if actionName != "" {
+		usageDetail += " (" + actionName + ")"
+	}
 	_, _ = s.pool.Exec(ctx, `
-		INSERT INTO ai_runs (id, brand_id, agent_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, tokens_in, tokens_out, cost_idr, status)
-		VALUES ($1,$2,$3,$4,1,$5,'ui-training-v1',$6,$7,$8,$9,$10,$11,'sent')
-	`, uuid.New(), brandID, agentIDPtr, convID, out.ModelID, intent, reply, structBytes, out.TokensIn, out.TokensOut, out.CostIDR)
+		INSERT INTO ai_runs (id, brand_id, agent_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, tokens_in, tokens_out, cost_idr, status, usage_purpose, usage_detail)
+		VALUES ($1,$2,$3,$4,1,$5,'ui-training-v1',$6,$7,$8,$9,$10,$11,'sent','stage1_reply',$12)
+	`, uuid.New(), brandID, agentIDPtr, convID, out.ModelID, intent, reply, structBytes, out.TokensIn, out.TokensOut, out.CostIDR, usageDetail)
 	return reply
 }
 

@@ -245,8 +245,8 @@ func (s *Server) handleGenerateAIDraft(w http.ResponseWriter, r *http.Request) {
 	runID := uuid.New()
 	if aiErr != nil {
 		_, _ = s.pool.Exec(ctx, `
-			INSERT INTO ai_runs (id, conversation_id, chat_version, model_id, intent, status, error_message)
-			VALUES ($1,$2,$3,$4,'fallback_owner','failed',$5)
+			INSERT INTO ai_runs (id, conversation_id, chat_version, model_id, intent, status, error_message, usage_purpose, usage_detail)
+			VALUES ($1,$2,$3,$4,'fallback_owner','failed',$5,'manual_draft','Gagal buat draf manual Inbox')
 		`, runID, convID, chatVersion, effAI.Model, aiErr.Error())
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "ai_failed", "message": "Model AI gagal merespons; pesan dialihkan ke antrean owner", "ai_run_id": runID})
 		return
@@ -254,8 +254,8 @@ func (s *Server) handleGenerateAIDraft(w http.ResponseWriter, r *http.Request) {
 
 	structBytes, _ := json.Marshal(out)
 	_, err = s.pool.Exec(ctx, `
-		INSERT INTO ai_runs (id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, tokens_in, tokens_out, cost_idr, status)
-		VALUES ($1,$2,$3,$4,'v1',$5,$6,$7,$8,$9,$10,'drafted')
+		INSERT INTO ai_runs (id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, tokens_in, tokens_out, cost_idr, status, usage_purpose, usage_detail)
+		VALUES ($1,$2,$3,$4,'v1',$5,$6,$7,$8,$9,$10,'drafted','manual_draft','Buat draf manual Inbox')
 	`, runID, convID, chatVersion, out.ModelID, out.Intent, out.DraftReply, structBytes, out.TokensIn, out.TokensOut, out.CostIDR)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "db_error"})
@@ -377,17 +377,17 @@ func (s *Server) handleListAIRuns(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 	type item struct {
-		ID             uuid.UUID `json:"id"`
-		ConversationID uuid.UUID `json:"conversation_id"`
-		ModelID        string    `json:"model_id"`
-		Intent         string    `json:"intent"`
-		DraftReply     string    `json:"draft_reply"`
-		TokensIn       int       `json:"tokens_in"`
-		TokensOut      int       `json:"tokens_out"`
-		CostIDR        int64     `json:"cost_idr"`
-		Status         string    `json:"status"`
-		ErrorMessage   string    `json:"error_message"`
-		CreatedAt      time.Time `json:"created_at"`
+		ID             uuid.UUID  `json:"id"`
+		ConversationID *uuid.UUID `json:"conversation_id"`
+		ModelID        string     `json:"model_id"`
+		Intent         string     `json:"intent"`
+		DraftReply     string     `json:"draft_reply"`
+		TokensIn       int        `json:"tokens_in"`
+		TokensOut      int        `json:"tokens_out"`
+		CostIDR        int64      `json:"cost_idr"`
+		Status         string     `json:"status"`
+		ErrorMessage   string     `json:"error_message"`
+		CreatedAt      time.Time  `json:"created_at"`
 	}
 	out := make([]item, 0)
 	for rows.Next() {
@@ -566,6 +566,17 @@ func (s *Server) handleTestAIReply(w http.ResponseWriter, r *http.Request) {
 	})
 	latencyMS := time.Since(start).Milliseconds()
 	if err != nil {
+		s.recordAIUsage(ctx, aiUsageRecord{
+			BrandID:       defaultBrandID,
+			ModelID:       eff.Model,
+			PromptVersion: "test-reply-v1",
+			UsagePurpose:  "connection_test",
+			UsageDetail:   "Gagal uji balas AI di halaman Otomasi",
+			Intent:        "test_reply",
+			LatencyMS:     int(latencyMS),
+			Status:        "failed",
+			ErrorMessage:  err.Error(),
+		})
 		writeJSON(w, http.StatusBadGateway, map[string]any{
 			"ok":         false,
 			"error":      "ai_reply_failed",
@@ -574,6 +585,20 @@ func (s *Server) handleTestAIReply(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	s.recordAIUsage(ctx, aiUsageRecord{
+		BrandID:       defaultBrandID,
+		ModelID:       out.ModelID,
+		PromptVersion: "test-reply-v1",
+		UsagePurpose:  "connection_test",
+		UsageDetail:   "Uji balas AI di halaman Otomasi",
+		Intent:        out.Intent,
+		DraftReply:    out.DraftReply,
+		TokensIn:      out.TokensIn,
+		TokensOut:     out.TokensOut,
+		CostIDR:       out.CostIDR,
+		LatencyMS:     int(latencyMS),
+		Status:        "sent",
+	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,
 		"intent":      out.Intent,
@@ -619,6 +644,22 @@ func (s *Server) handleTestAIConnection(w http.ResponseWriter, r *http.Request) 
 	}
 
 	res := ai.NewSumoPodProvider(baseURL, apiKey, model).TestConnection(r.Context())
+	if res.OK {
+		s.recordAIUsage(r.Context(), aiUsageRecord{
+			BrandID:       defaultBrandID,
+			ModelID:       res.ResolvedModel,
+			PromptVersion: "conn-test-v1",
+			UsagePurpose:  "connection_test",
+			UsageDetail:   "Tes koneksi SumoPod",
+			Intent:        "connection_test",
+			DraftReply:    res.Reply,
+			TokensIn:      res.TokensIn,
+			TokensOut:     res.TokensOut,
+			CostIDR:       res.CostIDR,
+			LatencyMS:     int(res.LatencyMS),
+			Status:        "sent",
+		})
+	}
 	s.audit(r.Context(), actor, "ai.connection_tested", "setting", "ai", map[string]any{
 		"ok":          res.OK,
 		"model":       res.Model,
