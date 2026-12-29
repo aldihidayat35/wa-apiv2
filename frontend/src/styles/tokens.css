@@ -22,6 +22,10 @@ body {
   font-family: 'Nunito Sans', ui-rounded, system-ui, -apple-system, sans-serif;
   background-color: var(--paper);
   color: var(--ink);
+  overscroll-behavior-y: auto;
+}
+
+#root {
   overflow-x: clip;
 }
 

@@ -1507,7 +1507,10 @@ export function InboxPage() {
   };
 
   return (
-    <div className="mx-auto flex h-full min-h-0 w-full max-w-[1460px] flex-col gap-2 overflow-hidden">
+    <div
+      data-inbox-mobile-layer={isMobile ? mobileLayer : undefined}
+      className="mx-auto flex h-full min-h-0 w-full max-w-[1460px] flex-col gap-2 overflow-hidden"
+    >
       {/* Top Bar: Session Picker (40%) + Compact Auto-AI Control (60%) */}
       <div className="grid shrink-0 grid-cols-10 items-center gap-2 lg:flex lg:justify-between">
         <div className="col-span-4 min-w-0 lg:w-auto">

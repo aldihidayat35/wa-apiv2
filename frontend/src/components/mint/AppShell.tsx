@@ -38,6 +38,7 @@ import { cn } from '../../lib/utils';
 import { CartoonAvatar } from './CartoonAvatar';
 import { PopSelect } from './PopSelect';
 import { BrandMark } from './BrandMark';
+import { PullToRefresh } from './PullToRefresh';
 
 interface NavItem {
   to: string;
@@ -343,6 +344,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className={cn('flex flex-col bg-paper text-ink', isInbox ? 'h-[100dvh] overflow-hidden' : 'min-h-screen')}>
+      <PullToRefresh isInbox={isInbox} disabled={drawerOpen || helpOpen} />
       {/* Floating Header (rounded all 4 corners, spaced from top & sides, transparent backdrop behind it) */}
       <header className="fixed left-2.5 right-2.5 top-[calc(0.5rem+env(safe-area-inset-top))] z-40 flex h-[64px] items-center justify-between gap-2 rounded-[18px] border-2 border-ink bg-mint px-2.5 shadow-pop sm:px-4 lg:left-3.5 lg:right-3.5 lg:top-3 lg:h-[74px] lg:px-5">
         <div className="flex min-w-0 items-center gap-2 sm:gap-3">

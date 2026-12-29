@@ -114,6 +114,28 @@ export function initPWA() {
   window.setInterval(checkForUpdate, 3 * 60 * 1000);
 }
 
+export async function pullReloadApp(): Promise<void> {
+  if (typeof window === 'undefined') return;
+  try {
+    if ('serviceWorker' in navigator) {
+      const reg = activeReg || (await navigator.serviceWorker.getRegistration());
+      if (reg) {
+        await Promise.race([
+          reg.update().catch(() => {}),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 600)),
+        ]);
+        if (reg.waiting) {
+          reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 150));
+        }
+      }
+    }
+  } catch {
+    // ignore update check errors and reload anyway
+  }
+  window.location.reload();
+}
+
 export async function checkAndForcePWAUpdate(): Promise<'updated' | 'latest' | 'unsupported'> {
   if (typeof window === 'undefined') return 'unsupported';
   try {
