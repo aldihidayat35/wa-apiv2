@@ -245,6 +245,15 @@ func (s *Server) processNativeGowaWebhook(ctx context.Context, event, deviceID s
 		s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
 			"event": event, "device_id": deviceID, "chat_jid": chatJID, "message_id": mp.ID,
 		}}, "owner")
+		if mp.IsFromMe && contentType == "text" && res != nil && res["status"] == "stored" {
+			if qAmt, qLabel, qOK := parseMobilePayTrigger(msgBody); qOK {
+				go func(dev, jid, mid, repID string, amt int64, lbl string) {
+					qctx, qcancel := context.WithTimeout(context.Background(), 20*time.Second)
+					defer qcancel()
+					s.handleMobileQRISTrigger(qctx, dev, jid, mid, repID, amt, lbl)
+				}(deviceID, chatJID, mp.ID, quotedID, qAmt, qLabel)
+			}
+		}
 		if !mp.IsFromMe && !strings.HasSuffix(chatJID, "@g.us") && res != nil && res["status"] == "stored" {
 			if cid, ok := res["conversation_id"].(uuid.UUID); ok {
 				attRef := ""

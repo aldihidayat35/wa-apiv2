@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -533,4 +535,144 @@ func (s *Server) handleGowaSendQRIS(w http.ResponseWriter, r *http.Request) {
 		}}, "owner")
 	}
 	proxyWrite(w, code, raw)
+}
+
+var (
+	mobilePayTriggerRe = regexp.MustCompile(`(?is)^#(?:pay|qris)(?:-|\s+)([^\s]+)(?:\s+([\s\S]+))?$`)
+	mobileDigitsOnlyRe = regexp.MustCompile(`^\d+$`)
+	mobileDecNumRe     = regexp.MustCompile(`^\d+(?:\.\d+)?$`)
+)
+
+// parseMobilePayTrigger parses manual QRIS trigger commands typed from WhatsApp mobile
+// (e.g. "#pay-10k", "#pay-50rb DP Makalah", "#pay 75.000 Pelunasan", "#qris-1.5jt").
+func parseMobilePayTrigger(raw string) (int64, string, bool) {
+	m := mobilePayTriggerRe.FindStringSubmatch(strings.TrimSpace(raw))
+	if len(m) < 2 {
+		return 0, "", false
+	}
+	token := strings.ToLower(strings.TrimSpace(m[1]))
+	token = strings.TrimPrefix(token, "rp")
+	var mult int64 = 1
+	switch {
+	case strings.HasSuffix(token, "rb"):
+		mult = 1000
+		token = strings.TrimSuffix(token, "rb")
+	case strings.HasSuffix(token, "k"):
+		mult = 1000
+		token = strings.TrimSuffix(token, "k")
+	case strings.HasSuffix(token, "jt"):
+		mult = 1_000_000
+		token = strings.TrimSuffix(token, "jt")
+	}
+	var amount int64
+	if mult > 1 {
+		numStr := strings.ReplaceAll(token, ",", ".")
+		if !mobileDecNumRe.MatchString(numStr) {
+			return 0, "", false
+		}
+		f, err := strconv.ParseFloat(numStr, 64)
+		if err != nil {
+			return 0, "", false
+		}
+		amount = int64(f*float64(mult) + 0.5)
+	} else {
+		digits := strings.ReplaceAll(strings.ReplaceAll(token, ".", ""), ",", "")
+		if !mobileDigitsOnlyRe.MatchString(digits) {
+			return 0, "", false
+		}
+		n, err := strconv.ParseInt(digits, 10, 64)
+		if err != nil {
+			return 0, "", false
+		}
+		amount = n
+	}
+	if amount < 1 || amount > maxQRISAmountIDR {
+		return 0, "", false
+	}
+	label := ""
+	if len(m) >= 3 {
+		label = strings.TrimSpace(m[2])
+	}
+	return amount, label, true
+}
+
+// handleMobileQRISTrigger generates a dynamic QRIS PNG for an owner's WhatsApp mobile command
+// (#pay-... / #qris-...), revokes the raw command message best-effort, and sends the QRIS image.
+func (s *Server) handleMobileQRISTrigger(ctx context.Context, deviceID, chatJID, cmdMsgID, replyToID string, amount int64, label string) {
+	live, ok := s.liveGOWA()
+	if !ok {
+		return
+	}
+	pngBytes, _, cfg, err := s.generateDynamicQRISCard(ctx, amount, label)
+	if err != nil {
+		slog.Warn("mobile_qris.generate_failed", "device_id", deviceID, "chat_jid", chatJID, "amount", amount, "err", err)
+		return
+	}
+	dev := s.resolveLiveSendDevice(ctx, live, deviceID)
+	caption := renderQRISCaption(cfg.DefaultCaption, amount, label)
+	filename := fmt.Sprintf("QRIS-%d.png", amount)
+
+	// Best-effort revoke the raw "#pay-..." command message so the client chat stays clean.
+	if strings.TrimSpace(cmdMsgID) != "" {
+		revokeEndpoint := fmt.Sprintf("/message/%s/revoke", url.PathEscape(cmdMsgID))
+		if rCode, _, rErr := live.ProxyJSON(ctx, http.MethodPost, revokeEndpoint, dev, map[string]any{"phone": chatJID}); rErr != nil || rCode >= 400 {
+			slog.Warn("mobile_qris.revoke_failed", "device_id", dev, "chat_jid", chatJID, "msg_id", cmdMsgID, "code", rCode, "err", rErr)
+		}
+	}
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("phone", chatJID)
+	if caption != "" {
+		_ = mw.WriteField("caption", caption)
+	}
+	if repID := strings.TrimSpace(replyToID); repID != "" {
+		_ = mw.WriteField("reply_message_id", repID)
+	}
+	part, err := createMultipartFileWithMIME(mw, "image", filename, "image/png")
+	if err != nil {
+		slog.Warn("mobile_qris.multipart_failed", "err", err)
+		return
+	}
+	if _, err := part.Write(pngBytes); err != nil {
+		slog.Warn("mobile_qris.write_failed", "err", err)
+		return
+	}
+	_ = mw.Close()
+
+	code, raw, err := live.ProxyMultipart(ctx, "/send/image", dev, mw.FormDataContentType(), &buf)
+	if err != nil || code < 200 || code >= 300 {
+		slog.Warn("mobile_qris.send_failed", "device_id", dev, "chat_jid", chatJID, "amount", amount, "code", code, "err", err)
+		return
+	}
+	var parsed struct {
+		Results struct {
+			MessageID string `json:"message_id"`
+		} `json:"results"`
+	}
+	_ = json.Unmarshal(raw, &parsed)
+	if _, convID, _, cerr := s.ensureCustomerForJIDWithDevice(ctx, dev, chatJID, ""); cerr == nil && parsed.Results.MessageID != "" {
+		_, _ = s.pool.Exec(ctx, `
+			INSERT INTO messages (id, conversation_id, gateway_account, gateway_message_id, direction, origin, content_type, body, delivery_status, sent_at)
+			VALUES ($1,$2,$3,$4,'outbound','owner_phone','image',$5,'sent',NOW())
+			ON CONFLICT (gateway_account, gateway_message_id) WHERE gateway_message_id IS NOT NULL DO NOTHING
+		`, uuid.New(), convID, dev, parsed.Results.MessageID, caption)
+	}
+	upsertChatLastMessage(ctx, s.pool, chatLastMsgRow{
+		DeviceID:    dev,
+		ChatJID:     chatJID,
+		MessageID:   parsed.Results.MessageID,
+		SenderName:  "Anda",
+		IsFromMe:    true,
+		MediaType:   "image",
+		Filename:    filename,
+		Content:     caption,
+		MessageTime: time.Now(),
+	})
+	if s.hub != nil {
+		s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+			"event": "message", "device_id": dev, "chat_jid": chatJID, "message_id": parsed.Results.MessageID,
+		}}, "owner")
+	}
+	slog.Info("mobile_qris.sent", "device_id", dev, "chat_jid", chatJID, "amount", amount, "message_id", parsed.Results.MessageID)
 }
