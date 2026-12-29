@@ -178,6 +178,7 @@ func (s *Server) loadAttachmentsForBatch(ctx context.Context, brandID, convID uu
 		queryRows(selectCols+`
 			WHERE brand_id = $1 AND conversation_id = $2
 			  AND received_at >= NOW() - interval '30 minutes'
+			  AND COALESCE(inferred_role, '') <> 'payment_proof'
 			  AND ($3::timestamptz IS NULL OR received_at >= $3)
 			ORDER BY received_at ASC
 			LIMIT 5

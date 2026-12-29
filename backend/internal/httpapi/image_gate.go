@@ -223,18 +223,25 @@ func (s *Server) applySmartImageGateAndVision(
 	_ = deviceID
 
 	// --- LAYER 1: Payment Proof Analysis ---
-	explicitPayReport := isPaymentReportMessage(combinedInbound, true) && (strings.TrimSpace(combinedInbound) != "" || awaitingPayment)
+	// Only consider images that have NOT already been Vision-analyzed as payment_proof,
+	// so historical proof screenshots pulled for a follow-up message never re-trigger Vision or duplicate replies.
+	var freshPayImgIndices []int
 	captionPayProof := false
-	for _, img := range imgRows {
+	for _, idx := range imgIndices {
+		img := atts[idx]
+		if img.InferredRole == "payment_proof" && hasVisionExtractedPage(img) {
+			continue
+		}
+		freshPayImgIndices = append(freshPayImgIndices, idx)
 		cl := strings.ToLower(img.Caption)
 		if strings.Contains(cl, "bukti") || strings.Contains(cl, "transfer") || strings.Contains(cl, "tf") || strings.Contains(cl, "bayar") || strings.Contains(cl, "struk") || strings.Contains(cl, "lunas") {
 			captionPayProof = true
-			break
 		}
 	}
-	if awaitingPayment || explicitPayReport || captionPayProof {
-		// Pick the latest image as the primary proof screenshot.
-		targetIdx := imgIndices[len(imgIndices)-1]
+	explicitPayReport := isPaymentReportMessage(combinedInbound, true) && (strings.TrimSpace(combinedInbound) != "" || awaitingPayment)
+	if len(freshPayImgIndices) > 0 && (awaitingPayment || explicitPayReport || captionPayProof) {
+		// Pick the latest fresh image as the primary proof screenshot.
+		targetIdx := freshPayImgIndices[len(freshPayImgIndices)-1]
 		target := &atts[targetIdx]
 		raw, err := s.downloadAndReadGowaAttachment(ctx, target.DeviceID, waJID, target.GatewayMessageID, target.SourcePath)
 		if err != nil {

@@ -578,6 +578,8 @@ Balas STRICTLY JSON valid tanpa teks di luar JSON dengan urutan field berikut (i
 - Riwayat order selesai: JANGAN mengungkit order lama berstatus ` + "`closed`" + ` saat klien ingin order baru, kecuali klien menanyakannya eksplisit.
 - Penawaran layanan lengkap: arahkan klien melihat Katalog WhatsApp di profil akun kami — jangan kirim daftar panjang seluruh layanan di chat.
 - Gaya singkat & anti-pengulangan: jawab 1–2 kalimat pendek, santai, dan sopan (kecuali ringkasan/list wajib). Jangan ulangi janji deadline/sisa bayar yang sudah disebut sebelumnya.
+- ANTI PENGULANGAN PEMBAYARAN: Jika di riwayat chat (` + "`history_messages`" + `) bukti pembayaran atau konfirmasi bayar klien SUDAH pernah disampaikan sebelumnya, DILARANG mengulang kalimat "bukti pembayarannya sudah kami terima", "pembayaran sudah terkonfirmasi", atau sejenisnya. Jika klien menanyakan progres ("apakah sudah?"), langsung jawab status pengerjaannya saja secara ringkas & ramah.
+- LARANGAN FRASA KAKU: Jangan pernah memakai frasa "wajib lunas di awal" saat menjawab harga layanan cek (Turnitin/AI/iThenticate).
 - Penyebutan nama usaha: gunakan ` + "`brand_name`" + ` langsung tanpa kata "Brand" (contoh: "di JOkiin35"). DILARANG menyebut kata "owner" ke klien; selalu gunakan "tim" atau "tim kami".
 - Format list WA: beri baris kosong (` + "`\\n\\n`" + `) setelah kalimat pengantar bertanda ` + "`:`" + ` sebelum item pertama, setiap poin di baris baru, lalu beri baris kosong (` + "`\\n\\n`" + `) setelah poin terakhir sebelum kalimat lanjutan.
 - Sapa klien hanya dengan "Kak" tanpa nama profil WA/GOWA dan tanpa nomor internal owner. Field ` + "`memory_updates`" + ` opsional (maks 2) hanya untuk preferensi ringan.` + stageInstruction

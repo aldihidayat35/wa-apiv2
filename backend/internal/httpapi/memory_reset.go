@@ -2,9 +2,11 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -366,8 +368,9 @@ func (s *Server) tryHandleLatePaymentProofAfterACC(
 	var orderID uuid.UUID
 	var orderCode string
 	var expectedAmt int64
+	var verifiedAt time.Time
 	qerr := s.pool.QueryRow(ctx, `
-		SELECT dv.order_id, o.order_code, dv.expected_amount
+		SELECT dv.order_id, o.order_code, dv.expected_amount, dv.verified_at
 		FROM dp_verification_requests dv
 		JOIN orders o ON o.id = dv.order_id
 		WHERE dv.brand_id = $1
@@ -376,12 +379,27 @@ func (s *Server) tryHandleLatePaymentProofAfterACC(
 		  AND dv.verified_at >= NOW() - interval '30 minutes'
 		ORDER BY dv.verified_at DESC
 		LIMIT 1
-	`, brandID, convID).Scan(&orderID, &orderCode, &expectedAmt)
+	`, brandID, convID).Scan(&orderID, &orderCode, &expectedAmt, &verifiedAt)
 	if qerr != nil {
 		return false, "", nil
 	}
 
-	reply = "Terima kasih Kak, bukti pembayarannya sudah kami terima dan simpan ya. Pembayaran tadi sudah terkonfirmasi dan pesanannya sedang kami proses 😊"
+	// Never send late payment-proof acknowledgment more than once for the same verified payment.
+	var alreadyAcked bool
+	_ = s.pool.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM ai_runs
+			WHERE brand_id = $1
+			  AND conversation_id = $2
+			  AND intent = 'late_payment_proof_ack'
+			  AND created_at >= $3
+		)
+	`, brandID, convID, verifiedAt).Scan(&alreadyAcked)
+	if alreadyAcked {
+		return false, "", nil
+	}
+
+	reply = "Siap Kak, bukti bayarnya sudah masuk ya. Pembayaran sudah terkonfirmasi dan pesanannya sedang diproses 😊"
 	if autoSend {
 		if _, serr := s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai"); serr != nil {
 			slog.Warn("late_payment_proof.reply_failed", "order_id", orderID, "err", serr)
@@ -408,4 +426,195 @@ func (s *Server) tryHandleLatePaymentProofAfterACC(
 		}
 	}
 	return true, reply, nil
+}
+
+var numberedListItemRe = regexp.MustCompile(`(?m)(?:^|\s)1[.)]\s*\S.*(?:^|\s)2[.)]\s*\S`)
+
+func batchContainsGatewayMessageID(batch debouncedBatch, gwID string) bool {
+	gwID = strings.TrimSpace(gwID)
+	if gwID == "" {
+		return false
+	}
+	for _, m := range batch.Messages {
+		if strings.TrimSpace(m.GatewayMessageID) == gwID || strings.TrimSpace(m.QuotedGatewayID) == gwID {
+			return true
+		}
+	}
+	for _, q := range batch.QuotedGatewayIDs {
+		if strings.TrimSpace(q) == gwID {
+			return true
+		}
+	}
+	return false
+}
+
+func isActiveOrderAdditionalInstruction(msg string) bool {
+	clean := strings.TrimSpace(msg)
+	if len(clean) < 8 {
+		return false
+	}
+	if _, isAck := isTinyEmojiOrThanksAck(clean); isAck {
+		return false
+	}
+	low := strings.ToLower(clean)
+	for _, block := range []string{
+		"apakah sudah", "udah selesai", "sudah selesai", "udah jadi", "sudah jadi",
+		"gimana progres", "gmn progres", "progresnya", "progressnya",
+		"belum ya", "blm ya", "kapan selesai", "kapan jadi", "cek progres",
+		"revisi", "batal", "cancel",
+		"order lagi", "pesan lagi", "mau joki", "mau order", "mau pesan",
+		"sudah bayar", "udah bayar", "sudah tf", "udah tf", "sudah transfer", "udah transfer",
+		"bukti bayar", "bukti tf", "bukti transfer",
+	} {
+		if strings.Contains(low, block) {
+			return false
+		}
+	}
+	// Numbered instruction list (e.g. "1.Exclude Quotes, 2.Exclude Bibliography")
+	if numberedListItemRe.MatchString(strings.ReplaceAll(clean, "\n", " ")) {
+		return true
+	}
+	for _, kw := range []string{
+		"filter", "exclude", "aktifin", "aktifkan", "pakai ", "pake ",
+		"catatan", "tambahan", "jangan lupa", "tolong masukin", "tolong tambah",
+		"format", "judul", "nama ", "nim", "dosen", "kampus", "deadline",
+		"referensi", "daftar pustaka", "kutipan", "halaman", "font", "spasi", "bab ",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// tryHandleActiveOrderAdditionalInstruction records concrete client instructions sent after an order
+// is already active/DIPROSES (e.g., Turnitin filter exclusions), appends them to orders.summary_text,
+// orders.brief_notes, and a new order_briefs version, notifies Owner WA concisely, and replies warmly
+// without repeating any payment confirmation text.
+func (s *Server) tryHandleActiveOrderAdditionalInstruction(
+	ctx context.Context,
+	brandID, convID, custID uuid.UUID,
+	deviceID, waJID, custName, inboundText, inboundMsgID string,
+	autoSend bool,
+) (handled bool, reply string) {
+	if s.pool == nil || !isActiveOrderAdditionalInstruction(inboundText) {
+		return false, ""
+	}
+	var orderID uuid.UUID
+	var orderCode, orderTitle, summaryText string
+	var rawNotes []byte
+	qerr := s.pool.QueryRow(ctx, `
+		SELECT id, order_code, title, COALESCE(summary_text, ''), COALESCE(brief_notes, '[]'::jsonb)
+		FROM orders
+		WHERE brand_id = $1
+		  AND conversation_id = $2
+		  AND is_recorded = TRUE
+		  AND status = 'active'
+		  AND COALESCE(agent_stage, '') = 'DIPROSES'
+		ORDER BY updated_at DESC
+		LIMIT 1
+	`, brandID, convID).Scan(&orderID, &orderCode, &orderTitle, &summaryText, &rawNotes)
+	if qerr != nil {
+		return false, ""
+	}
+
+	cleanText := strings.TrimSpace(inboundText)
+	if cleanText == "" {
+		return false, ""
+	}
+	var notes []StageBriefNote
+	_ = json.Unmarshal(rawNotes, &notes)
+	notes = append(notes, StageBriefNote{
+		Text:        cleanText,
+		SourceMsgID: strings.TrimSpace(inboundMsgID),
+		Scope:       "additional_instruction",
+		CreatedAt:   time.Now().UTC().Format(time.RFC3339),
+	})
+	notesB, _ := json.Marshal(notes)
+
+	newSummary := strings.TrimSpace(summaryText)
+	noteLine := "Catatan Tambahan Klien: " + cleanText
+	if newSummary == "" {
+		newSummary = noteLine
+	} else if !strings.Contains(strings.ToLower(newSummary), strings.ToLower(cleanText)) {
+		newSummary = newSummary + "\n" + noteLine
+	}
+
+	tx, terr := s.pool.Begin(ctx)
+	if terr != nil {
+		return false, ""
+	}
+	if _, uerr := tx.Exec(ctx, `
+		UPDATE orders
+		SET brief_notes = $2,
+		    summary_text = $3,
+		    summary_version = GREATEST(COALESCE(summary_version, 0), 0) + 1,
+		    updated_at = NOW()
+		WHERE id = $1
+	`, orderID, notesB, newSummary); uerr != nil {
+		_ = tx.Rollback(ctx)
+		return false, ""
+	}
+
+	var nextBriefVer int
+	var prevDeliv, prevSpecs, prevOwnerNotes string
+	var prevDeadline *time.Time
+	_ = tx.QueryRow(ctx, `
+		SELECT COALESCE(version, 0), COALESCE(deliverables, $2), COALESCE(specs, ''), deadline_at, COALESCE(owner_notes, '')
+		FROM order_briefs WHERE order_id = $1 ORDER BY version DESC LIMIT 1
+	`, orderID, orderTitle).Scan(&nextBriefVer, &prevDeliv, &prevSpecs, &prevDeadline, &prevOwnerNotes)
+	if prevDeliv == "" {
+		prevDeliv = orderTitle
+	}
+	if prevSpecs == "" {
+		prevSpecs = newSummary
+	} else if !strings.Contains(strings.ToLower(prevSpecs), strings.ToLower(cleanText)) {
+		prevSpecs = prevSpecs + "\n" + noteLine
+	}
+	if _, berr := tx.Exec(ctx, `
+		INSERT INTO order_briefs (id, order_id, version, deliverables, specs, deadline_at, owner_notes, worker_visible_summary)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+	`, uuid.New(), orderID, nextBriefVer+1, prevDeliv, prevSpecs, prevDeadline, prevOwnerNotes, newSummary); berr != nil {
+		_ = tx.Rollback(ctx)
+		return false, ""
+	}
+	if cerr := tx.Commit(ctx); cerr != nil {
+		return false, ""
+	}
+
+	// Forward concise alert to Owner WA so additional client instructions are never missed.
+	ownerPhone := normalizeOwnerWAPhone(s.loadGlobalSettings(ctx).OwnerWANumber)
+	if ownerPhone != "" {
+		if live, ok := s.liveGOWA(); ok {
+			brandName, _ := s.loadBrandNameAndColor(ctx, brandID)
+			phone := strings.Split(waJID, "@")[0]
+			d := s.resolveLiveSendDevice(ctx, live, deviceID)
+			alertMsg := fmt.Sprintf(
+				"📝 *CATATAN TAMBAHAN ORDER*\n\n• Brand: %s\n• Order: %s — %s\n• Klien: %s (%s)\n• Tambahan:\n%s\n\nSudah otomatis ditambahkan ke catatan order.",
+				brandName, orderCode, orderTitle, custName, phone, cleanText,
+			)
+			_, _, _ = live.ProxyJSON(ctx, http.MethodPost, "/send/message", d, map[string]any{
+				"phone":   ownerPhone + "@s.whatsapp.net",
+				"message": alertMsg,
+			})
+		}
+	}
+
+	fallback := "Siap Kak, catatannya sudah kami masukkan ke pesanan dan langsung diteruskan ke tim ya 😊"
+	reply = s.composeStageReplyWithAI(ctx, brandID, convID, custID, deviceID, waJID, custName, cleanText, map[string]any{
+		"stage":                  "DIPROSES",
+		"action":                 "additional_instruction_recorded",
+		"order_code":             orderCode,
+		"service_name":           orderTitle,
+		"instruction_text":       cleanText,
+		"forbid_payment_mention": true,
+		"instruction":            "Konfirmasi singkat & ramah bahwa instruksi/catatan tambahan klien (instruction_text) sudah dimasukkan ke pesanan dan diteruskan ke tim. DILARANG menyebut bukti pembayaran, konfirmasi bayar, atau status lunas.",
+	}, fallback)
+	if autoSend {
+		if _, serr := s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai"); serr != nil {
+			slog.Warn("active_order_note.reply_failed", "order_id", orderID, "err", serr)
+		}
+	}
+	slog.Info("active_order_note.recorded", "order_id", orderID, "order_code", orderCode, "conv_id", convID)
+	return true, reply
 }

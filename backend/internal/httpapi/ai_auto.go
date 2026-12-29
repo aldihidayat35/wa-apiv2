@@ -370,8 +370,9 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 		fileAnalysis = s.analyzeBatchAttachments(ctx, convBrandID, convID, custID, combinedInbound, waitedAtts)
 
 		// If a payment-proof screenshot arrives shortly after Owner already ACC'd (no unpaid order awaiting payment),
-		// send a warm confirmation reply instead of multi-order clarification or LLM guesswork.
-		if preloadedProof != nil && !awaitingPay {
+		// send a warm 1-time confirmation reply instead of multi-order clarification or LLM guesswork.
+		// NEVER fire for pure text follow-ups where preloadedProof only came from an older attachment.
+		if preloadedProof != nil && !awaitingPay && batchContainsGatewayMessageID(batch, preloadedProof.SourceMsgID) {
 			if handled, lateReply, _ := s.tryHandleLatePaymentProofAfterACC(ctx, convBrandID, convID, deviceID, waJID, preloadedProof, aiMode == "auto"); handled {
 				runID := uuid.New()
 				lOut := ai.StructuredResponse{
@@ -553,6 +554,36 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 					}
 				}
 			}
+		}
+	}
+	if !hasActivePaymentStage && len(fileAnalysis.Attachments) == 0 {
+		inboundMsgID := ""
+		if len(batch.Messages) > 0 {
+			inboundMsgID = batch.Messages[len(batch.Messages)-1].GatewayMessageID
+		}
+		if handled, noteReply := s.tryHandleActiveOrderAdditionalInstruction(ctx, convBrandID, convID, custID, deviceID, waJID, custName, combinedInbound, inboundMsgID, aiMode == "auto"); handled {
+			runID := uuid.New()
+			nOut := ai.StructuredResponse{
+				Intent:              "active_order_additional_instruction",
+				CandidateOrderCodes: codes,
+				DraftReply:          noteReply,
+				ModelID:             "active-order-note",
+			}
+			nb, _ := json.Marshal(nOut)
+			st := "sent"
+			if aiMode != "auto" {
+				st = "drafted"
+			}
+			_, _ = s.pool.Exec(ctx, `
+				INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+				VALUES ($1,$2,$3,$4,'active-order-note','v1','active_order_additional_instruction',$5,$6,$7)
+			`, runID, convBrandID, convID, chatVersion, noteReply, nb, st)
+			if aiMode != "auto" {
+				s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+					"event": "ai.draft", "device_id": deviceID, "chat_jid": waJID, "ai_run_id": runID,
+				}}, "owner")
+			}
+			return nil
 		}
 	}
 	if !skipOrderEngines && !isPureConsultationNoOrderIntent(combinedInbound) {
