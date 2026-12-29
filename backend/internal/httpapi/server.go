@@ -55,6 +55,7 @@ type Server struct {
 	ownerCallHangupFn     func(ctx context.Context, deviceID, callID string) error
 	ownerCallStatusFn     func(ctx context.Context, deviceID string) (gateway.CallStatusResponse, error)
 	ownerCallHangupWait   time.Duration
+	adminCopilotFn        func(ctx context.Context, req ai.AdminCopilotRequest) (ai.AdminCopilotResponse, error)
 }
 
 func NewServer(cfg *config.Config, pool *pgxpool.Pool, authSvc *auth.Service, gw gateway.WhatsAppGateway, hub *ws.Hub) *Server {
@@ -194,6 +195,10 @@ func (s *Server) buildRouter() chi.Router {
 
 				// F06 AI, Knowledge Base & Order Brief
 				ow.Post("/inbox/conversations/{id}/ai-draft", s.handleGenerateAIDraft)
+				ow.Get("/inbox/admin-copilot/messages", s.handleListAdminCopilotMessages)
+				ow.Delete("/inbox/admin-copilot/messages", s.handleClearAdminCopilotMessages)
+				ow.Post("/inbox/admin-copilot/ask", s.handleAskAdminCopilot)
+				ow.Post("/inbox/admin-copilot/messages/{id}/action", s.handleAdminCopilotAction)
 				ow.Post("/ai-runs/{id}/approve", s.handleApproveAIDraft)
 				ow.Post("/ai-runs/{id}/cancel", s.handleCancelAIDraft)
 				ow.Get("/ai-runs", s.handleListAIRuns)

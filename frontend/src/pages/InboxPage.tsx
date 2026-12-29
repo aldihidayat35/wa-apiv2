@@ -43,6 +43,7 @@ import { CartoonAvatar } from '../components/mint/CartoonAvatar';
 import { FileAttachmentCard } from '../components/mint/FileAttachmentCard';
 import { PopSelect } from '../components/mint/PopSelect';
 import { OrderControlPanel } from '../components/orders/OrderControlPanel';
+import { AdminCopilotPanel } from '../components/inbox/AdminCopilotPanel';
 
 interface GowaDevice {
   id: string;
@@ -2070,8 +2071,9 @@ export function InboxPage() {
           </div>
         </section>
 
-        {/* Panel 3: Manajemen Pesanan (Order Hub) */}
-        <section className="pop-card no-scrollbar flex h-[72vh] min-h-0 flex-col overflow-y-auto p-3.5 lg:col-span-4 lg:h-full">
+        {/* Panel 3: Manajemen Pesanan (Atas) + Asisten AI Admin (Bawah) */}
+        <section className="pop-card flex h-[78vh] min-h-0 flex-col overflow-hidden p-0 lg:col-span-4 lg:h-full">
+          <div className="no-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto p-3.5">
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-base font-black">Manajemen Pesanan</h2>
             {((sourceMode === 'live' && activeJID && !activeIsGroup) || (sourceMode === 'sim' && simConvId)) && (
@@ -2479,6 +2481,34 @@ export function InboxPage() {
               })()
             )}
           </div>
+          </div>
+
+          {((sourceMode === 'live' && activeJID && !activeIsGroup) || (sourceMode === 'sim' && simConvId)) && (
+            <AdminCopilotPanel
+              sourceMode={sourceMode}
+              deviceId={sourceMode === 'live' ? deviceId : undefined}
+              chatJID={sourceMode === 'live' ? activeJID : undefined}
+              conversationId={sourceMode === 'sim' ? simConvId : undefined}
+              services={services}
+              orders={activeOrders}
+              onDataMutated={() => {
+                if (sourceMode === 'live' && activeJID) {
+                  void loadLiveMessages(activeJID);
+                  void loadLiveChats(0, false);
+                } else if (sourceMode === 'sim' && simConvId) {
+                  apiFetch<{
+                    orders: OrderSum[];
+                    revisions?: ConvRevisionItem[];
+                  }>(`/api/v1/inbox/conversations/${simConvId}/messages`)
+                    .then((r) => {
+                      setActiveOrders(r.orders || []);
+                      setActiveRevisions(r.revisions || []);
+                    })
+                    .catch(() => {});
+                }
+              }}
+            />
+          )}
         </section>
       </div>
 

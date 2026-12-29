@@ -83,6 +83,11 @@ var aiUsagePurposeCatalog = map[string]aiUsagePurposeMeta{
 		Label:       "Fast-Path (0 Token)",
 		Description: "Respon instan rule-based tanpa memanggil API AI",
 	},
+	"admin_copilot": {
+		Purpose:     "admin_copilot",
+		Label:       "Asisten AI Admin (Panel Kanan)",
+		Description: "Tanya-jawab, ringkasan chat, dan analisis order/revisi dari panel Inbox",
+	},
 }
 
 func usagePurposeLabel(purpose string) (string, string) {
