@@ -110,14 +110,15 @@ func TestQRISFastTrackAndStaleSwitchAndResend(t *testing.T) {
 		t.Fatalf("expected old DP cancelled & new INV-FULL pending, got cancelledOld=%d activeFull=%d", cancelledOld, activeFull)
 	}
 
-	// 2. Client asks "bayarnya ke mana kak?" and "boleh kak kirim qris nya kak" while in MENUNGGU_BAYAR_DP -> MUST emit real QRIS!
+	// 2. 1x-only anti-duplicate lock: after QRIS is already emitted, routine asks must NOT resend duplicates;
+	// explicit "kirim ulang qris nya kak" DOES resend once!
 	r2a, err := srv.runStage1Turn(ctx, brandID, cv1, c1, dev, j1, "Joki35 Repro", "QFT-2A", "bayarnya ke mana kak?", nil, true)
-	if err != nil || !r2a.QRISSent || r2a.QRISAmount != 10000 {
-		t.Fatalf("expected immediate QRIS re-send on 'bayarnya ke mana kak?', got res=%+v err=%v", r2a, err)
+	if err != nil || r2a.QRISSent {
+		t.Fatalf("expected NO duplicate QRIS on 'bayarnya ke mana kak?' after QRIS already sent, got res=%+v err=%v", r2a, err)
 	}
-	r2b, err := srv.runStage1Turn(ctx, brandID, cv1, c1, dev, j1, "Joki35 Repro", "QFT-2B", "boleh kak kirim qris nya kak", nil, true)
+	r2b, err := srv.runStage1Turn(ctx, brandID, cv1, c1, dev, j1, "Joki35 Repro", "QFT-2B", "kirim ulang qris nya kak", nil, true)
 	if err != nil || !r2b.QRISSent || r2b.QRISAmount != 10000 {
-		t.Fatalf("expected immediate QRIS re-send on 'boleh kak kirim qris nya kak', got res=%+v err=%v", r2b, err)
+		t.Fatalf("expected immediate QRIS re-send on explicit 'kirim ulang qris nya kak', got res=%+v err=%v", r2b, err)
 	}
 
 	// 3. Brand-new CEK-TURNITIN order with PDF attached -> instant QRIS Rp10.000 on Turn 1!

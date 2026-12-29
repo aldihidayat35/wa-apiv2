@@ -1024,7 +1024,48 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 	}
 
 	dev := strings.TrimSpace(deviceID)
-	gwMsgID, sendErr := s.sendOutboundStageText(ctx, convBrandID, convID, dev, waJID, out.DraftReply, "ai")
+	var (
+		gwMsgID string
+		sendErr error
+	)
+	// Anti-fake-QRIS guard: if the LLM reply promises/directs QRIS payment AND there is an unpaid
+	// order with dp_qris_sent_at IS NULL and valid DP/full amount, emit 1 single Dynamic QRIS image bubble
+	// using the reply as its caption instead of sending an empty text promise!
+	if looksLikeQRISPromiseText(out.DraftReply) {
+		var pOrdID uuid.UUID
+		var pOrdCode string
+		var pNet, pDP int64
+		var pSentAt *time.Time
+		if qerr := s.pool.QueryRow(ctx, `
+			SELECT id, order_code, COALESCE(net_amount,0), COALESCE(dp_offered_amount, dp_amount, 0), dp_qris_sent_at
+			FROM orders
+			WHERE brand_id = $1 AND conversation_id = $2
+			  AND status IN ('draft','awaiting_initial_payment') AND COALESCE(payment_status,'unpaid') = 'unpaid'
+			ORDER BY updated_at DESC LIMIT 1
+		`, convBrandID, convID).Scan(&pOrdID, &pOrdCode, &pNet, &pDP, &pSentAt); qerr == nil && pSentAt == nil {
+			emitAmt := pDP
+			if emitAmt <= 0 {
+				emitAmt = pNet
+			}
+			if emitAmt >= 1000 {
+				isFull := pNet > 0 && emitAmt >= pNet
+				if qid, _, alreadySent, qsendErr := s.emitDPQRISWithCaptionOnce(ctx, convBrandID, convID, pOrdID, pOrdCode, dev, waJID, emitAmt, isFull, out.DraftReply, false); qsendErr == nil && !alreadySent {
+					gwMsgID = qid
+				} else if alreadySent {
+					gwMsgID, sendErr = s.sendOutboundStageText(ctx, convBrandID, convID, dev, waJID, out.DraftReply, "ai")
+				} else {
+					slog.Warn("ai_auto.qris_promise_guard_failed", "order_id", pOrdID, "err", qsendErr)
+					gwMsgID, sendErr = s.sendOutboundStageText(ctx, convBrandID, convID, dev, waJID, out.DraftReply, "ai")
+				}
+			} else {
+				gwMsgID, sendErr = s.sendOutboundStageText(ctx, convBrandID, convID, dev, waJID, out.DraftReply, "ai")
+			}
+		} else {
+			gwMsgID, sendErr = s.sendOutboundStageText(ctx, convBrandID, convID, dev, waJID, out.DraftReply, "ai")
+		}
+	} else {
+		gwMsgID, sendErr = s.sendOutboundStageText(ctx, convBrandID, convID, dev, waJID, out.DraftReply, "ai")
+	}
 	if sendErr != nil {
 		if ctx.Err() == context.Canceled {
 			_, _ = s.pool.Exec(context.Background(), `UPDATE ai_runs SET status='cancelled', error_message='Dibatalkan saat kirim karena pesan baru' WHERE id=$1`, runID)
@@ -1039,6 +1080,27 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 		"event": "message", "device_id": dev, "chat_jid": waJID, "message_id": gwMsgID, "origin": "ai",
 	}}, "owner")
 	return nil
+}
+
+func looksLikeQRISPromiseText(body string) bool {
+	low := normalizeQRISSpelling(strings.ToLower(strings.TrimSpace(body)))
+	if low == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"qris-nya langsung kami kirim",
+		"qrisnya langsung kami kirim",
+		"langsung kami kirim qris",
+		"langsung kami kirimkan qris",
+		"ini qris",
+		"berikut qris",
+		"kirim qris sekarang",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 type errString string

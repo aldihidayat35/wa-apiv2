@@ -309,14 +309,27 @@ func TestCustomOrderPricingAndQRISFlow(t *testing.T) {
 	`, convIDA).Scan(&stagedStage, &stagedNet, &stagedDP); err != nil {
 		t.Fatalf("expected custom order staged, got err=%v", err)
 	}
-	if stagedStage != StageMenungguSetujuDP || stagedNet != 100000 || stagedDP != 10000 {
+	if stagedStage != StageMenungguBayarDP || stagedNet != 100000 || stagedDP != 10000 {
 		t.Fatalf("unexpected staged custom order: stage=%s net=%d dp=%d", stagedStage, stagedNet, stagedDP)
 	}
 
-	// Client replies "boleh kak,kirim ke mana kak" -> MUST send real QRIS PNG via /send/image!
+	// Owner reply already emitted 1 Dynamic QRIS PNG bubble immediately!
 	mu.Lock()
+	var initialImgCount int
+	var initialImgCaption string
+	for _, m := range sent {
+		if m.Kind == "image" && m.Phone == custJIDA {
+			initialImgCount++
+			initialImgCaption = m.Caption
+		}
+	}
 	sent = nil
 	mu.Unlock()
+	if initialImgCount != 1 || !strings.Contains(initialImgCaption, "10.000") && !strings.Contains(strings.ToLower(initialImgCaption), "dp") {
+		t.Fatalf("expected 1 Dynamic QRIS PNG emitted directly with Owner pricing reply, got count=%d caption=%q", initialImgCount, initialImgCaption)
+	}
+
+	// Routine follow-up after QRIS already sent MUST NOT emit a duplicate QRIS.
 	err = srv.processDebouncedInboundBatch(ctx, debouncedBatch{
 		BatchID:          uuid.New(),
 		BufferKey:        devID + ":" + convIDA.String(),
@@ -328,7 +341,35 @@ func TestCustomOrderPricingAndQRISFlow(t *testing.T) {
 		Messages:         []debouncedMessage{{ID: uuid.New(), GatewayMessageID: "CLI-CQ-PAY-1", Body: "boleh kak,kirim ke mana kak"}},
 	})
 	if err != nil {
-		t.Fatalf("client approval batch failed: %v", err)
+		t.Fatalf("client follow-up batch failed: %v", err)
+	}
+
+	mu.Lock()
+	var dupImgCount int
+	for _, m := range sent {
+		if m.Kind == "image" && m.Phone == custJIDA {
+			dupImgCount++
+		}
+	}
+	sent = nil
+	mu.Unlock()
+	if dupImgCount != 0 {
+		t.Fatalf("expected NO duplicate QRIS on routine follow-up after 1-bubble send, got %d", dupImgCount)
+	}
+
+	// Explicit resend request MUST re-emit QRIS PNG once!
+	err = srv.processDebouncedInboundBatch(ctx, debouncedBatch{
+		BatchID:          uuid.New(),
+		BufferKey:        devID + ":" + convIDA.String(),
+		ConvID:           convIDA,
+		DeviceID:         devID,
+		ChatJID:          custJIDA,
+		CombinedBody:     "kirim ulang qris nya kak",
+		LastGatewayMsgID: "CLI-CQ-RESEND-1",
+		Messages:         []debouncedMessage{{ID: uuid.New(), GatewayMessageID: "CLI-CQ-RESEND-1", Body: "kirim ulang qris nya kak"}},
+	})
+	if err != nil {
+		t.Fatalf("client resend batch failed: %v", err)
 	}
 
 	mu.Lock()

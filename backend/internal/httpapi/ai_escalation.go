@@ -744,33 +744,82 @@ func (s *Server) tryHandleOwnerEscalationReply(ctx context.Context, p waHookPayl
 		return true, map[string]any{"status": "owner_escalation_polish_failed", "escalation_id": escID, "error": perr.Error()}, http.StatusOK
 	}
 
-	// Parse Owner pricing BEFORE sending to client so auto-calculated DP (when Owner gives total only)
-	// is included cleanly in the message delivered to the client.
+	// Parse Owner pricing BEFORE sending to client so auto-calculated DP (when Owner gives total only,
+	// including from unknown_info / fallback_owner escalations like "45k") is included cleanly
+	// and emitted as 1 single Dynamic QRIS image bubble with the polished text as caption.
 	var (
 		hasPricing bool
 		totalAmt   int64
 		dpAmt      int64
 		autoDP     bool
 	)
-	if escReason == "needs_owner_price" {
+	if escReason == "needs_owner_price" || escReason == "unknown_info" || escReason == "fallback_owner" {
 		var brandPaySettings []byte
 		_ = s.pool.QueryRow(ctx, `SELECT payment_settings FROM brands WHERE id = $1`, brandID).Scan(&brandPaySettings)
 		totalAmt, dpAmt, autoDP, hasPricing = parseOwnerFlexiblePricing(ownerGuidance, polished, brandPaySettings)
 		if hasPricing && autoDP {
 			pLow := strings.ToLower(polished)
 			if !strings.Contains(pLow, "dp") && !strings.Contains(pLow, "lunas") {
-				polished = strings.TrimSpace(polished) + fmt.Sprintf("\n\nUntuk DP-nya %s ya Kak, sisanya setelah selesai. Kalau oke, langsung kami kirim QRIS-nya.", formatRupiahID(dpAmt))
+				polished = strings.TrimSpace(polished) + fmt.Sprintf("\n\nUntuk DP-nya %s ya Kak, sisanya setelah selesai.", formatRupiahID(dpAmt))
+			} else if !strings.Contains(pLow, strings.ToLower(formatRupiahID(dpAmt))) && !strings.Contains(pLow, "rp") {
+				polished = strings.TrimSpace(polished) + fmt.Sprintf(" (DP %s, sisanya setelah selesai).", formatRupiahID(dpAmt))
 			}
 		}
 	} else {
 		totalAmt, dpAmt, hasPricing = parseCustomPriceAndDP(ownerGuidance, polished)
 	}
 
+	// Stage the order first when Owner gave pricing so we can emit 1 single QRIS bubble directly (no separate text bubble!).
+	var (
+		stagedOrderID   uuid.UUID
+		stagedOrderCode string
+		stagedClientNum int
+		orderNote       string
+		qrisEmitted     bool
+		outGWID         string
+		serr            error
+	)
+	if hasPricing && dpAmt > 0 {
+		customTitle := deriveCustomOrderTitle(question, polished, summary)
+		if oid, ocode, cNum, oerr := s.upsertCustomOrderForDPOffer(ctx, brandID, convID, custID, customTitle, totalAmt, dpAmt, question); oerr == nil {
+			stagedOrderID = oid
+			stagedOrderCode = ocode
+			stagedClientNum = cNum
+			ordLabel := formatClientOrderLabel(stagedClientNum, customTitle, "")
+			if ordLabel == "" {
+				ordLabel = customTitle
+			}
+			dpTag := ""
+			if autoDP {
+				dpTag = " (DP otomatis 20–30%)"
+			}
+			orderNote = fmt.Sprintf("\n📋 Harga difixkan (%s • Total %s • DP %s%s).", ordLabel, formatRupiahID(totalAmt), formatRupiahID(dpAmt), dpTag)
+		} else {
+			slog.Warn("custom order upsert from owner reply failed", "escalation_id", escID, "conv_id", convID, "err", oerr)
+		}
+	}
+
 	sendOrigin := "ai"
 	if convAIMode == "manual" {
 		sendOrigin = "owner_ui"
 	}
-	outGWID, serr := s.sendOutboundStageText(ctx, brandID, convID, convDeviceID, clientWAJID, polished, sendOrigin)
+	if stagedOrderID != uuid.Nil && dpAmt > 0 {
+		isFull := dpAmt >= totalAmt && totalAmt > 0
+		if qid, _, alreadySent, qerr := s.emitDPQRISWithCaptionOnce(ctx, brandID, convID, stagedOrderID, stagedOrderCode, convDeviceID, clientWAJID, dpAmt, isFull, polished, false); qerr == nil {
+			qrisEmitted = !alreadySent
+			outGWID = qid
+			if !alreadySent {
+				orderNote += " QRIS langsung terkirim (1 bubble)."
+			} else {
+				orderNote += " (QRIS sudah pernah dikirim sebelumnya, tidak dikirim ulang)."
+			}
+		} else {
+			slog.Warn("owner escalation 1-bubble QRIS failed, falling back to text", "escalation_id", escID, "order_id", stagedOrderID, "err", qerr)
+			outGWID, serr = s.sendOutboundStageText(ctx, brandID, convID, convDeviceID, clientWAJID, polished, sendOrigin)
+		}
+	} else {
+		outGWID, serr = s.sendOutboundStageText(ctx, brandID, convID, convDeviceID, clientWAJID, polished, sendOrigin)
+	}
 	if serr != nil {
 		slog.Warn("owner escalation send to client failed", "escalation_id", escID, "conv_id", convID, "err", serr)
 		_, _ = s.pool.Exec(ctx, `
@@ -789,26 +838,7 @@ func (s *Server) tryHandleOwnerEscalationReply(ctx context.Context, p waHookPayl
 		WHERE conversation_id = $1 AND status = 'sent'
 	`, convID)
 	s.markOwnerCallReminderAnswered(ctx, "ai_escalation", escID)
-
-	// Stage the order immediately in MENUNGGU_SETUJU_DP with Owner's fixed price & DP
-	// so client approval emits a real Dynamic QRIS card with the verified amount.
-	orderNote := ""
-	if hasPricing && dpAmt > 0 {
-		customTitle := deriveCustomOrderTitle(question, polished, summary)
-		if _, _, cNum, oerr := s.upsertCustomOrderForDPOffer(ctx, brandID, convID, custID, customTitle, totalAmt, dpAmt, question); oerr == nil {
-			ordLabel := formatClientOrderLabel(cNum, customTitle, "")
-			if ordLabel == "" {
-				ordLabel = customTitle
-			}
-			dpTag := ""
-			if autoDP {
-				dpTag = " (DP otomatis 20–30%)"
-			}
-			orderNote = fmt.Sprintf("\n📋 Harga difixkan (%s • Total %s • DP %s%s). Jika klien setuju, QRIS DP otomatis terkirim.", ordLabel, formatRupiahID(totalAmt), formatRupiahID(dpAmt), dpTag)
-		} else {
-			slog.Warn("custom order upsert from owner reply failed", "escalation_id", escID, "conv_id", convID, "err", oerr)
-		}
-	}
+	_ = qrisEmitted
 
 	runID := uuid.New()
 	sOut := ai.StructuredResponse{

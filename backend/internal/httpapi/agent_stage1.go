@@ -356,10 +356,31 @@ func isUpfrontCheckOrderIntent(msg string) bool {
 	return true
 }
 
-var qrisTypoRe = regexp.MustCompile(`\bq(?:i+r+i*s+|r+i+s+s+|rs)(nya)?\b`)
+var (
+	qrisTypoRe    = regexp.MustCompile(`\bq(?:i+r+i*s+|r+i+s+s+|rs)(nya)?\b`)
+	qrStandaloneRe = regexp.MustCompile(`\bqr(nya)?\b`)
+)
 
 func normalizeQRISSpelling(low string) string {
-	return qrisTypoRe.ReplaceAllString(low, "qris$1")
+	s := qrisTypoRe.ReplaceAllString(low, "qris$1")
+	return qrStandaloneRe.ReplaceAllString(s, "qris$1")
+}
+
+func isExplicitQRISResendRequest(msg string) bool {
+	low := normalizeQRISSpelling(strings.ToLower(strings.TrimSpace(msg)))
+	if low == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"kirim ulang qris", "kirim lagi qris", "minta qris lagi", "qris ulang", "qris lagi",
+		"qrisnya hilang", "qris nya hilang", "qris tidak muncul", "qris nya tidak muncul",
+		"qris ga muncul", "qris gak muncul", "minta ulang qris", "resend qris",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func isPaymentDestinationRequest(msg string) bool {
@@ -387,10 +408,11 @@ func isPaymentDestinationRequest(msg string) bool {
 		"transfer ke mana", "transfer kemana",
 		"tf ke mana", "tf kemana",
 		"no rek", "nomor rekening", "rekeningnya", "minta rek", "kirim rek",
+		"ada qris", "punya qris",
 		"minta qris", "kirim qris", "qris nya", "qrisnya", "mana qris", "scan qris",
 		"pake qris", "pakai qris", "make qris", "bayar qris", "via qris", "lewat qris",
 		"qris kak", "qris min", "qris dong", "qris aja", "qris ya", "mau qris", "boleh qris",
-		"kirimkan qris", "barcode qris", "minta barcode", "kirim barcode", "kode qris", "kode qr",
+		"kirimkan qris", "barcode qris", "minta barcode", "kirim barcode", "kode qris",
 	} {
 		if strings.Contains(low, kw) {
 			return true
@@ -1719,6 +1741,108 @@ func (s *Server) sendOutboundStageForm(ctx context.Context, brandID, convID uuid
 	}
 	gwID, err := s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, caption, "ai")
 	return gwID, caption, err
+}
+
+// emitDPQRISWithCaptionOnce atomically locks the order, ensures an invoice for dpAmt exists,
+// sends ONE single Dynamic QRIS image bubble with the provided caption, and stamps dp_qris_sent_at.
+// When forceResend is false, returns alreadySent=true without emitting a duplicate QRIS if dp_qris_sent_at is already set.
+func (s *Server) emitDPQRISWithCaptionOnce(
+	ctx context.Context,
+	brandID, convID, orderID uuid.UUID,
+	orderCode, deviceID, waJID string,
+	dpAmt int64,
+	isFull bool,
+	caption string,
+	forceResend bool,
+) (msgID string, invCode string, alreadySent bool, err error) {
+	if s.pool == nil || orderID == uuid.Nil || dpAmt <= 0 {
+		return "", "", false, fmt.Errorf("data order/nominal QRIS tidak valid")
+	}
+	tx, terr := s.pool.Begin(ctx)
+	if terr != nil {
+		return "", "", false, terr
+	}
+	var lockedStage string
+	var lockedQRISSentAt *time.Time
+	var lockedNet int64
+	if qerr := tx.QueryRow(ctx, `
+		SELECT COALESCE(agent_stage,''), dp_qris_sent_at, COALESCE(net_amount, 0)
+		FROM orders WHERE id = $1 FOR UPDATE
+	`, orderID).Scan(&lockedStage, &lockedQRISSentAt, &lockedNet); qerr != nil {
+		_ = tx.Rollback(ctx)
+		return "", "", false, qerr
+	}
+	if lockedQRISSentAt != nil && !forceResend {
+		_ = tx.Rollback(ctx)
+		return "", "", true, nil
+	}
+	if isFull || (lockedNet > 0 && dpAmt >= lockedNet) {
+		isFull = true
+	}
+	invType := "dp"
+	invPrefix := "INV-DP"
+	if isFull {
+		invType = "full"
+		invPrefix = "INV-FULL"
+	}
+	_, _ = tx.Exec(ctx, `
+		UPDATE invoices SET status = 'cancelled', updated_at = NOW()
+		WHERE order_id = $1 AND invoice_type IN ('dp','full') AND status IN ('created','pending')
+		  AND (amount <> $2 OR invoice_type <> $3)
+	`, orderID, dpAmt, invType)
+	var invID uuid.UUID
+	if ierr := tx.QueryRow(ctx, `
+		SELECT id, invoice_code FROM invoices
+		WHERE order_id = $1 AND invoice_type = $2 AND amount = $3 AND status IN ('created','pending')
+		ORDER BY created_at DESC LIMIT 1
+	`, orderID, invType, dpAmt).Scan(&invID, &invCode); ierr != nil {
+		invID = uuid.New()
+		invCode = fmt.Sprintf("%s-%s", invPrefix, strings.ToUpper(invID.String()[:6]))
+		payURL := fmt.Sprintf("http://127.0.0.1:%d/pay-sim/%s", s.cfg.Port, invCode)
+		exp := time.Now().UTC().Add(24 * time.Hour)
+		if _, perr := tx.Exec(ctx, `
+			INSERT INTO invoices (id, brand_id, order_id, invoice_code, invoice_type, amount, currency, status, provider, payment_url, expires_at)
+			VALUES ($1,$2,$3,$4,$5,$6,'IDR','pending','qris_manual_acc',$7,$8)
+		`, invID, brandID, orderID, invCode, invType, dpAmt, payURL, exp); perr != nil {
+			_ = tx.Rollback(ctx)
+			return "", "", false, perr
+		}
+	}
+	now := time.Now().UTC()
+	prevStage := lockedStage
+	if prevStage == "" {
+		prevStage = StageMenungguSetujuDP
+	}
+	_, _ = tx.Exec(ctx, `
+		UPDATE orders
+		SET agent_stage = $2,
+		    status = CASE WHEN status = 'draft' THEN 'awaiting_initial_payment' ELSE status END,
+		    dp_amount = $3,
+		    dp_offered_amount = $3,
+		    dp_offered_at = COALESCE(dp_offered_at, $4),
+		    dp_qris_sent_at = $4,
+		    last_question_type = 'await_payment',
+		    updated_at = $4
+		WHERE id = $1
+	`, orderID, StageMenungguBayarDP, dpAmt, now)
+	if cerr := tx.Commit(ctx); cerr != nil {
+		return "", "", false, cerr
+	}
+	finalCaption := strings.TrimSpace(caption)
+	if finalCaption == "" {
+		if isFull {
+			finalCaption = fmt.Sprintf("Ini QRIS untuk pembayaran lunas %s ya Kak. Kalau sudah bayar, kabari kami ya.", formatRupiahID(dpAmt))
+		} else {
+			finalCaption = fmt.Sprintf("Ini QRIS untuk DP %s, Kak. Kalau sudah bayar, kabari kami, ya.", formatRupiahID(dpAmt))
+		}
+	}
+	qrisMsgID, qerr := s.sendOutboundStageQRISWithCaption(ctx, convID, deviceID, waJID, orderID, orderCode, invCode, brandID, dpAmt, finalCaption)
+	if qerr != nil {
+		_, _ = s.pool.Exec(ctx, `UPDATE orders SET agent_stage=$2, dp_qris_sent_at=$3 WHERE id=$1`, orderID, prevStage, lockedQRISSentAt)
+		return "", "", false, qerr
+	}
+	_, _ = s.pool.Exec(ctx, `UPDATE orders SET dp_qris_message_id=$2, updated_at=NOW() WHERE id=$1`, orderID, qrisMsgID)
+	return qrisMsgID, invCode, false, nil
 }
 
 func (s *Server) sendOutboundStageQRIS(ctx context.Context, convID uuid.UUID, deviceID, waJID string, orderID uuid.UUID, orderCode, invCode string, brandID uuid.UUID, amount int64) (string, error) {
@@ -3676,11 +3800,11 @@ func (s *Server) runStage1Turn(
 				}
 			}
 
-			// If client asks where to pay or asks to send QRIS while already in MENUNGGU_BAYAR_DP,
-			// first reconcile any stale generic "Tugas Custom" (service_id IS NULL) draft against recent inbound messages
-			// (e.g. client mentioned "cek turnitin" moments ago before asking "mana qris nya kak"),
-			// then ALWAYS emit the real Dynamic QRIS image immediately (never let LLM write a fake promise!).
-			if isPaymentDestinationRequest(trimmed) || (dpQRISSentAt == nil && isDPApprovalAnswer(trimmed)) {
+			// In MENUNGGU_BAYAR_DP, enforce 1x-only QRIS per order:
+			// emit QRIS ONLY if dp_qris_sent_at IS NULL OR client explicitly asks to resend QRIS/QR.
+			// Routine follow-ups ("oke", "siap", "kesini langsung kak?", "ada qr kak?") after QRIS was already sent
+			// must NEVER send duplicate QRIS cards.
+			if dpQRISSentAt == nil && (isPaymentDestinationRequest(trimmed) || isDPApprovalAnswer(trimmed)) || isExplicitQRISResendRequest(trimmed) {
 				if resolvedSvcID == uuid.Nil || strings.EqualFold(strings.TrimSpace(orderTitle), "Tugas Custom") {
 					if mRows, merr := s.pool.Query(ctx, `
 						SELECT COALESCE(body, '') FROM messages
@@ -4338,21 +4462,39 @@ func (s *Server) attemptAtomicDPOffer(
 	}
 
 	dpStr := formatRupiahID(dpAmt)
-	fallback := fmt.Sprintf("Oke, Kak. Untuk pesanan ini DP-nya %s, ya. Sisanya dibayar setelah tugasnya selesai.", dpStr)
+	fallback := fmt.Sprintf("Oke Kak, untuk pesanan ini DP-nya %s ya, sisanya dibayar setelah tugasnya selesai. Ini QRIS-nya, kalau sudah bayar kabari kami ya 😊", dpStr)
 	stageCtx := map[string]any{
-		"stage":               StageMenungguSetujuDP,
-		"action":              "offer_dp",
+		"stage":               StageMenungguBayarDP,
+		"action":              "offer_dp_with_qris",
 		"exact_dp_amount_str": dpStr,
-		"instruction":         "Tawarkan DP tepat sebesar exact_dp_amount_str dan jelaskan sisa dibayar setelah tugas selesai. Jangan kirim QRIS sebelum disetujui.",
+		"instruction":         "Tulis 1-2 kalimat singkat & ramah sebagai caption gambar QRIS: sebutkan DP tepat sebesar exact_dp_amount_str, jelaskan sisa dibayar setelah selesai, dan minta kabari setelah transfer. Jangan menulis 'mau lanjut?' karena gambar QRIS langsung dikirim bersama teks ini.",
 	}
 	if fullUpfront {
-		fallback = fmt.Sprintf("Untuk pembayarannya di awal ya Kak sebesar %s, silakan payment ya. Kalau sudah oke, langsung kami kirim QRIS-nya.", dpStr)
+		fallback = fmt.Sprintf("Untuk pembayarannya di awal ya Kak sebesar %s. Ini QRIS-nya, kalau sudah bayar kabari kami ya 😊", dpStr)
 		stageCtx["payment_mode"] = "full_upfront"
-		stageCtx["instruction"] = "Jelaskan secara singkat & ramah bahwa untuk pembayarannya di awal sebesar exact_dp_amount_str (jangan pakai frasa kaku 'wajib lunas di awal' atau 'tanpa DP'). Jangan kirim QRIS sebelum disetujui."
+		stageCtx["instruction"] = "Tulis 1-2 kalimat singkat & ramah sebagai caption gambar QRIS: jelaskan pembayarannya di awal sebesar exact_dp_amount_str (jangan pakai frasa kaku 'wajib lunas di awal' atau 'tanpa DP'). Jangan menulis 'mau lanjut?' karena gambar QRIS langsung dikirim bersama teks ini."
 	}
 	reply := s.composeStageReplyWithAI(ctx, brandID, convID, uuid.Nil, deviceID, waJID, custName, "", stageCtx, fallback)
 	if autoSend {
-		_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+		qrisMsgID, _, alreadySent, qerr := s.emitDPQRISWithCaptionOnce(ctx, brandID, convID, orderID, orderCode, deviceID, waJID, dpAmt, fullUpfront, reply, false)
+		if qerr != nil {
+			slog.Warn("stage1.dp_qris_1bubble_fallback_text", "order_id", orderID, "err", qerr)
+			_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+		} else if !alreadySent {
+			res.Stage = StageMenungguBayarDP
+			res.QRISSent = true
+			res.QRISAmount = dpAmt
+			res.QRISMsgID = qrisMsgID
+			res.ReplyText = reply
+			res.Intent = "stage1_dp_qris_sent"
+			if strings.TrimSpace(eventID) != "" {
+				_, _ = s.pool.Exec(ctx, `
+					UPDATE agent_inbound_events SET order_id = $3, action_taken = 'stage1_dp_qris_sent'
+					WHERE gateway_account = $1 AND gateway_message_id = $2
+				`, deviceID, eventID, orderID)
+			}
+			return res, nil
+		}
 	}
 	if strings.TrimSpace(eventID) != "" {
 		_, _ = s.pool.Exec(ctx, `
