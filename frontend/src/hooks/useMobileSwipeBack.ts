@@ -58,12 +58,16 @@ export function useMobileSwipeBack(opts: { enabled: boolean; onBack: () => void 
     axis: 'none',
   });
 
+  const reset = () => {
+    stateRef.current.active = false;
+    stateRef.current.axis = 'none';
+    setDragX(0);
+    setIsDragging(false);
+  };
+
   useEffect(() => {
     if (!enabled) {
-      stateRef.current.active = false;
-      stateRef.current.axis = 'none';
-      setDragX(0);
-      setIsDragging(false);
+      reset();
     }
   }, [enabled]);
 
@@ -128,6 +132,7 @@ export function useMobileSwipeBack(opts: { enabled: boolean; onBack: () => void 
   return {
     dragX,
     isDragging,
+    reset,
     handlers: {
       onTouchStart,
       onTouchMove,

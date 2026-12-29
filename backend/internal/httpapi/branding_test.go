@@ -194,7 +194,7 @@ func TestBrandingUploadLogoAndDynamicHTMLInjection(t *testing.T) {
 	if !strings.Contains(htmlOut, "<title>Jokiin Pro · Studio Akademik</title>") {
 		t.Fatalf("missing dynamic title in HTML: %s", htmlOut)
 	}
-	if !strings.Contains(htmlOut, `apple-touch-icon`) || !strings.Contains(htmlOut, `#A7F3D0`) || !strings.Contains(htmlOut, `/manifest.webmanifest?v=`) {
+	if !strings.Contains(htmlOut, `apple-touch-icon`) || !strings.Contains(htmlOut, `content="#FFFBF2"`) || !strings.Contains(htmlOut, `/manifest.webmanifest?v=`) {
 		t.Fatalf("missing dynamic PWA head tags in HTML: %s", htmlOut)
 	}
 

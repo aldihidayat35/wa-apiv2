@@ -60,7 +60,7 @@ export function applyDocumentBranding(b: AppBranding) {
   if (document.title !== title) {
     document.title = title;
   }
-  upsertMeta('theme-color', b.theme_color || '#B8F2C6');
+  upsertMeta('theme-color', b.background_color || '#FFFBF2');
   upsertMeta('apple-mobile-web-app-title', b.app_name || 'Ping!');
   upsertMeta('apple-mobile-web-app-capable', 'yes');
   upsertMeta('mobile-web-app-capable', 'yes');

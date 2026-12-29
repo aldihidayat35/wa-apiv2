@@ -630,7 +630,7 @@ func (s *Server) handleWebManifest(w http.ResponseWriter, r *http.Request) {
 		"display":          "standalone",
 		"display_override": []string{"standalone", "minimal-ui"},
 		"orientation":      "portrait-primary",
-		"theme_color":      b.ThemeColor,
+		"theme_color":      b.BackgroundColor,
 		"background_color": b.BackgroundColor,
 		"icons": []map[string]string{
 			{"src": "/api/v1/branding/icon/192?v=" + ver, "sizes": "192x192", "type": "image/png", "purpose": "any"},
@@ -746,10 +746,10 @@ func (s *Server) renderDynamicIndexHTML(ctx context.Context, rawHTML string) str
 	ver := strconv.FormatInt(b.LogoVersion, 10)
 	title := html.EscapeString(b.AppName + " · " + b.WorkspaceName)
 	appEsc := html.EscapeString(b.AppName)
-	themeEsc := html.EscapeString(b.ThemeColor)
+	statusBarEsc := html.EscapeString(b.BackgroundColor)
 
 	headTags := strings.Join([]string{
-		fmt.Sprintf(`<meta name="theme-color" content="%s" />`, themeEsc),
+		fmt.Sprintf(`<meta name="theme-color" content="%s" />`, statusBarEsc),
 		`<meta name="apple-mobile-web-app-capable" content="yes" />`,
 		`<meta name="mobile-web-app-capable" content="yes" />`,
 		`<meta name="apple-mobile-web-app-status-bar-style" content="default" />`,

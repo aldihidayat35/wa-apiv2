@@ -131,7 +131,24 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const prevIsInboxRef = useRef(isInbox);
   const [profileOpen, setProfileOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
+  const profileRef = useRef<HTMLDivElement | null>(null);
+  const notifRef = useRef<HTMLDivElement | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
+
+  useEffect(() => {
+    if (!profileOpen && !notifOpen) return;
+    const onOutside = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (profileOpen && profileRef.current && !profileRef.current.contains(target)) {
+        setProfileOpen(false);
+      }
+      if (notifOpen && notifRef.current && !notifRef.current.contains(target)) {
+        setNotifOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onOutside);
+    return () => document.removeEventListener('mousedown', onOutside);
+  }, [profileOpen, notifOpen]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [notifs, setNotifs] = useState<Array<{ id: string; brand_name?: string; brand_color?: string; title: string; body: string; is_read: boolean }>>([]);
 
@@ -326,14 +343,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className={cn('flex flex-col bg-paper text-ink', isInbox ? 'h-[100dvh] overflow-hidden' : 'min-h-screen')}>
-      {/* Header (fixed top, mint) */}
-      <header className="fixed left-0 right-0 top-0 z-40 flex h-[72px] items-center justify-between border-b-2 border-ink bg-mint px-3 sm:px-5 lg:h-[82px]">
-        <div className="flex min-w-0 items-center gap-2.5 sm:gap-3.5">
+      {/* Warm page-color mask behind floating header so scrolling content never peeks above/around rounded corners */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed left-0 right-0 top-0 z-[39] h-[calc(82px+env(safe-area-inset-top))] bg-paper lg:h-[96px]"
+      />
+
+      {/* Floating Header (rounded all 4 corners, spaced from top & sides) */}
+      <header className="fixed left-2.5 right-2.5 top-[calc(0.5rem+env(safe-area-inset-top))] z-40 flex h-[64px] items-center justify-between gap-2 rounded-[18px] border-2 border-ink bg-mint px-2.5 shadow-pop sm:px-4 lg:left-3.5 lg:right-3.5 lg:top-3 lg:h-[74px] lg:px-5">
+        <div className="flex min-w-0 items-center gap-2 sm:gap-3">
           <button
             type="button"
             onClick={() => setDrawerOpen(true)}
             aria-label="Buka menu navigasi"
-            className="pop-btn pop-focus flex h-11 w-11 items-center justify-center bg-paper lg:hidden"
+            className="pop-btn pop-focus flex h-10 w-10 shrink-0 items-center justify-center bg-paper lg:hidden"
           >
             <Menu className="h-5 w-5" strokeWidth={2.6} />
           </button>
@@ -341,7 +364,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <button
             type="button"
             onClick={() => navigate(user?.role === 'worker' ? '/worker' : user?.role === 'affiliate' ? '/affiliate' : '/dashboard')}
-            className="pop-focus flex shrink-0 items-center gap-2"
+            className="pop-focus flex min-w-0 shrink items-center gap-2"
           >
             <BrandMark branding={branding} variant="header" />
           </button>
@@ -352,7 +375,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             aria-label={isCollapsed ? 'Perluas sidebar' : 'Ciutkan sidebar'}
             title={isCollapsed ? 'Perluas sidebar' : 'Ciutkan sidebar'}
             aria-pressed={isCollapsed}
-            className="pop-btn pop-focus hidden h-10 w-10 items-center justify-center bg-paper lg:flex"
+            className="pop-btn pop-focus hidden h-10 w-10 shrink-0 items-center justify-center bg-paper lg:flex"
           >
             {isCollapsed ? (
               <PanelLeftOpen className="h-5 w-5" strokeWidth={2.4} />
@@ -361,15 +384,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             )}
           </button>
 
-          <span className="hidden items-center gap-1.5 rounded-full border-2 border-ink bg-mint-soft px-3 py-1 text-[12px] font-extrabold text-ink sm:inline-flex">
+          <span className="hidden items-center gap-1.5 rounded-full border-2 border-ink bg-mint-soft px-3 py-1 text-[12px] font-extrabold text-ink lg:inline-flex">
             <span className="inline-block h-2.5 w-2.5 rounded-full bg-success" />
             WhatsApp API
           </span>
 
-          <span className="hidden h-7 w-[2px] bg-ink/40 sm:inline-block" aria-hidden="true" />
+          <span className="hidden h-7 w-[2px] bg-ink/40 lg:inline-block" aria-hidden="true" />
 
-          {/* Global Multi-Brand Switcher */}
-          <div className="min-w-[164px] max-w-[235px]">
+          {/* Global Multi-Brand Switcher (desktop header; moved inside profile dropdown on mobile) */}
+          <div className="hidden min-w-[164px] max-w-[235px] lg:block">
             <PopSelect
               ariaLabel="Pilih brand aktif"
               value={activeBrandId}
@@ -417,10 +440,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
 
         <div className="flex shrink-0 items-center gap-2 sm:gap-3">
-          {/* Live API Status Pill */}
+          {/* Live API Status Pill (desktop header; inside profile dropdown on mobile) */}
           <span
             className={cn(
-              'hidden items-center gap-1.5 rounded-full border-2 border-ink px-3 py-1.5 text-[13px] font-extrabold shadow-pop-sm sm:inline-flex',
+              'hidden items-center gap-1.5 rounded-full border-2 border-ink px-3 py-1.5 text-[13px] font-extrabold shadow-pop-sm lg:inline-flex',
               gwOnline ? 'bg-success-bg text-success' : 'bg-danger-bg text-danger'
             )}
           >
@@ -429,7 +452,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </span>
 
           {/* Notifications */}
-          <div className="relative">
+          <div ref={notifRef} className="relative">
             <button
               type="button"
               onClick={() => {
@@ -437,7 +460,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 setProfileOpen(false);
               }}
               aria-label={`Notifikasi (${unreadCount} belum dibaca)`}
-              className="pop-btn pop-focus relative flex h-11 w-11 items-center justify-center bg-paper"
+              className="pop-btn pop-focus relative flex h-10 w-10 items-center justify-center bg-paper lg:h-11 lg:w-11"
             >
               <Bell className="h-5 w-5" strokeWidth={2.4} />
               {unreadCount > 0 && (
@@ -486,43 +509,123 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             )}
           </div>
 
-          {/* Help button */}
+          {/* Help button (desktop header; inside profile dropdown on mobile) */}
           <button
             type="button"
             onClick={() => setHelpOpen(true)}
             aria-label="Bantuan"
-            className="pop-btn pop-focus hidden h-11 w-11 items-center justify-center bg-paper sm:flex"
+            className="pop-btn pop-focus hidden h-11 w-11 items-center justify-center bg-paper lg:flex"
           >
             <HelpCircle className="h-5 w-5" strokeWidth={2.4} />
           </button>
 
           {/* Profile dropdown */}
-          <div className="relative">
+          <div ref={profileRef} className="relative">
             <button
               type="button"
               onClick={() => {
                 setProfileOpen((o) => !o);
                 setNotifOpen(false);
               }}
-              className="pop-btn pop-focus flex h-11 items-center gap-2 bg-paper pl-1.5 pr-2.5 sm:pr-3"
+              aria-label="Menu profil"
+              className="pop-btn pop-focus flex h-10 items-center gap-1.5 bg-paper pl-1 pr-2 lg:h-11 lg:gap-2 lg:pl-1.5 lg:pr-3"
             >
-              <CartoonAvatar seed={user?.avatar_seed} name={user?.full_name} size={32} />
-              <span className="hidden text-left leading-tight sm:block">
+              <CartoonAvatar seed={user?.avatar_seed} name={user?.full_name} size={30} />
+              <span className="hidden text-left leading-tight lg:block">
                 <span className="block max-w-[110px] truncate text-[13px] font-black text-ink">{user?.full_name}</span>
                 <span className="block text-[11px] font-bold text-ink/70">{roleLabel}</span>
               </span>
               <ChevronDown className="h-4 w-4 text-ink" strokeWidth={2.5} />
             </button>
             {profileOpen && (
-              <div className="pop-card absolute right-0 mt-2 w-56 p-2 z-50">
-                <div className="border-b border-warm-line px-3 py-2">
+              <div className="pop-card absolute right-0 z-50 mt-2 w-64 max-w-[90vw] p-2.5">
+                <div className="border-b border-warm-line px-2.5 pb-2 pt-1">
                   <div className="truncate text-sm font-black">{user?.full_name}</div>
                   <div className="truncate text-xs font-semibold text-ink/70">{user?.email}</div>
                 </div>
+
+                {/* Mobile-only controls moved out of header to prevent overlap */}
+                <div className="space-y-2 border-b border-warm-line py-2.5 lg:hidden">
+                  <div className="flex items-center justify-between gap-2 px-1">
+                    <span className="text-[11px] font-black uppercase tracking-wide text-ink/60">Status API</span>
+                    <span
+                      className={cn(
+                        'inline-flex items-center gap-1.5 rounded-full border border-ink px-2.5 py-0.5 text-[11px] font-extrabold',
+                        gwOnline ? 'bg-success-bg text-success' : 'bg-danger-bg text-danger'
+                      )}
+                    >
+                      <span className={cn('h-2 w-2 rounded-full border border-ink', gwOnline ? 'bg-[#16A34A]' : 'bg-danger')} />
+                      {gwOnline ? 'API Aktif' : 'Terputus'}
+                    </span>
+                  </div>
+
+                  {brands.length > 0 && (
+                    <div className="space-y-1 px-1">
+                      <div className="text-[11px] font-black uppercase tracking-wide text-ink/60">Pilih Brand</div>
+                      <div className="max-h-36 space-y-1 overflow-y-auto">
+                        {(user?.role === 'owner' || brands.length > 1) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBrandId('all');
+                              setProfileOpen(false);
+                            }}
+                            className={cn(
+                              'flex w-full items-center gap-2 rounded-[9px] border px-2.5 py-1.5 text-left text-xs font-black transition-colors',
+                              activeBrandId === 'all'
+                                ? 'border-ink bg-mint-soft'
+                                : 'border-transparent hover:border-ink/30 hover:bg-paper-muted'
+                            )}
+                          >
+                            <Store className="h-3.5 w-3.5 shrink-0" strokeWidth={2.4} />
+                            <span className="truncate">Semua Brand</span>
+                          </button>
+                        )}
+                        {brands.map((b) => (
+                          <button
+                            key={b.id}
+                            type="button"
+                            onClick={() => {
+                              setBrandId(b.id);
+                              setProfileOpen(false);
+                            }}
+                            className={cn(
+                              'flex w-full items-center gap-2 rounded-[9px] border px-2.5 py-1.5 text-left text-xs font-black transition-colors',
+                              activeBrandId === b.id
+                                ? 'border-ink bg-mint-soft'
+                                : 'border-transparent hover:border-ink/30 hover:bg-paper-muted'
+                            )}
+                          >
+                            <span
+                              className={cn(
+                                'h-2.5 w-2.5 shrink-0 rounded-full border-[1.5px] border-ink',
+                                brandDotClass(b.color_token)
+                              )}
+                            />
+                            <span className="truncate">{b.name}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfileOpen(false);
+                      setHelpOpen(true);
+                    }}
+                    className="pop-focus flex w-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-left text-xs font-extrabold text-ink hover:bg-paper-muted"
+                  >
+                    <HelpCircle className="h-4 w-4" strokeWidth={2.4} />
+                    Bantuan &amp; Tentang
+                  </button>
+                </div>
+
                 <button
                   type="button"
                   onClick={handleLogout}
-                  className="pop-focus mt-1.5 flex w-full items-center gap-2 rounded-[10px] px-3 py-2 text-left text-sm font-extrabold text-danger hover:bg-danger-bg"
+                  className="pop-focus mt-1.5 flex w-full items-center gap-2 rounded-[10px] px-2.5 py-2 text-left text-sm font-extrabold text-danger hover:bg-danger-bg"
                 >
                   <LogOut className="h-4 w-4" strokeWidth={2.4} />
                   Keluar
@@ -536,15 +639,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       {/* Body layout */}
       <div
         className={cn(
-          'flex min-h-0 flex-1 pt-[72px] transition-[padding] duration-200 lg:pt-[82px]',
+          'flex min-h-0 flex-1 pt-[calc(82px+env(safe-area-inset-top))] transition-[padding] duration-200 lg:pt-[98px]',
           isCollapsed ? 'lg:pl-[76px]' : 'lg:pl-[246px]',
           isInbox && 'overflow-hidden'
         )}
       >
-        {/* Desktop fixed sidebar */}
+        {/* Desktop fixed sidebar (flush left & bottom, rounded top-right, clear gap under floating header) */}
         <aside
           className={cn(
-            'fixed bottom-0 left-0 top-[82px] z-30 hidden flex-col border-r-2 border-ink bg-paper transition-[width] duration-200 lg:flex',
+            'fixed bottom-0 left-0 top-[98px] z-30 hidden flex-col overflow-hidden rounded-tr-[22px] border-r-2 border-t-2 border-ink bg-paper shadow-pop-sm transition-[width] duration-200 lg:flex',
             isCollapsed ? 'w-[76px]' : 'w-[246px]'
           )}
         >
