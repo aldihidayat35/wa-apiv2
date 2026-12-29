@@ -846,7 +846,8 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 		       cv.ai_mode, cv.is_muted, cv.unread_count, cv.last_message_at, cv.last_message_preview,
 		       cv.active_order_id, cv.chat_version,
 		       (SELECT COUNT(*)::bigint FROM orders o WHERE o.customer_id = c.id AND o.brand_id = cv.brand_id AND o.is_recorded = TRUE AND o.status IN ('draft','awaiting_initial_payment','active')) AS active_orders_count,
-		       (SELECT COUNT(*)::bigint FROM ai_runs ar WHERE ar.conversation_id = cv.id AND ar.status = 'drafted') AS draft_count
+		       (SELECT COUNT(*)::bigint FROM ai_runs ar WHERE ar.conversation_id = cv.id AND ar.status = 'drafted') AS draft_count,
+		       EXISTS(SELECT 1 FROM revision_approval_requests rr WHERE rr.conversation_id = cv.id AND rr.status = 'approved') AS has_approved_revision
 		FROM conversations cv
 		JOIN customers c ON c.id = cv.customer_id
 		JOIN brands b ON b.id = cv.brand_id
@@ -893,13 +894,14 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 		LastMessagePreview string     `json:"last_message_preview"`
 		ActiveOrderID      *uuid.UUID `json:"active_order_id"`
 		ChatVersion        int64      `json:"chat_version"`
-		ActiveOrdersCount  int64      `json:"active_orders_count"`
-		DraftCount         int64      `json:"draft_count"`
+		ActiveOrdersCount   int64      `json:"active_orders_count"`
+		DraftCount          int64      `json:"draft_count"`
+		HasApprovedRevision bool       `json:"has_approved_revision"`
 	}
 	items := make([]row, 0)
 	for rows.Next() {
 		var it row
-		if err := rows.Scan(&it.ID, &it.BrandID, &it.BrandName, &it.BrandColor, &it.GatewayDeviceID, &it.CustomerID, &it.CustomerName, &it.CustomerPhone, &it.WAJID, &it.AvatarSeed, &it.LatestSource, &it.AIMode, &it.IsMuted, &it.UnreadCount, &it.LastMessageAt, &it.LastMessagePreview, &it.ActiveOrderID, &it.ChatVersion, &it.ActiveOrdersCount, &it.DraftCount); err == nil {
+		if err := rows.Scan(&it.ID, &it.BrandID, &it.BrandName, &it.BrandColor, &it.GatewayDeviceID, &it.CustomerID, &it.CustomerName, &it.CustomerPhone, &it.WAJID, &it.AvatarSeed, &it.LatestSource, &it.AIMode, &it.IsMuted, &it.UnreadCount, &it.LastMessageAt, &it.LastMessagePreview, &it.ActiveOrderID, &it.ChatVersion, &it.ActiveOrdersCount, &it.DraftCount, &it.HasApprovedRevision); err == nil {
 			items = append(items, it)
 		}
 	}
@@ -1061,6 +1063,7 @@ func (s *Server) handleGetConversationMessages(w http.ResponseWriter, r *http.Re
 		},
 		"messages":        msgs,
 		"orders":          orders,
+		"revisions":       s.loadConversationRevisions(ctx, convID),
 		"pending_draft":   s.loadConversationPendingDraft(ctx, convID),
 		"memory_reset_at": s.loadConversationMemoryResetAt(ctx, convID),
 		"ai_drafts":       drafts,

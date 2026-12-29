@@ -492,15 +492,17 @@ func (s *Server) handleGowaListChats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	type overlay struct {
-		customerID   string
-		aiMode       string
-		activeOrders int64
+		customerID          string
+		aiMode              string
+		activeOrders        int64
+		hasApprovedRevision bool
 	}
 	overlays := make(map[string]overlay)
 	if len(jids) > 0 {
 		rows, err := s.pool.Query(r.Context(), `
 			SELECT c.wa_jid, c.id, COALESCE(cv.ai_mode, 'manual'),
-			       (SELECT COUNT(*)::bigint FROM orders o WHERE o.customer_id=c.id AND o.is_recorded = TRUE AND o.status IN ('draft','awaiting_initial_payment','active'))
+			       (SELECT COUNT(*)::bigint FROM orders o WHERE o.customer_id=c.id AND o.is_recorded = TRUE AND o.status IN ('draft','awaiting_initial_payment','active')),
+			       EXISTS(SELECT 1 FROM revision_approval_requests rr WHERE rr.conversation_id = cv.id AND rr.status = 'approved')
 			FROM customers c
 			LEFT JOIN conversations cv ON cv.customer_id = c.id
 			WHERE c.wa_jid = ANY($1::text[])
@@ -510,7 +512,7 @@ func (s *Server) handleGowaListChats(w http.ResponseWriter, r *http.Request) {
 			for rows.Next() {
 				var j string
 				var ov overlay
-				if rows.Scan(&j, &ov.customerID, &ov.aiMode, &ov.activeOrders) == nil {
+				if rows.Scan(&j, &ov.customerID, &ov.aiMode, &ov.activeOrders, &ov.hasApprovedRevision) == nil {
 					overlays[j] = ov
 				}
 			}
@@ -623,6 +625,7 @@ func (s *Server) handleGowaListChats(w http.ResponseWriter, r *http.Request) {
 			"customer_id":              ov.customerID,
 			"ai_mode":                  aiMode,
 			"active_orders_count":      ov.activeOrders,
+			"has_approved_revision":    ov.hasApprovedRevision,
 		})
 	}
 
@@ -840,10 +843,12 @@ func (s *Server) handleGowaGetChatMessages(w http.ResponseWriter, r *http.Reques
 
 	var pendingDraft *pendingDraftDTO
 	var memoryResetAt *time.Time
+	revisions := make([]conversationRevisionDTO, 0)
 	if convID != "" {
 		if parsedCID, perr := uuid.Parse(convID); perr == nil && parsedCID != uuid.Nil {
 			pendingDraft = s.loadConversationPendingDraft(r.Context(), parsedCID)
 			memoryResetAt = s.loadConversationMemoryResetAt(r.Context(), parsedCID)
+			revisions = s.loadConversationRevisions(r.Context(), parsedCID)
 		}
 	}
 
@@ -859,6 +864,7 @@ func (s *Server) handleGowaGetChatMessages(w http.ResponseWriter, r *http.Reques
 		"conv_id":         convID,
 		"ai_mode":         aiMode,
 		"orders":          orders,
+		"revisions":       revisions,
 		"pending_draft":   pendingDraft,
 		"memory_reset_at": memoryResetAt,
 		"ai_drafts":       drafts,

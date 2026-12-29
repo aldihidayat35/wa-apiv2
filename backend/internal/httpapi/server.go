@@ -338,6 +338,8 @@ func (s *Server) buildRouter() chi.Router {
 				cs.Post("/gowa/chats/{jid}/send-template", s.handleGowaSendTemplate)
 				cs.Post("/gowa/chats/{jid}/memory-reset", s.handleGowaChatMemoryReset)
 				cs.Post("/inbox/conversations/{id}/memory-reset", s.handleConvMemoryReset)
+				cs.Post("/revisions/{id}/decide", s.handleDecideRevision)
+				cs.Post("/revisions/{id}/complete", s.handleCompleteRevision)
 				cs.Post("/gowa/messages/{message_id}/reaction", s.handleGowaMessageReaction)
 				cs.Post("/gowa/messages/{message_id}/read", s.handleGowaMessageAction("read"))
 				cs.Get("/gowa/messages/{message_id}/download", s.handleGowaMessageDownload)

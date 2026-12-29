@@ -11,6 +11,7 @@ import {
   CheckCheck,
   ChevronDown,
   Clock,
+  Copy,
   Download,
   Edit3,
   GraduationCap,
@@ -70,6 +71,7 @@ interface LiveChatItem {
   customer_id?: string;
   ai_mode: string;
   active_orders_count: number;
+  has_approved_revision?: boolean;
 }
 
 interface MessageReaction {
@@ -145,6 +147,23 @@ interface SimConvItem {
   last_message_at: string | null;
   last_message_preview: string;
   active_orders_count: number;
+  has_approved_revision?: boolean;
+}
+
+interface ConvRevisionItem {
+  id: string;
+  order_id?: string | null;
+  order_code?: string;
+  title: string;
+  revision_summary: string;
+  deadline_note?: string;
+  attached_filename?: string;
+  status: 'pending' | 'approved' | 'rejected' | 'completed' | 'failed';
+  reject_reason?: string;
+  decided_at?: string | null;
+  completed_at?: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 interface OrderSum {
@@ -270,6 +289,10 @@ export function InboxPage() {
   const [activeConvID, setActiveConvID] = useState('');
   const [activeAIMode, setActiveAIMode] = useState<'manual' | 'copilot' | 'auto'>('manual');
   const [activeOrders, setActiveOrders] = useState<OrderSum[]>([]);
+  const [activeRevisions, setActiveRevisions] = useState<ConvRevisionItem[]>([]);
+  const [rejectingRevId, setRejectingRevId] = useState('');
+  const [rejectRevReason, setRejectRevReason] = useState('');
+  const [revBusyId, setRevBusyId] = useState('');
   const [pendingDraft, setPendingDraft] = useState<{
     id: string;
     title: string;
@@ -534,6 +557,7 @@ export function InboxPage() {
         customer_id: string;
         conv_id: string;
         orders: OrderSum[];
+        revisions?: ConvRevisionItem[];
         pending_draft?: typeof pendingDraft;
         memory_reset_at?: string | null;
         ai_drafts: AIDraft[];
@@ -547,6 +571,7 @@ export function InboxPage() {
       setActiveCustomerID(res.customer_id || '');
       setActiveConvID(res.conv_id || '');
       setActiveOrders(res.orders || []);
+      setActiveRevisions(res.revisions || []);
       setPendingDraft(res.pending_draft || null);
       setActiveMemoryResetAt(res.memory_reset_at || null);
       setExpandedOrderId((prev) =>
@@ -566,6 +591,9 @@ export function InboxPage() {
   useEffect(() => {
     setExpandedOrderId('');
     setOrderFilter('all');
+    setActiveRevisions([]);
+    setRejectingRevId('');
+    setRejectRevReason('');
     setPendingDraft(null);
     setActiveMemoryResetAt(null);
     setFailedMediaIds({});
@@ -649,12 +677,14 @@ export function InboxPage() {
     apiFetch<{
       messages: typeof simMessages;
       orders: OrderSum[];
+      revisions?: ConvRevisionItem[];
       pending_draft?: typeof pendingDraft;
       memory_reset_at?: string | null;
       ai_drafts: AIDraft[];
     }>(`/api/v1/inbox/conversations/${simConvId}/messages`).then((r) => {
       setSimMessages(r.messages || []);
       setActiveOrders(r.orders || []);
+      setActiveRevisions(r.revisions || []);
       setPendingDraft(r.pending_draft || null);
       setActiveMemoryResetAt(r.memory_reset_at || null);
       setActiveDrafts(r.ai_drafts || []);
@@ -985,6 +1015,65 @@ export function InboxPage() {
       toast.error(e instanceof ApiError ? e.message : 'Gagal membatalkan draft.');
     } finally {
       setDiscardingDraft(false);
+    }
+  };
+
+  const handleCopyRevisionSummary = async (summary: string) => {
+    try {
+      await navigator.clipboard.writeText(summary);
+      toast.success('Catatan revisi disalin.');
+    } catch {
+      toast.error('Gagal menyalin catatan revisi.');
+    }
+  };
+
+  const reloadCurrentChatAndList = async () => {
+    if (sourceMode === 'live') {
+      void loadLiveChats(0, false);
+      if (activeJID) void loadLiveMessages(activeJID);
+    } else if (simConvId) {
+      const r = await apiFetch<{ orders: OrderSum[]; revisions?: ConvRevisionItem[] }>(`/api/v1/inbox/conversations/${simConvId}/messages`);
+      setActiveOrders(r.orders || []);
+      setActiveRevisions(r.revisions || []);
+      const cr = await apiFetch<{ items: SimConvItem[] }>('/api/v1/inbox/conversations');
+      setSimConvs(cr.items || []);
+    }
+  };
+
+  const handleDecideRevision = async (revId: string, decision: 'approve' | 'reject', reason = '') => {
+    if (revBusyId) return;
+    if (decision === 'reject' && !reason.trim()) {
+      toast.error('Alasan penolakan wajib diisi.');
+      return;
+    }
+    setRevBusyId(revId);
+    try {
+      await apiFetch(`/api/v1/revisions/${revId}/decide`, {
+        method: 'POST',
+        body: JSON.stringify({ decision, reason: reason.trim() }),
+      });
+      setRejectingRevId('');
+      setRejectRevReason('');
+      toast.success(decision === 'approve' ? 'Revisi di-ACC & label Revisi aktif.' : 'Revisi ditolak & alasan sudah dikirim ke klien.');
+      await reloadCurrentChatAndList();
+    } catch (e) {
+      toast.error(e instanceof ApiError ? e.message : 'Gagal memproses keputusan revisi.');
+    } finally {
+      setRevBusyId('');
+    }
+  };
+
+  const handleCompleteRevision = async (revId: string) => {
+    if (revBusyId) return;
+    setRevBusyId(revId);
+    try {
+      await apiFetch(`/api/v1/revisions/${revId}/complete`, { method: 'POST', body: '{}' });
+      toast.success('Revisi ditandai selesai & label Revisi dilepas.');
+      await reloadCurrentChatAndList();
+    } catch (e) {
+      toast.error(e instanceof ApiError ? e.message : 'Gagal menyelesaikan revisi.');
+    } finally {
+      setRevBusyId('');
     }
   };
 
@@ -1355,6 +1444,9 @@ export function InboxPage() {
                         {c.active_orders_count > 0 && (
                           <span className="rounded border border-ink bg-lemon px-1 text-[9px] font-black">{c.active_orders_count} order</span>
                         )}
+                        {c.has_approved_revision && (
+                          <span className="rounded border border-ink bg-purple-600 px-1.5 text-[9px] font-black text-white">Revisi</span>
+                        )}
                       </div>
                     </div>
                   </button>
@@ -1385,6 +1477,11 @@ export function InboxPage() {
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-sm font-black">{c.customer_name}</div>
                     <div className="truncate text-xs text-ink/70">{c.last_message_preview}</div>
+                    {c.has_approved_revision && (
+                      <div className="mt-1">
+                        <span className="rounded border border-ink bg-purple-600 px-1.5 text-[9px] font-black text-white">Revisi</span>
+                      </div>
+                    )}
                   </div>
                 </button>
               ))
@@ -2090,6 +2187,119 @@ export function InboxPage() {
           )}
 
           <div className="mt-3 flex-1 space-y-2.5">
+            {activeRevisions.map((rev) => {
+              const isApproved = rev.status === 'approved';
+              const isRejecting = rejectingRevId === rev.id;
+              const isBusy = revBusyId === rev.id;
+              return (
+                <div
+                  key={rev.id}
+                  className={cn(
+                    'rounded-[12px] border-2 p-3',
+                    isApproved ? 'border-purple-700 bg-purple-50' : 'border-ink bg-lemon-soft'
+                  )}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <span
+                        className={cn(
+                          'inline-flex items-center gap-1 rounded-full border border-ink px-2 py-0.5 text-[10px] font-black',
+                          isApproved ? 'bg-purple-600 text-white' : 'bg-lemon text-ink'
+                        )}
+                      >
+                        {isApproved ? 'Revisi ACC' : 'Draft Revisi · Menunggu ACC'}
+                      </span>
+                      <div className="mt-1 truncate text-xs font-black text-ink">{rev.title}</div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] font-bold text-ink/70">
+                        <span>{rev.order_code || 'Order Lama / Tanpa Order'}</span>
+                        {rev.deadline_note && <span>· Deadline: {rev.deadline_note}</span>}
+                        {rev.attached_filename && <span className="truncate">· File: {rev.attached_filename}</span>}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyRevisionSummary(rev.revision_summary)}
+                      title="Salin catatan revisi"
+                      className="pop-btn inline-flex shrink-0 items-center gap-1 bg-paper px-2 py-1 text-[10px] font-black"
+                    >
+                      <Copy className="h-3 w-3" /> Copy
+                    </button>
+                  </div>
+
+                  <pre className="mt-2 whitespace-pre-wrap rounded-[8px] border border-ink/40 bg-paper p-2 font-sans text-[11px] font-semibold leading-snug text-ink">
+                    {rev.revision_summary}
+                  </pre>
+
+                  {isApproved ? (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => void handleCompleteRevision(rev.id)}
+                      className="pop-btn mt-2 w-full bg-purple-600 py-1.5 text-[11px] font-black text-white disabled:opacity-50"
+                    >
+                      {isBusy ? 'Menyimpan…' : 'Tandai Selesai Revisi'}
+                    </button>
+                  ) : (
+                    <div className="mt-2 space-y-2">
+                      {isRejecting ? (
+                        <div className="space-y-1.5">
+                          <input
+                            autoFocus
+                            value={rejectRevReason}
+                            onChange={(e) => setRejectRevReason(e.target.value)}
+                            placeholder="Alasan penolakan (wajib untuk klien)…"
+                            className="pop-focus h-8 w-full rounded-[8px] border-2 border-ink bg-paper px-2 text-[11px] font-bold"
+                          />
+                          <div className="flex gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isBusy || !rejectRevReason.trim()}
+                              onClick={() => void handleDecideRevision(rev.id, 'reject', rejectRevReason)}
+                              className="pop-btn flex-1 bg-danger-bg py-1 text-[10px] font-black text-danger disabled:opacity-50"
+                            >
+                              Konfirmasi Tolak
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => {
+                                setRejectingRevId('');
+                                setRejectRevReason('');
+                              }}
+                              className="pop-btn bg-paper px-3 py-1 text-[10px] font-black"
+                            >
+                              Batal
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex gap-1.5">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleDecideRevision(rev.id, 'approve')}
+                            className="pop-btn flex-1 bg-mint py-1 text-[11px] font-black disabled:opacity-50"
+                          >
+                            ACC Revisi
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => {
+                              setRejectingRevId(rev.id);
+                              setRejectRevReason('');
+                            }}
+                            className="pop-btn flex-1 bg-danger-bg py-1 text-[11px] font-black text-danger disabled:opacity-50"
+                          >
+                            Tolak
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
             {pendingDraft && (
               <div className="rounded-[12px] border-2 border-ink bg-lemon-soft p-3">
                 <div className="flex items-start justify-between gap-2">
