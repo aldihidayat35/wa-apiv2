@@ -2162,6 +2162,19 @@ func (s *Server) tryHandleClientSettlementPaymentReport(
 			UPDATE dp_verification_requests SET notify_device_id=$2, notify_gateway_message_id=$3, updated_at=NOW()
 			WHERE invoice_id=$1 AND status='pending'
 		`, invID, notifyDev, notifyMsgID)
+		var pendingVerID uuid.UUID
+		if qerr := s.pool.QueryRow(ctx, `SELECT id FROM dp_verification_requests WHERE invoice_id=$1 AND status='pending' LIMIT 1`, invID).Scan(&pendingVerID); qerr == nil && pendingVerID != uuid.Nil {
+			s.scheduleOwnerCallReminder(ctx, ownerCallReminderInput{
+				SourceType:             "dp_verification",
+				SourceID:               &pendingVerID,
+				BrandID:                &brandID,
+				ConversationID:         &convID,
+				OwnerPhone:             ownerPhone,
+				DeviceID:               notifyDev,
+				NotifyGatewayMessageID: notifyMsgID,
+				Summary:                fmt.Sprintf("Verifikasi pembayaran Rp%d (%s)", expectedAmt, orderCode),
+			})
+		}
 		res.OwnerNotified = true
 		res.OwnerMsgID = notifyMsgID
 	}
@@ -2266,6 +2279,7 @@ func (s *Server) tryHandleOwnerDPVerificationReply(ctx context.Context, p waHook
 	if err := tx.Commit(ctx); err != nil {
 		return true, map[string]any{"status": "commit_error", "changed": false}, http.StatusInternalServerError
 	}
+	s.markOwnerCallReminderAnswered(ctx, "dp_verification", reqID)
 
 	raw, _ := json.Marshal(map[string]any{
 		"provider":            "owner_wa_acc",
@@ -3692,6 +3706,19 @@ func (s *Server) runStage1Turn(
 				UPDATE dp_verification_requests SET notify_device_id=$2, notify_gateway_message_id=$3, updated_at=NOW()
 				WHERE invoice_id=$1 AND status='pending'
 			`, invID, notifyDev, notifyMsgID)
+			var pendingVerID uuid.UUID
+			if qerr := s.pool.QueryRow(ctx, `SELECT id FROM dp_verification_requests WHERE invoice_id=$1 AND status='pending' LIMIT 1`, invID).Scan(&pendingVerID); qerr == nil && pendingVerID != uuid.Nil {
+				s.scheduleOwnerCallReminder(ctx, ownerCallReminderInput{
+					SourceType:             "dp_verification",
+					SourceID:               &pendingVerID,
+					BrandID:                &brandID,
+					ConversationID:         &convID,
+					OwnerPhone:             ownerPhone,
+					DeviceID:               notifyDev,
+					NotifyGatewayMessageID: notifyMsgID,
+					Summary:                fmt.Sprintf("Verifikasi DP Rp%d (%s)", expectedAmt, orderCode),
+				})
+			}
 			res.OwnerNotified = true
 			res.OwnerMsgID = notifyMsgID
 		}
@@ -4460,6 +4487,8 @@ func (s *Server) escalateLiveAIIssueToOwner(
 			dev = devs[0]
 		}
 	}
+	var gwMsgID string
+	var sendOK bool
 	if live, ok := s.liveGOWA(); ok {
 		dev = s.resolveLiveSendDevice(ctx, live, dev)
 		if code, raw, err := live.ProxyJSON(ctx, http.MethodPost, "/send/message", dev, map[string]any{
@@ -4467,9 +4496,32 @@ func (s *Server) escalateLiveAIIssueToOwner(
 			"message": alertBody,
 		}); err != nil || code < 200 || code >= 300 {
 			slog.Warn("failed to send live WA escalation alert to owner", "owner", ownerJID, "code", code, "err", err, "raw", string(raw))
+		} else {
+			var parsed struct {
+				Results struct {
+					MessageID string `json:"message_id"`
+				} `json:"results"`
+			}
+			_ = json.Unmarshal(raw, &parsed)
+			gwMsgID = parsed.Results.MessageID
+			sendOK = true
 		}
 	} else {
-		_, _ = s.gw.SendText(ctx, gateway.SendTextRequest{To: ownerJID, Body: alertBody})
+		if resp, err := s.gw.SendText(ctx, gateway.SendTextRequest{To: ownerJID, Body: alertBody}); err == nil {
+			gwMsgID = resp.GatewayMessageID
+			sendOK = true
+		}
+	}
+	if sendOK {
+		s.scheduleOwnerCallReminder(ctx, ownerCallReminderInput{
+			SourceType:             "ai_hold_alert",
+			BrandID:                &brandID,
+			ConversationID:         &convID,
+			OwnerPhone:             ownerPhone,
+			DeviceID:               dev,
+			NotifyGatewayMessageID: gwMsgID,
+			Summary:                title,
+		})
 	}
 }
 

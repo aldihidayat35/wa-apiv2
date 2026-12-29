@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Download, QrCode, ShieldCheck, Upload, UserPlus } from 'lucide-react';
+import { Download, PhoneCall, QrCode, ShieldCheck, Upload, UserPlus } from 'lucide-react';
 import { apiFetch, ApiError } from '../lib/api';
 import { cn, formatRupiah } from '../lib/utils';
 import { useToast } from '../context/ToastContext';
@@ -29,6 +29,26 @@ interface QRISConfig {
   updated_at?: string;
 }
 
+interface OwnerCallLog {
+  id: string;
+  source_type: string;
+  summary: string;
+  status: string;
+  call_id?: string;
+  sent_at: string;
+  called_at?: string;
+  answered_at?: string;
+  last_error?: string;
+}
+
+interface OwnerCallStatus {
+  voip_ready: boolean;
+  active_call: boolean;
+  voip_message?: string;
+  device_id?: string;
+  recent_logs: OwnerCallLog[];
+}
+
 export function SettingsPage() {
   const { toast } = useToast();
   const { activeBrandId, activeBrand, registerUnsavedGuard } = useBrand();
@@ -43,6 +63,11 @@ export function SettingsPage() {
   const [gDP, setGDP] = useState('30');
   const [gHours, setGHours] = useState('Sen-Sab 08:00-21:00 WIB');
   const [gRetries, setGRetries] = useState('1');
+  const [gCallEnabled, setGCallEnabled] = useState(true);
+  const [gCallDelay, setGCallDelay] = useState('10');
+  const [gCallRing, setGCallRing] = useState('25');
+  const [callStatus, setCallStatus] = useState<OwnerCallStatus | null>(null);
+  const [callTestBusy, setCallTestBusy] = useState(false);
   const [gBusy, setGBusy] = useState(false);
   const [gDirty, setGDirty] = useState(false);
 
@@ -64,14 +89,28 @@ export function SettingsPage() {
     apiFetch<{ items: UserRow[] }>('/api/v1/users')
       .then((res) => setUsers(res.items || []))
       .catch(() => {});
-    apiFetch<{ owner_wa_number: string; default_dp_percent: number; default_working_hours: string; escalation_max_retries: number }>('/api/v1/settings/global')
+    apiFetch<{
+      owner_wa_number: string;
+      default_dp_percent: number;
+      default_working_hours: string;
+      escalation_max_retries: number;
+      owner_call_enabled?: boolean;
+      owner_call_delay_minutes?: number;
+      owner_call_ring_seconds?: number;
+    }>('/api/v1/settings/global')
       .then((g) => {
         setGOwnerWA(g.owner_wa_number || '');
         setGDP(String(g.default_dp_percent ?? 30));
         setGHours(g.default_working_hours || 'Sen-Sab 08:00-21:00 WIB');
         setGRetries(String(g.escalation_max_retries ?? 1));
+        setGCallEnabled(g.owner_call_enabled !== false);
+        setGCallDelay(String(g.owner_call_delay_minutes ?? 10));
+        setGCallRing(String(g.owner_call_ring_seconds ?? 25));
         setGDirty(false);
       })
+      .catch(() => {});
+    apiFetch<OwnerCallStatus>('/api/v1/settings/owner-call/status')
+      .then((st) => setCallStatus(st))
       .catch(() => {});
     apiFetch<QRISConfig>(`/api/v1/settings/qris${qrisBrandParam}`)
       .then((cfg) => {
@@ -99,14 +138,41 @@ export function SettingsPage() {
           default_dp_percent: Math.max(0, Math.min(100, Number(gDP) || 30)),
           default_working_hours: gHours.trim(),
           escalation_max_retries: Math.max(0, Math.min(3, Number(gRetries) || 1)),
+          owner_call_enabled: gCallEnabled,
+          owner_call_delay_minutes: Math.max(1, Math.min(120, Number(gCallDelay) || 10)),
+          owner_call_ring_seconds: Math.max(10, Math.min(60, Number(gCallRing) || 25)),
         }),
       });
       setGDirty(false);
       toast.success('Pengaturan global tersimpan (tidak menimpa pilihan khusus tiap brand).');
+      apiFetch<OwnerCallStatus>('/api/v1/settings/owner-call/status')
+        .then((st) => setCallStatus(st))
+        .catch(() => {});
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Gagal menyimpan pengaturan global.');
     } finally {
       setGBusy(false);
+    }
+  };
+
+  const handleTestOwnerCall = async () => {
+    if (!gOwnerWA.trim()) {
+      toast.error('Isi dan simpan Nomor WhatsApp Owner terlebih dahulu.');
+      return;
+    }
+    setCallTestBusy(true);
+    try {
+      const resp = await apiFetch<{ status: string; call_id?: string; ring_seconds?: number }>('/api/v1/settings/owner-call/test', {
+        method: 'POST',
+      });
+      toast.success(`Menelepon WA Owner... otomatis ditutup dalam ${resp.ring_seconds || Number(gCallRing) || 25} detik.`);
+      apiFetch<OwnerCallStatus>('/api/v1/settings/owner-call/status')
+        .then((st) => setCallStatus(st))
+        .catch(() => {});
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Gagal memulai panggilan tes ke WA Owner.');
+    } finally {
+      setCallTestBusy(false);
     }
   };
 
@@ -117,7 +183,7 @@ export function SettingsPage() {
     });
     return () => registerUnsavedGuard(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gDirty, gOwnerWA, gDP, gHours, gRetries]);
+  }, [gDirty, gOwnerWA, gDP, gHours, gRetries, gCallEnabled, gCallDelay, gCallRing]);
 
   const handleSaveQRIS = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -240,6 +306,100 @@ export function SettingsPage() {
             className="pop-focus mt-1 h-9 w-full max-w-md rounded-[10px] border-2 border-ink bg-paper px-3 text-xs font-bold"
           />
         </label>
+
+        {/* Owner Auto-Call Escalation Sub-panel */}
+        <div className="space-y-3 rounded-[14px] border-2 border-ink bg-paper-muted/70 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <PhoneCall className="h-4 w-4 text-ink" strokeWidth={2.5} />
+              <span className="text-xs font-black text-ink">Telepon Otomatis Owner (Jika Belum Dijawab)</span>
+            </div>
+            <span
+              className={cn(
+                'rounded-full border border-ink px-2.5 py-0.5 text-[10px] font-black',
+                callStatus?.voip_ready ? 'bg-success-bg text-success' : 'bg-lemon text-ink'
+              )}
+            >
+              {callStatus?.voip_ready ? 'VoIP Siap' : 'VoIP Nonaktif'}
+            </span>
+          </div>
+          {!callStatus?.voip_ready && callStatus?.voip_message && (
+            <p className="text-[11px] font-semibold text-ink/75">{callStatus.voip_message}</p>
+          )}
+          <label className="flex items-center gap-2 text-xs font-bold text-ink">
+            <input
+              type="checkbox"
+              checked={gCallEnabled}
+              onChange={(e) => { setGCallEnabled(e.target.checked); setGDirty(true); }}
+              className="h-4 w-4 rounded border-2 border-ink accent-mint"
+            />
+            Telepon WA Owner otomatis jika pesan verifikasi / revisi / eskalasi belum dijawab
+          </label>
+          <div className="flex flex-wrap items-end gap-3">
+            <label className="block text-xs font-black">
+              Jeda Tunggu (menit)
+              <input
+                type="number"
+                min={1}
+                max={120}
+                value={gCallDelay}
+                onChange={(e) => { setGCallDelay(e.target.value); setGDirty(true); }}
+                className="pop-focus mt-1 h-9 w-28 rounded-[10px] border-2 border-ink bg-paper px-3 text-xs font-bold"
+              />
+            </label>
+            <label className="block text-xs font-black">
+              Durasi Dering Maksimal (detik)
+              <input
+                type="number"
+                min={10}
+                max={60}
+                value={gCallRing}
+                onChange={(e) => { setGCallRing(e.target.value); setGDirty(true); }}
+                className="pop-focus mt-1 h-9 w-28 rounded-[10px] border-2 border-ink bg-paper px-3 text-xs font-bold"
+              />
+            </label>
+            <button
+              type="button"
+              onClick={handleTestOwnerCall}
+              disabled={!gOwnerWA.trim() || callTestBusy}
+              className="pop-btn flex h-9 items-center gap-1.5 bg-paper px-4 text-xs font-black text-ink disabled:opacity-50"
+            >
+              <PhoneCall className="h-3.5 w-3.5" strokeWidth={2.5} />
+              {callTestBusy ? 'Menelepon…' : 'Tes Telepon Owner'}
+            </button>
+          </div>
+          {callStatus?.recent_logs && callStatus.recent_logs.length > 0 && (
+            <div className="space-y-1 border-t border-ink/15 pt-2.5">
+              <div className="text-[10px] font-black uppercase tracking-wide text-ink/60">Riwayat Pengingat Telepon Terbaru</div>
+              <div className="space-y-1">
+                {callStatus.recent_logs.slice(0, 5).map((log) => {
+                  const statusLabel =
+                    log.status === 'called' ? 'Ditelepon'
+                    : log.status === 'calling' ? 'Memanggil'
+                    : log.status === 'answered' ? 'Dijawab'
+                    : log.status === 'failed' ? 'Gagal'
+                    : log.status === 'cancelled' ? 'Batal'
+                    : 'Menunggu';
+                  const badgeCls =
+                    log.status === 'called' || log.status === 'calling' ? 'bg-mint text-ink'
+                    : log.status === 'answered' ? 'bg-success-bg text-success'
+                    : log.status === 'failed' ? 'bg-danger-bg text-danger'
+                    : 'bg-paper text-ink/75';
+                  return (
+                    <div key={log.id} className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-ink/20 bg-paper px-2.5 py-1.5 text-[11px]">
+                      <span className="truncate font-bold text-ink">{log.summary || log.source_type}</span>
+                      <div className="flex items-center gap-2">
+                        {log.last_error && <span className="max-w-[200px] truncate text-[10px] font-semibold text-danger" title={log.last_error}>{log.last_error}</span>}
+                        <span className={cn('rounded-full border border-ink px-2 py-0.5 text-[10px] font-black', badgeCls)}>{statusLabel}</span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+
         <button type="submit" disabled={gBusy} className="pop-btn bg-mint px-5 py-2 text-xs font-black disabled:opacity-60">
           {gBusy ? 'Menyimpan…' : 'Simpan Pengaturan Global'}
         </button>

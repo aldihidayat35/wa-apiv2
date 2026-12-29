@@ -52,6 +52,15 @@ type globalSettingsDTO struct {
 	DefaultCommissionRepeatBps int      `json:"default_commission_repeat_bps"`
 	EscalationTriggers         []string `json:"escalation_triggers"`
 	EscalationMaxRetries       int      `json:"escalation_max_retries"`
+	OwnerCallEnabled           *bool    `json:"owner_call_enabled"`
+	OwnerCallDelayMinutes      int      `json:"owner_call_delay_minutes"`
+	OwnerCallRingSeconds       int      `json:"owner_call_ring_seconds"`
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+func (g globalSettingsDTO) isOwnerCallEnabled() bool {
+	return g.OwnerCallEnabled == nil || *g.OwnerCallEnabled
 }
 
 func defaultGlobalSettings() globalSettingsDTO {
@@ -63,6 +72,9 @@ func defaultGlobalSettings() globalSettingsDTO {
 		DefaultCommissionRepeatBps: 500,
 		EscalationTriggers:         []string{"complaint", "refund", "payment_dispute", "out_of_policy", "fallback_owner"},
 		EscalationMaxRetries:       1,
+		OwnerCallEnabled:           boolPtr(true),
+		OwnerCallDelayMinutes:      10,
+		OwnerCallRingSeconds:       25,
 	}
 }
 
@@ -123,6 +135,21 @@ func (s *Server) loadGlobalSettings(ctx context.Context) globalSettingsDTO {
 	}
 	if len(cfg.EscalationTriggers) == 0 {
 		cfg.EscalationTriggers = defaultGlobalSettings().EscalationTriggers
+	}
+	if cfg.OwnerCallEnabled == nil {
+		cfg.OwnerCallEnabled = boolPtr(true)
+	}
+	if cfg.OwnerCallDelayMinutes <= 0 {
+		cfg.OwnerCallDelayMinutes = 10
+	} else if cfg.OwnerCallDelayMinutes > 120 {
+		cfg.OwnerCallDelayMinutes = 120
+	}
+	if cfg.OwnerCallRingSeconds <= 0 {
+		cfg.OwnerCallRingSeconds = 25
+	} else if cfg.OwnerCallRingSeconds < 10 {
+		cfg.OwnerCallRingSeconds = 10
+	} else if cfg.OwnerCallRingSeconds > 60 {
+		cfg.OwnerCallRingSeconds = 60
 	}
 	return cfg
 }
@@ -804,6 +831,21 @@ func (s *Server) handleUpdateGlobalSettings(w http.ResponseWriter, r *http.Reque
 	}
 	if strings.TrimSpace(req.DefaultWorkingHours) == "" {
 		req.DefaultWorkingHours = "Sen-Sab 08:00-21:00 WIB"
+	}
+	if req.OwnerCallEnabled == nil {
+		req.OwnerCallEnabled = boolPtr(true)
+	}
+	if req.OwnerCallDelayMinutes <= 0 {
+		req.OwnerCallDelayMinutes = 10
+	} else if req.OwnerCallDelayMinutes > 120 {
+		req.OwnerCallDelayMinutes = 120
+	}
+	if req.OwnerCallRingSeconds <= 0 {
+		req.OwnerCallRingSeconds = 25
+	} else if req.OwnerCallRingSeconds < 10 {
+		req.OwnerCallRingSeconds = 10
+	} else if req.OwnerCallRingSeconds > 60 {
+		req.OwnerCallRingSeconds = 60
 	}
 
 	b, _ := json.Marshal(req)

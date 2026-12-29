@@ -632,6 +632,16 @@ func (s *Server) upsertAndAlertRevisionDraft(
 		_, _ = s.pool.Exec(ctx, `UPDATE revision_approval_requests SET status='failed', notify_device_id=$2, updated_at=NOW() WHERE id=$1`, reqID, notifyDev)
 	} else {
 		_, _ = s.pool.Exec(ctx, `UPDATE revision_approval_requests SET notify_device_id=$2, notify_gateway_message_id=$3, updated_at=NOW() WHERE id=$1`, reqID, notifyDev, notifyMsgID)
+		s.scheduleOwnerCallReminder(ctx, ownerCallReminderInput{
+			SourceType:             "revision_approval",
+			SourceID:               &reqID,
+			BrandID:                &brandID,
+			ConversationID:         &convID,
+			OwnerPhone:             ownerPhone,
+			DeviceID:               notifyDev,
+			NotifyGatewayMessageID: notifyMsgID,
+			Summary:                fmt.Sprintf("Persetujuan revisi %s", revTitle),
+		})
 		res.OwnerNotified = true
 		res.OwnerMsgID = notifyMsgID
 	}
@@ -753,6 +763,7 @@ func (s *Server) applyRevisionDecision(ctx context.Context, reqID uuid.UUID, isA
 			slog.Warn("commit revision approval failed", "req_id", reqID, "err", err)
 			return map[string]any{"error": "commit_error"}, http.StatusInternalServerError, err
 		}
+		s.markOwnerCallReminderAnswered(ctx, "revision_approval", reqID)
 		clientMsg := "Revisi disetujui dan sedang kami proses ya, Kak 🙏"
 		_, _ = s.sendOutboundStageText(ctx, brandID, convID, convDev, clientWAJID, clientMsg, "ai")
 		sendOwnerFeedback(convDev, fmt.Sprintf("✅ Revisi %s disetujui, label Revisi aktif di daftar chat, dan klien sudah dikabari.", orderLabel))
@@ -782,6 +793,7 @@ func (s *Server) applyRevisionDecision(ctx context.Context, reqID uuid.UUID, isA
 	if err := tx.Commit(ctx); err != nil {
 		return map[string]any{"error": "commit_error"}, http.StatusInternalServerError, err
 	}
+	s.markOwnerCallReminderAnswered(ctx, "revision_approval", reqID)
 	clientMsg := fmt.Sprintf("Maaf Kak, untuk permintaan revisinya belum bisa diklaim ya.\n\nAlasan: %s", reason)
 	_, _ = s.sendOutboundStageText(ctx, brandID, convID, convDev, clientWAJID, clientMsg, "ai")
 	sendOwnerFeedback(convDev, fmt.Sprintf("❌ Revisi %s ditolak (alasan: %s), dihapus dari daftar pesanan, dan klien sudah dikabari.", orderLabel, reason))

@@ -50,6 +50,11 @@ type Server struct {
 	visionImageAnalyzer   func(ctx context.Context, imgBytes []byte, mimeType, caption, contextHint string) ai.VisionImageResult
 	fileAckMu             sync.Mutex
 	fileAckLastSent       map[uuid.UUID]time.Time
+	ownerCallMu           sync.Mutex
+	ownerCallStartFn      func(ctx context.Context, deviceID, target string, testTone bool) (string, error)
+	ownerCallHangupFn     func(ctx context.Context, deviceID, callID string) error
+	ownerCallStatusFn     func(ctx context.Context, deviceID string) (gateway.CallStatusResponse, error)
+	ownerCallHangupWait   time.Duration
 }
 
 func NewServer(cfg *config.Config, pool *pgxpool.Pool, authSvc *auth.Service, gw gateway.WhatsAppGateway, hub *ws.Hub) *Server {
@@ -123,6 +128,8 @@ func (s *Server) buildRouter() chi.Router {
 				ow.Put("/brands/{id}/assignments", s.handleUpdateBrandAssignments)
 				ow.Get("/settings/global", s.handleGetGlobalSettings)
 				ow.Put("/settings/global", s.handleUpdateGlobalSettings)
+				ow.Get("/settings/owner-call/status", s.handleGetOwnerCallStatus)
+				ow.Post("/settings/owner-call/test", s.handleTestOwnerCall)
 
 				// Modul 10: Broadcasts
 				ow.Get("/broadcasts", s.handleListBroadcasts)

@@ -434,3 +434,121 @@ func (g *LiveGOWAGateway) SendFile(ctx context.Context, r SendFileRequest) (Send
 		AcceptedAt:       time.Now().UTC(),
 	}, nil
 }
+
+type StartCallResponse struct {
+	CallID string `json:"call_id"`
+	State  string `json:"state"`
+	Raw    string `json:"raw,omitempty"`
+}
+
+type CallStatusResponse struct {
+	VoIPReady bool   `json:"voip_ready"`
+	Active    bool   `json:"active"`
+	CallID    string `json:"call_id,omitempty"`
+	State     string `json:"state,omitempty"`
+	Target    string `json:"target,omitempty"`
+	Raw       string `json:"raw,omitempty"`
+}
+
+func (g *LiveGOWAGateway) StartCall(ctx context.Context, deviceID, target string, testTone bool) (StartCallResponse, error) {
+	payload := map[string]any{
+		"target":    strings.TrimSpace(target),
+		"test_tone": testTone,
+	}
+	code, raw, err := g.ProxyJSON(ctx, http.MethodPost, "/call/start", deviceID, payload)
+	if err != nil {
+		return StartCallResponse{}, err
+	}
+	if code < 200 || code >= 300 {
+		return StartCallResponse{}, fmt.Errorf("GOWA call/start failed HTTP %d: %s", code, string(raw))
+	}
+	var parsed struct {
+		CallID  string `json:"call_id"`
+		State   string `json:"state"`
+		Results struct {
+			CallID string `json:"call_id"`
+			State  string `json:"state"`
+		} `json:"results"`
+	}
+	_ = json.Unmarshal(raw, &parsed)
+	callID := strings.TrimSpace(parsed.Results.CallID)
+	if callID == "" {
+		callID = strings.TrimSpace(parsed.CallID)
+	}
+	state := strings.TrimSpace(parsed.Results.State)
+	if state == "" {
+		state = strings.TrimSpace(parsed.State)
+	}
+	return StartCallResponse{
+		CallID: callID,
+		State:  state,
+		Raw:    string(raw),
+	}, nil
+}
+
+func (g *LiveGOWAGateway) HangupCall(ctx context.Context, deviceID, callID string) error {
+	payload := map[string]any{
+		"call_id": strings.TrimSpace(callID),
+	}
+	code, raw, err := g.ProxyJSON(ctx, http.MethodPost, "/call/hangup", deviceID, payload)
+	if err != nil {
+		return err
+	}
+	if code < 200 || code >= 300 {
+		return fmt.Errorf("GOWA call/hangup failed HTTP %d: %s", code, string(raw))
+	}
+	return nil
+}
+
+func (g *LiveGOWAGateway) CallStatus(ctx context.Context, deviceID string) (CallStatusResponse, error) {
+	code, raw, err := g.ProxyJSON(ctx, http.MethodGet, "/call/status", deviceID, nil)
+	if err != nil {
+		return CallStatusResponse{}, err
+	}
+	rawStr := string(raw)
+	if code == http.StatusServiceUnavailable || code == http.StatusNotImplemented || code == http.StatusBadRequest || code == http.StatusNotFound {
+		low := strings.ToLower(rawStr)
+		if strings.Contains(low, "voip") || strings.Contains(low, "disabled") || strings.Contains(low, "not enabled") || strings.Contains(low, "not available") {
+			return CallStatusResponse{VoIPReady: false, Raw: rawStr}, nil
+		}
+		return CallStatusResponse{}, fmt.Errorf("GOWA call/status failed HTTP %d: %s", code, rawStr)
+	}
+	if code < 200 || code >= 300 {
+		return CallStatusResponse{}, fmt.Errorf("GOWA call/status failed HTTP %d: %s", code, rawStr)
+	}
+	var parsed struct {
+		Active  bool   `json:"active"`
+		CallID  string `json:"call_id"`
+		State   string `json:"state"`
+		Target  string `json:"target"`
+		Results struct {
+			Active bool   `json:"active"`
+			CallID string `json:"call_id"`
+			State  string `json:"state"`
+			Target string `json:"target"`
+		} `json:"results"`
+	}
+	_ = json.Unmarshal(raw, &parsed)
+	callID := strings.TrimSpace(parsed.Results.CallID)
+	if callID == "" {
+		callID = strings.TrimSpace(parsed.CallID)
+	}
+	state := strings.TrimSpace(parsed.Results.State)
+	if state == "" {
+		state = strings.TrimSpace(parsed.State)
+	}
+	target := strings.TrimSpace(parsed.Results.Target)
+	if target == "" {
+		target = strings.TrimSpace(parsed.Target)
+	}
+	stLow := strings.ToLower(state)
+	active := parsed.Results.Active || parsed.Active || (callID != "" && stLow != "" && stLow != "idle" && stLow != "ended" && stLow != "terminated")
+	return CallStatusResponse{
+		VoIPReady: true,
+		Active:    active,
+		CallID:    callID,
+		State:     state,
+		Target:    target,
+		Raw:       rawStr,
+	}, nil
+}

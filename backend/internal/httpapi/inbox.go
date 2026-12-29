@@ -620,6 +620,21 @@ func (s *Server) processWhatsAppEvent(ctx context.Context, p waHookPayload) (map
 		return nil, http.StatusBadRequest, fmt.Errorf("wa_jid wajib diisi")
 	}
 
+	if !p.FromMe {
+		if ownerPhone := normalizeOwnerWAPhone(s.loadGlobalSettings(ctx).OwnerWANumber); ownerPhone != "" {
+			senderDigits := normalizeOwnerWAPhone(p.Phone)
+			if senderDigits == "" && p.WAJID != "" {
+				senderDigits = normalizeOwnerWAPhone(strings.Split(p.WAJID, "@")[0])
+			}
+			if senderDigits == ownerPhone {
+				if qid := strings.TrimSpace(p.QuotedGatewayID); qid != "" {
+					s.markOwnerCallReminderAnsweredByQuote(ctx, ownerPhone, qid)
+				}
+				s.markOwnerHoldAlertsAnswered(ctx, ownerPhone)
+			}
+		}
+	}
+
 	// Silent unknown-info escalation: Intercept registered Owner WhatsApp direct Reply to an ai_escalations alert.
 	if handled, escRes, escStatus := s.tryHandleOwnerEscalationReply(ctx, p); handled {
 		return escRes, escStatus, nil

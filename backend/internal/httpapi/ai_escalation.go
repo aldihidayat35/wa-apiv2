@@ -301,6 +301,7 @@ func (s *Server) triggerAIEscalation(ctx context.Context, p escalationParams) (e
 	}
 
 	var gwMsgID string
+	var usedDev string
 	var lastErr error
 	attempts := 0
 	totalTries := 1 + maxRetries // Decision A2: default 1 initial + 1 automatic retry = 2 tries
@@ -308,6 +309,7 @@ func (s *Server) triggerAIEscalation(ctx context.Context, p escalationParams) (e
 		attempts++
 		if live, ok := s.liveGOWA(); ok {
 			sendDev := s.resolveLiveSendDevice(ctx, live, dev)
+			usedDev = sendDev
 			code, raw, err := live.ProxyJSON(ctx, http.MethodPost, "/send/message", sendDev, map[string]any{
 				"phone":   ownerJID,
 				"message": msgText,
@@ -363,6 +365,16 @@ func (s *Server) triggerAIEscalation(ctx context.Context, p escalationParams) (e
 		SET status='sent', owner_phone_snapshot=$2, attempts=attempts+$3, gateway_message_id=$4, last_error='', sent_at=$5, updated_at=NOW()
 		WHERE id=$1
 	`, escID, ownerPhone, attempts, gwMsgID, now)
+	s.scheduleOwnerCallReminder(ctx, ownerCallReminderInput{
+		SourceType:             "ai_escalation",
+		SourceID:               &escID,
+		BrandID:                &p.BrandID,
+		ConversationID:         p.ConversationID,
+		OwnerPhone:             ownerPhone,
+		DeviceID:               usedDev,
+		NotifyGatewayMessageID: gwMsgID,
+		Summary:                p.Summary,
+	})
 	resDTO.Status = "sent"
 	resDTO.Attempts = attempts
 	resDTO.GatewayMessageID = gwMsgID
@@ -457,6 +469,7 @@ func (s *Server) handleResolveEscalation(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	_, _ = s.pool.Exec(r.Context(), `UPDATE ai_escalations SET status='resolved', resolved_at=NOW(), updated_at=NOW() WHERE id=$1`, id)
+	s.markOwnerCallReminderAnswered(r.Context(), "ai_escalation", id)
 	writeJSON(w, http.StatusOK, map[string]any{"id": id, "status": "resolved"})
 }
 
@@ -775,6 +788,7 @@ func (s *Server) tryHandleOwnerEscalationReply(ctx context.Context, p waHookPayl
 		SET status = 'resolved', resolved_at = NOW(), updated_at = NOW()
 		WHERE conversation_id = $1 AND status = 'sent'
 	`, convID)
+	s.markOwnerCallReminderAnswered(ctx, "ai_escalation", escID)
 
 	// Stage the order immediately in MENUNGGU_SETUJU_DP with Owner's fixed price & DP
 	// so client approval emits a real Dynamic QRIS card with the verified amount.

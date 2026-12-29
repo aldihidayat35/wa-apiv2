@@ -67,6 +67,7 @@ func main() {
 	hub := ws.NewHub()
 	handler := httpapi.NewServer(cfg, pool, authSvc, gw, hub)
 	handler.RecoverPendingDebounceBuffers(ctx)
+	handler.StartOwnerCallWatchdog(ctx)
 
 	srv := &http.Server{
 		Addr:              cfg.Addr(),
