@@ -343,13 +343,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className={cn('flex flex-col bg-paper text-ink', isInbox ? 'h-[100dvh] overflow-hidden' : 'min-h-screen')}>
-      {/* Warm page-color mask behind floating header so scrolling content never peeks above/around rounded corners */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none fixed left-0 right-0 top-0 z-[39] h-[calc(82px+env(safe-area-inset-top))] bg-paper lg:h-[96px]"
-      />
-
-      {/* Floating Header (rounded all 4 corners, spaced from top & sides) */}
+      {/* Floating Header (rounded all 4 corners, spaced from top & sides, transparent backdrop behind it) */}
       <header className="fixed left-2.5 right-2.5 top-[calc(0.5rem+env(safe-area-inset-top))] z-40 flex h-[64px] items-center justify-between gap-2 rounded-[18px] border-2 border-ink bg-mint px-2.5 shadow-pop sm:px-4 lg:left-3.5 lg:right-3.5 lg:top-3 lg:h-[74px] lg:px-5">
         <div className="flex min-w-0 items-center gap-2 sm:gap-3">
           <button
@@ -470,7 +464,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               )}
             </button>
             {notifOpen && (
-              <div className="pop-card absolute right-0 mt-2 w-80 max-w-[90vw] p-3 z-50">
+              <div className="pop-card fixed left-2.5 right-2.5 top-[calc(78px+env(safe-area-inset-top))] z-50 p-3 sm:absolute sm:left-auto sm:right-0 sm:top-full sm:mt-2 sm:w-80">
                 <div className="mb-2 flex items-center justify-between border-b border-warm-line pb-2">
                   <span className="text-sm font-black">Notifikasi</span>
                   <button
@@ -497,10 +491,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                         )}
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-black text-ink">{n.title}</span>
+                          <span className="min-w-0 break-words text-xs font-black text-ink">{n.title}</span>
                           {n.brand_name && <BrandBadge name={n.brand_name} color={n.brand_color} />}
                         </div>
-                        <div className="mt-0.5 text-xs font-semibold text-ink/80">{n.body}</div>
+                        <div className="mt-0.5 break-words text-xs font-semibold text-ink/80">{n.body}</div>
                       </button>
                     ))
                   )}
@@ -538,7 +532,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <ChevronDown className="h-4 w-4 text-ink" strokeWidth={2.5} />
             </button>
             {profileOpen && (
-              <div className="pop-card absolute right-0 z-50 mt-2 w-64 max-w-[90vw] p-2.5">
+              <div className="pop-card absolute right-0 z-50 mt-2 w-64 max-w-[calc(100vw-1.25rem)] p-2.5">
                 <div className="border-b border-warm-line px-2.5 pb-2 pt-1">
                   <div className="truncate text-sm font-black">{user?.full_name}</div>
                   <div className="truncate text-xs font-semibold text-ink/70">{user?.email}</div>
@@ -669,7 +663,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         {drawerOpen && (
           <div className="fixed inset-0 z-50 flex lg:hidden">
             <div className="fixed inset-0 bg-ink/45" onClick={() => setDrawerOpen(false)} />
-            <div className="relative z-10 flex h-full w-[270px] max-w-[85vw] flex-col border-r-2 border-ink bg-paper shadow-pop-lg">
+            <div className="relative z-10 flex h-full w-[270px] max-w-[85vw] flex-col overflow-hidden rounded-r-[24px] border-r-2 border-ink bg-paper shadow-pop-lg">
               <div className="flex h-[72px] items-center justify-between border-b-2 border-ink bg-mint px-4">
                 <BrandMark branding={branding} variant="drawer" />
                 <button

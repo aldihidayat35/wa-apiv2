@@ -15,6 +15,7 @@ import { apiFetch } from '../lib/api';
 import { Brand, brandBgClass, brandDotClass, useBrand } from '../context/BrandContext';
 import { useToast } from '../context/ToastContext';
 import { PopSelect } from '../components/mint/PopSelect';
+import { PageHeader } from '../components/mint/PageHeader';
 import { cn } from '../lib/utils';
 
 interface UserRow {
@@ -199,18 +200,18 @@ export function BrandsPage() {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-black tracking-tight">Manajemen Brand</h1>
-          <p className="text-sm font-semibold text-ink/70">
-            Daftarkan brand sekali di sini. Setiap brand otomatis muncul di pemilih header, Pelatihan AI, Template, Katalog, dan Laporan.
-          </p>
-        </div>
-        <button type="button" onClick={openCreate} className="pop-btn flex items-center gap-2 bg-lemon px-4 py-2.5 text-sm font-black">
-          <Plus className="h-4 w-4" strokeWidth={2.8} />
-          Tambah Brand
-        </button>
-      </div>
+      <PageHeader
+        icon={<Store className="h-6 w-6 sm:h-7 sm:w-7" strokeWidth={2.4} />}
+        iconTone="mint"
+        title="Manajemen Brand"
+        subtitle="Atur daftar brand bisnis beserta penugasan timnya."
+        actions={
+          <button type="button" onClick={openCreate} className="pop-btn flex flex-auto items-center justify-center gap-2 bg-lemon px-4 py-2.5 text-sm font-black sm:flex-none">
+            <Plus className="h-4 w-4" strokeWidth={2.8} />
+            Tambah Brand
+          </button>
+        }
+      />
 
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         {brands.map((b) => (

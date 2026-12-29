@@ -24,6 +24,7 @@ import { useAuth } from '../context/AuthContext';
 import { BrandBadge, useBrand } from '../context/BrandContext';
 import { useToast } from '../context/ToastContext';
 import { PopSelect } from '../components/mint/PopSelect';
+import { PageHeader } from '../components/mint/PageHeader';
 
 interface AISettings {
   ai_global_enabled: boolean;
@@ -274,15 +275,19 @@ export function AutomationPage() {
   return (
     <div className="mx-auto max-w-6xl space-y-5">
       {/* Header Banner */}
-      <div className="pop-card flex flex-wrap items-center justify-between gap-4 bg-lilac-soft p-5">
-        <div>
-          <h1 className="flex items-center gap-2 text-2xl font-black"><Sparkles className="h-6 w-6" /> AI & Otomasi ({settings.ai_model})</h1>
-          <p className="text-sm font-bold text-ink/75">Konfigurasi teknis penyedia SumoPod terpusat, jadwal pengingat, dan riwayat panggilan AI.</p>
-        </div>
-        <button type="button" onClick={toggleGlobal} className={cn('pop-btn inline-flex items-center gap-2 px-4 py-2 text-xs', settings.ai_global_enabled ? 'bg-mint' : 'bg-danger-bg text-danger')}>
-          <Power className="h-4 w-4" />
-          AI Global: {settings.ai_global_enabled ? 'AKTIF' : 'DIHENTIKAN'}
-        </button>
+      <div className="pop-card bg-lilac-soft p-4 sm:p-5">
+        <PageHeader
+          icon={<Sparkles className="h-6 w-6 sm:h-7 sm:w-7" strokeWidth={2.4} />}
+          iconTone="paper"
+          title={`AI & Otomasi (${settings.ai_model})`}
+          subtitle="Konfigurasi penyedia AI, jadwal pengingat, dan riwayat."
+          actions={
+            <button type="button" onClick={toggleGlobal} className={cn('pop-btn inline-flex flex-auto items-center justify-center gap-2 px-4 py-2 text-xs sm:flex-none', settings.ai_global_enabled ? 'bg-mint' : 'bg-danger-bg text-danger')}>
+              <Power className="h-4 w-4" />
+              AI Global: {settings.ai_global_enabled ? 'AKTIF' : 'DIHENTIKAN'}
+            </button>
+          }
+        />
       </div>
 
       {/* Shortcut to Dedicated Training Center */}

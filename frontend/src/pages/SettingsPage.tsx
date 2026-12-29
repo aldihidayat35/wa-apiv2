@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Download, PhoneCall, QrCode, ShieldCheck, Upload, UserPlus } from 'lucide-react';
+import { Download, PhoneCall, QrCode, Settings, ShieldCheck, Upload, UserPlus } from 'lucide-react';
 import { apiFetch, ApiError } from '../lib/api';
 import { cn, formatRupiah } from '../lib/utils';
 import { useToast } from '../context/ToastContext';
 import { BrandBadge, useBrand } from '../context/BrandContext';
 import { PopSelect } from '../components/mint/PopSelect';
 import { BrandingPWACard } from '../components/settings/BrandingPWACard';
+import { PageHeader } from '../components/mint/PageHeader';
 
 interface UserRow {
   id: string;
@@ -250,10 +251,12 @@ export function SettingsPage() {
 
   return (
     <div className="mx-auto max-w-6xl space-y-5">
-      <div>
-        <h1 className="text-2xl font-black text-ink">Pengaturan Bisnis & Hak Akses</h1>
-        <p className="text-sm font-semibold text-ink/70">Konfigurasi identitas aplikasi &amp; PWA, QRIS Dinamis GoPay (nominal otomatis), serta kelola owner, worker, skill, dan akun afiliasi.</p>
-      </div>
+      <PageHeader
+        icon={<Settings className="h-6 w-6 sm:h-7 sm:w-7" strokeWidth={2.4} />}
+        iconTone="paper"
+        title="Pengaturan Bisnis & Hak Akses"
+        subtitle="Atur identitas aplikasi, QRIS dinamis, dan hak akses tim."
+      />
 
       {/* App Branding & PWA Card */}
       <BrandingPWACard />

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
+  Bot,
   Calendar,
-  CheckCheck,
   MessageSquare,
   RefreshCw,
   Send,
@@ -68,7 +68,7 @@ export function OwnerDashboard() {
   const { toast } = useToast();
   const navigate = useNavigate();
   const reqSeq = useRef(0);
-  const [period, setPeriod] = useState('7d');
+  const [period, setPeriod] = useState('1y');
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -104,14 +104,15 @@ export function OwnerDashboard() {
   const statIcons = [
     <MessageSquare key="in" className="h-5 w-5" strokeWidth={2.4} />,
     <Send key="out" className="h-5 w-5" strokeWidth={2.4} />,
-    <CheckCheck key="del" className="h-5 w-5" strokeWidth={2.4} />,
+    <Bot key="ai" className="h-5 w-5" strokeWidth={2.4} />,
     <Users key="con" className="h-5 w-5" strokeWidth={2.4} />,
   ];
   const statTones: Array<'mint' | 'lemon' | 'lilac' | 'mint2'> = ['mint', 'lemon', 'lilac', 'mint2'];
 
   const buildSpark = (key: string) => {
     if (!data?.chart?.length) return [1, 2, 1.5, 3, 2.5];
-    if (key === 'outbound' || key === 'delivered') return data.chart.map((c) => c.outbound);
+    if (key === 'ai_replied') return data.chart.map((c) => c.ai_replied ?? 0);
+    if (key === 'outbound') return data.chart.map((c) => c.outbound);
     return data.chart.map((c) => c.inbound);
   };
 
@@ -142,6 +143,7 @@ export function OwnerDashboard() {
               { value: '1d', label: 'Hari Ini' },
               { value: '7d', label: '7 Hari Terakhir' },
               { value: '30d', label: '30 Hari Terakhir' },
+              { value: '1y', label: '1 Tahun Terakhir' },
             ]}
           />
           {loadFailed && (

@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ArrowRight, Plus, Search, X } from 'lucide-react';
+import { ArrowRight, Plus, Search, ShoppingBag, X } from 'lucide-react';
 import { apiFetch, ApiError } from '../lib/api';
 import { cn, formatRupiah } from '../lib/utils';
 import { BrandBadge, useBrand } from '../context/BrandContext';
 import { useToast } from '../context/ToastContext';
 import { PopSelect } from '../components/mint/PopSelect';
+import { PageHeader } from '../components/mint/PageHeader';
 
 interface OrderItem {
   id: string;
@@ -148,15 +149,17 @@ export function OrdersPage() {
 
   return (
     <div className="mx-auto max-w-6xl space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-black text-ink">Pesanan</h1>
-          <p className="text-sm font-semibold text-ink/70">Klik pesanan untuk membuka halaman detail penuh (brief, harga, invoice, pembayaran, QC, & pengiriman WA).</p>
-        </div>
-        <button type="button" onClick={() => setCreateOrderOpen(true)} className="pop-btn inline-flex items-center gap-1 bg-lemon px-4 py-2 text-xs">
-          <Plus className="h-4 w-4" /> Buat Pesanan
-        </button>
-      </div>
+      <PageHeader
+        icon={<ShoppingBag className="h-6 w-6 sm:h-7 sm:w-7" strokeWidth={2.4} />}
+        iconTone="lemon"
+        title="Pesanan"
+        subtitle="Kelola detail, status, dan progres seluruh pesanan."
+        actions={
+          <button type="button" onClick={() => setCreateOrderOpen(true)} className="pop-btn inline-flex flex-auto items-center justify-center gap-1 bg-lemon px-4 py-2 text-xs sm:flex-none">
+            <Plus className="h-4 w-4" /> Buat Pesanan
+          </button>
+        }
+      />
 
       <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -169,7 +172,7 @@ export function OrdersPage() {
                 className="pop-focus h-9 w-full rounded-[10px] border-2 border-ink bg-paper pl-9 pr-3 text-xs font-bold"
               />
             </div>
-            <div className="flex flex-wrap gap-1.5">
+            <div className="flex w-full flex-wrap gap-1.5 sm:w-auto">
               {([
                 ['all', 'Semua'],
                 ['needs_price', 'Butuh Harga'],
@@ -181,7 +184,7 @@ export function OrdersPage() {
                   key={k}
                   type="button"
                   onClick={() => setFilterChip(k)}
-                  className={cn('rounded-full border-2 border-ink px-3 py-1 text-[11px] font-black', filterChip === k ? 'bg-mint' : 'bg-paper')}
+                  className={cn('flex-auto justify-center rounded-full border-2 border-ink px-3 py-1 text-center text-[11px] font-black', filterChip === k ? 'bg-mint' : 'bg-paper')}
                 >
                   {lbl}
                 </button>

@@ -27,6 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import { SimChatComposer, SimDraftFile } from '../components/mint/SimChatComposer';
+import { PageHeader } from '../components/mint/PageHeader';
 import { apiFetch, ApiError } from '../lib/api';
 import { cn, formatDateTimeID } from '../lib/utils';
 import { useAuth } from '../context/AuthContext';
@@ -764,28 +765,26 @@ export function AITrainingPage() {
   return (
     <div className="mx-auto max-w-6xl space-y-5">
       {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="flex items-center gap-2 text-2xl font-black text-ink">
-            <GraduationCap className="h-6 w-6" strokeWidth={2.5} /> Pusat Pelatihan AI (Multi-Brand)
-          </h1>
-          <p className="text-sm font-semibold text-ink/70">
-            Satu API Key SumoPod terpusat → kelola banyak Brand AI Agent dengan Personality, Skills, Knowledge Base, Memory, dan Hasil Pelatihan terisolasi.
-          </p>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <input ref={importBackupRef} type="file" accept=".json,application/json" onChange={handleImportAgent} className="hidden" />
-          <button type="button" disabled={!selectedAgent || busy} onClick={() => importBackupRef.current?.click()} className="pop-btn inline-flex items-center gap-1.5 bg-paper px-3 py-2 text-xs">
-            <Upload className="h-4 w-4" /> Impor Backup
-          </button>
-          <button type="button" disabled={!selectedAgent} onClick={handleExportAgent} className="pop-btn inline-flex items-center gap-1.5 bg-paper px-3 py-2 text-xs">
-            <Download className="h-4 w-4" /> Ekspor Backup
-          </button>
-          <button type="button" onClick={() => setNewAgentOpen(true)} className="pop-btn inline-flex items-center gap-1.5 bg-lemon px-3.5 py-2 text-xs">
-            <Plus className="h-4 w-4" strokeWidth={2.8} /> Tambah Brand Agent
-          </button>
-        </div>
-      </div>
+      <PageHeader
+        icon={<GraduationCap className="h-6 w-6 sm:h-7 sm:w-7" strokeWidth={2.4} />}
+        iconTone="lilac"
+        title="Pelatihan AI Multi-Brand"
+        subtitle="Latih kepribadian, skill, dan bank data AI per brand."
+        actions={
+          <div className="flex w-full flex-wrap gap-2 sm:w-auto">
+            <input ref={importBackupRef} type="file" accept=".json,application/json" onChange={handleImportAgent} className="hidden" />
+            <button type="button" disabled={!selectedAgent || busy} onClick={() => importBackupRef.current?.click()} className="pop-btn inline-flex flex-auto items-center justify-center gap-1.5 bg-paper px-3 py-2 text-xs sm:flex-none">
+              <Upload className="h-4 w-4" /> Impor Backup
+            </button>
+            <button type="button" disabled={!selectedAgent} onClick={handleExportAgent} className="pop-btn inline-flex flex-auto items-center justify-center gap-1.5 bg-paper px-3 py-2 text-xs sm:flex-none">
+              <Download className="h-4 w-4" /> Ekspor Backup
+            </button>
+            <button type="button" onClick={() => setNewAgentOpen(true)} className="pop-btn inline-flex flex-auto items-center justify-center gap-1.5 bg-lemon px-3.5 py-2 text-xs sm:flex-none">
+              <Plus className="h-4 w-4" strokeWidth={2.8} /> Tambah Brand Agent
+            </button>
+          </div>
+        }
+      />
 
       {/* Brand Agent Manager & Session Routing */}
       <div className="pop-card space-y-3 p-4">

@@ -5,6 +5,7 @@ import { cn, formatDateTimeID, formatRupiah } from '../lib/utils';
 import { useAuth } from '../context/AuthContext';
 import { BrandBadge, useBrand } from '../context/BrandContext';
 import { useToast } from '../context/ToastContext';
+import { PageHeader } from '../components/mint/PageHeader';
 
 interface FormConfigField {
   key: string;
@@ -340,42 +341,37 @@ export function CatalogPage() {
   return (
     <div className="mx-auto max-w-6xl space-y-5">
       {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="flex items-center gap-2 text-2xl font-black text-ink">
-            <span className="flex h-9 w-9 items-center justify-center rounded-[12px] border-2 border-ink bg-lemon shadow-pop-sm">
-              <Package className="h-5 w-5" strokeWidth={2.4} />
-            </span>
-            Katalog Layanan
-          </h1>
-          <p className="mt-1 text-sm font-semibold text-ink/70">
-            Daftar layanan & harga resmi per brand yang otomatis dipakai oleh pesanan dan AI Agent.
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={openCreateModal}
-          className="pop-btn inline-flex items-center gap-1.5 bg-mint px-4 py-2 text-xs font-black text-ink"
-        >
-          <Plus className="h-4 w-4" strokeWidth={2.6} /> Tambah Layanan
-        </button>
-      </div>
+      <PageHeader
+        icon={<Package className="h-6 w-6 sm:h-7 sm:w-7" strokeWidth={2.4} />}
+        iconTone="lemon"
+        title="Katalog Layanan"
+        subtitle="Daftar layanan dan harga resmi untuk pesanan & AI."
+        actions={
+          <button
+            type="button"
+            onClick={openCreateModal}
+            className="pop-btn inline-flex flex-auto items-center justify-center gap-1.5 bg-mint px-4 py-2 text-xs font-black text-ink sm:flex-none"
+          >
+            <Plus className="h-4 w-4" strokeWidth={2.6} /> Tambah Layanan
+          </button>
+        }
+      />
 
       {/* KPI Pills */}
-      <div className="flex flex-wrap gap-2.5">
-        <div className="inline-flex items-center gap-2 rounded-full border-2 border-ink bg-paper px-3.5 py-1.5 text-xs font-black shadow-pop-sm">
+      <div className="flex flex-wrap gap-2">
+        <div className="inline-flex flex-auto items-center justify-center gap-2 rounded-full border-2 border-ink bg-paper px-3.5 py-1.5 text-xs font-black shadow-pop-sm">
           <Package className="h-3.5 w-3.5" />
           Total Layanan: <span className="rounded-full border border-ink bg-lemon px-2 py-0.5 text-[11px]">{services.length}</span>
         </div>
-        <div className="inline-flex items-center gap-2 rounded-full border-2 border-ink bg-paper px-3.5 py-1.5 text-xs font-black shadow-pop-sm">
+        <div className="inline-flex flex-auto items-center justify-center gap-2 rounded-full border-2 border-ink bg-paper px-3.5 py-1.5 text-xs font-black shadow-pop-sm">
           <CheckCircle2 className="h-3.5 w-3.5 text-success" />
           Aktif: <span className="rounded-full border border-ink bg-success-bg px-2 py-0.5 text-[11px] text-success">{activeCount}</span>
         </div>
-        <div className="inline-flex items-center gap-2 rounded-full border-2 border-ink bg-paper px-3.5 py-1.5 text-xs font-black shadow-pop-sm">
+        <div className="inline-flex flex-auto items-center justify-center gap-2 rounded-full border-2 border-ink bg-paper px-3.5 py-1.5 text-xs font-black shadow-pop-sm">
           <Power className="h-3.5 w-3.5 text-danger" />
           Kosong: <span className="rounded-full border border-ink bg-danger-bg px-2 py-0.5 text-[11px] text-danger">{inactiveCount}</span>
         </div>
-        <div className="inline-flex items-center gap-2 rounded-full border-2 border-ink bg-paper px-3.5 py-1.5 text-xs font-black shadow-pop-sm">
+        <div className="inline-flex flex-auto items-center justify-center gap-2 rounded-full border-2 border-ink bg-paper px-3.5 py-1.5 text-xs font-black shadow-pop-sm">
           Kategori: <span className="rounded-full border border-ink bg-lilac-soft px-2 py-0.5 text-[11px]">{categories.length}</span>
         </div>
       </div>
@@ -392,7 +388,7 @@ export function CatalogPage() {
               className="pop-focus h-10 w-full rounded-[10px] border-2 border-ink bg-paper-muted/50 pl-9 pr-3 text-xs font-bold"
             />
           </div>
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex w-full flex-wrap items-center gap-1.5 sm:w-auto">
             {([
               { id: 'all', label: `Semua (${services.length})`, activeCls: 'bg-mint shadow-pop-sm' },
               { id: 'active', label: `Aktif (${activeCount})`, activeCls: 'bg-success-bg text-success shadow-pop-sm' },
@@ -403,7 +399,7 @@ export function CatalogPage() {
                 type="button"
                 onClick={() => setStatusFilter(tab.id)}
                 className={cn(
-                  'rounded-full border-2 border-ink px-3 py-1 text-[11px] font-black transition-colors',
+                  'flex-auto justify-center rounded-full border-2 border-ink px-3 py-1 text-center text-[11px] font-black transition-colors',
                   statusFilter === tab.id ? tab.activeCls : 'bg-paper hover:bg-paper-muted'
                 )}
               >
@@ -417,7 +413,7 @@ export function CatalogPage() {
             type="button"
             onClick={() => setSelectedCategory('all')}
             className={cn(
-              'rounded-full border-2 border-ink px-3 py-1 text-[11px] font-black transition-colors',
+              'flex-auto justify-center rounded-full border-2 border-ink px-3 py-1 text-center text-[11px] font-black transition-colors',
               selectedCategory === 'all' ? 'bg-mint shadow-pop-sm' : 'bg-paper hover:bg-paper-muted'
             )}
           >
@@ -431,7 +427,7 @@ export function CatalogPage() {
                 type="button"
                 onClick={() => setSelectedCategory(cat)}
                 className={cn(
-                  'rounded-full border-2 border-ink px-3 py-1 text-[11px] font-black transition-colors',
+                  'flex-auto justify-center rounded-full border-2 border-ink px-3 py-1 text-center text-[11px] font-black transition-colors',
                   selectedCategory === cat ? 'bg-lemon shadow-pop-sm' : 'bg-paper hover:bg-paper-muted'
                 )}
               >

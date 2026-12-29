@@ -7,6 +7,7 @@ import { useAuth } from '../context/AuthContext';
 import { BrandBadge, useBrand } from '../context/BrandContext';
 import { useToast } from '../context/ToastContext';
 import { PopSelect } from '../components/mint/PopSelect';
+import { PageHeader } from '../components/mint/PageHeader';
 
 interface JobRow {
   id: string;
@@ -177,15 +178,17 @@ export function WorkersPage() {
 
   return (
     <div className="mx-auto max-w-6xl space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-black text-ink">Worker & Bursa Tugas</h1>
-          <p className="text-sm font-semibold text-ink/70">Kelola akun & skill worker, awasi penugasan, klaim atomik, fee nominal, dan pengalihan tugas.</p>
-        </div>
-        <button type="button" onClick={() => setAddOpen(true)} className="pop-btn inline-flex items-center gap-1 bg-lemon px-4 py-2 text-xs">
-          <Plus className="h-4 w-4" /> Tambah Worker
-        </button>
-      </div>
+      <PageHeader
+        icon={<Briefcase className="h-6 w-6 sm:h-7 sm:w-7" strokeWidth={2.4} />}
+        iconTone="lilac"
+        title="Worker & Bursa Tugas"
+        subtitle="Kelola tim worker, skill, penugasan, dan fee pengerjaan."
+        actions={
+          <button type="button" onClick={() => setAddOpen(true)} className="pop-btn inline-flex flex-auto items-center justify-center gap-1 bg-lemon px-4 py-2 text-xs sm:flex-none">
+            <Plus className="h-4 w-4" /> Tambah Worker
+          </button>
+        }
+      />
 
       {/* Worker Accounts & Skills */}
       <div className="pop-card overflow-x-auto p-4">

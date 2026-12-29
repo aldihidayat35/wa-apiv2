@@ -8,6 +8,7 @@ export interface ChartPoint {
   date: string;
   inbound: number;
   outbound: number;
+  ai_replied?: number;
 }
 
 export function ActivityBarChart({
@@ -55,6 +56,7 @@ export function ActivityBarChart({
             { value: '1d', label: 'Hari Ini' },
             { value: '7d', label: '7 Hari' },
             { value: '30d', label: '30 Hari' },
+            { value: '1y', label: '1 Tahun' },
           ]}
         />
       </div>
@@ -66,7 +68,7 @@ export function ActivityBarChart({
 
       {/* Bar chart area */}
       <div className="relative mt-5 flex-1 min-h-[210px] overflow-x-auto pb-1">
-        <div className="flex h-[200px] min-w-[320px] gap-2">
+        <div className={data.length >= 12 ? 'flex h-[200px] min-w-[440px] gap-2 sm:min-w-[320px]' : 'flex h-[200px] min-w-[320px] gap-2'}>
           {/* Y-axis labels */}
           <div className="flex flex-col justify-between pb-6 pr-1 text-right text-[12px] font-bold text-ink/70">
             {ticks.map((t) => (
@@ -104,7 +106,7 @@ export function ActivityBarChart({
                     >
                       {hoveredIdx === idx && (
                         <div className="pointer-events-none absolute -top-12 left-1/2 z-20 -translate-x-1/2 whitespace-nowrap rounded-lg border-2 border-ink bg-ink px-2.5 py-1 text-[11px] font-extrabold text-paper shadow-pop-sm">
-                          {d.label}: Masuk {formatNumberID(d.inbound)} · Keluar {formatNumberID(d.outbound)}
+                          {/^\d{4}-\d{2}$/.test(d.date) ? `${d.label} ${d.date.slice(0, 4)}` : d.label}: Masuk {formatNumberID(d.inbound)} · Keluar {formatNumberID(d.outbound)}
                         </div>
                       )}
                       <div className="flex h-full w-full max-w-[44px] items-end justify-center gap-0.5 sm:gap-1">

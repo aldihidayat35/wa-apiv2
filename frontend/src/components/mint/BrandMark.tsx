@@ -21,7 +21,7 @@ export function BrandMark({ branding, variant, className }: BrandMarkProps) {
             className="mb-3 h-16 w-16 rounded-[18px] border-2 border-ink bg-paper p-1.5 object-contain shadow-pop sm:h-20 sm:w-20"
           />
         )}
-        <div className="pop-wordmark text-[42px] leading-none sm:text-[52px]">{name}</div>
+        <div className="pop-wordmark pr-2 text-[42px] leading-none sm:text-[52px]">{name}</div>
       </div>
     );
   }
@@ -42,8 +42,8 @@ export function BrandMark({ branding, variant, className }: BrandMarkProps) {
         className={cn(
           'pop-wordmark truncate leading-none',
           variant === 'drawer'
-            ? 'max-w-[160px] text-[22px]'
-            : 'max-w-[140px] text-[22px] sm:max-w-[200px] sm:text-[30px]'
+            ? 'max-w-[175px] pr-1.5 text-[22px]'
+            : 'max-w-[165px] pr-1.5 text-[22px] sm:max-w-[230px] sm:text-[30px]'
         )}
       >
         {name}

@@ -6,6 +6,7 @@ import { useAuth } from '../context/AuthContext';
 import { useBrand } from '../context/BrandContext';
 import { useToast } from '../context/ToastContext';
 import { PopSelect } from '../components/mint/PopSelect';
+import { PageHeader } from '../components/mint/PageHeader';
 
 interface AffRow {
   id: string;
@@ -163,15 +164,17 @@ export function AffiliatesAdminPage() {
 
   return (
     <div className="mx-auto max-w-6xl space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="flex items-center gap-2 text-2xl font-black text-ink"><Link2 className="h-6 w-6" /> Afiliasi, Komisi & Pencairan</h1>
-          <p className="text-sm font-semibold text-ink/70">Kelola akun & kode referral, aturan komisi berversi, 4 bucket saldo ledger, dan transfer manual idempoten.</p>
-        </div>
-        <button type="button" onClick={() => setAddOpen(true)} className="pop-btn inline-flex items-center gap-1 bg-lemon px-4 py-2 text-xs">
-          <Plus className="h-4 w-4" /> Tambah Afiliasi
-        </button>
-      </div>
+      <PageHeader
+        icon={<Link2 className="h-6 w-6 sm:h-7 sm:w-7" strokeWidth={2.4} />}
+        iconTone="mint"
+        title="Afiliasi, Komisi & Pencairan"
+        subtitle="Kelola referral, aturan komisi, saldo, dan pencairan."
+        actions={
+          <button type="button" onClick={() => setAddOpen(true)} className="pop-btn inline-flex flex-auto items-center justify-center gap-1 bg-lemon px-4 py-2 text-xs sm:flex-none">
+            <Plus className="h-4 w-4" /> Tambah Afiliasi
+          </button>
+        }
+      />
 
       {/* Commission Rule Form */}
       <form onSubmit={handleSaveRule} className="pop-card space-y-3 p-5">

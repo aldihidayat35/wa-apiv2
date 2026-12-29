@@ -6,6 +6,7 @@ import { BrandBadge, useBrand } from '../context/BrandContext';
 import { useToast } from '../context/ToastContext';
 import { cn } from '../lib/utils';
 import { CartoonAvatar } from '../components/mint/CartoonAvatar';
+import { PageHeader } from '../components/mint/PageHeader';
 
 interface CustItem {
   id: string;
@@ -91,20 +92,22 @@ export function CustomersPage() {
 
   return (
     <div className="mx-auto max-w-6xl space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-black text-ink">Kontak & Pelanggan</h1>
-          <p className="text-sm font-semibold text-ink/70">Riwayat dan catatan internal pelanggan dipisahkan otomatis per brand tanpa berbagi lintas brand.</p>
-        </div>
-        <div className="flex gap-2">
-          <button type="button" onClick={() => setTab('crm')} className={cn('pop-btn px-4 py-2 text-xs', tab === 'crm' ? 'bg-lemon' : 'bg-paper')}>
-            Pelanggan CRM ({crmItems.length})
-          </button>
-          <button type="button" onClick={() => setTab('gowa')} className={cn('pop-btn px-4 py-2 text-xs', tab === 'gowa' ? 'bg-mint' : 'bg-paper')}>
-            Kontak WA Live ({waTotal})
-          </button>
-        </div>
-      </div>
+      <PageHeader
+        icon={<Users className="h-6 w-6 sm:h-7 sm:w-7" strokeWidth={2.4} />}
+        iconTone="mint"
+        title="Kontak & Pelanggan"
+        subtitle="Riwayat dan catatan pelanggan terpisah per brand."
+        actions={
+          <div className="flex w-full gap-2 sm:w-auto">
+            <button type="button" onClick={() => setTab('crm')} className={cn('pop-btn flex-auto justify-center px-4 py-2 text-xs sm:flex-none', tab === 'crm' ? 'bg-lemon' : 'bg-paper')}>
+              Pelanggan CRM ({crmItems.length})
+            </button>
+            <button type="button" onClick={() => setTab('gowa')} className={cn('pop-btn flex-auto justify-center px-4 py-2 text-xs sm:flex-none', tab === 'gowa' ? 'bg-mint' : 'bg-paper')}>
+              Kontak WA Live ({waTotal})
+            </button>
+          </div>
+        }
+      />
 
       <div className="relative max-w-md">
         <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink/60" />

@@ -6,6 +6,7 @@ import { formatDateTimeID, formatRupiah } from '../lib/utils';
 import { useAuth } from '../context/AuthContext';
 import { BrandBadge, useBrand } from '../context/BrandContext';
 import { useToast } from '../context/ToastContext';
+import { PageHeader } from '../components/mint/PageHeader';
 
 interface ReconRow {
   id: string;
@@ -83,10 +84,12 @@ export function FinancePage() {
 
   return (
     <div className="mx-auto max-w-6xl space-y-5">
-      <div>
-        <h1 className="text-2xl font-black text-ink">Keuangan & Rekonsiliasi</h1>
-        <p className="text-sm font-semibold text-ink/70">Pendapatan dan beban langsung per brand (tanpa pembagian biaya bersama/overhead).</p>
-      </div>
+      <PageHeader
+        icon={<Wallet className="h-6 w-6 sm:h-7 sm:w-7" strokeWidth={2.4} />}
+        iconTone="mint"
+        title="Keuangan & Rekonsiliasi"
+        subtitle="Pantau pendapatan, kas masuk, piutang, dan beban per brand."
+      />
 
       {summary && (
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">

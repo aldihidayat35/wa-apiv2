@@ -5,6 +5,7 @@ import { apiFetch } from '../lib/api';
 import { cn, formatDateTimeID } from '../lib/utils';
 import { useAuth } from '../context/AuthContext';
 import { BrandBadge, useBrand } from '../context/BrandContext';
+import { PageHeader } from '../components/mint/PageHeader';
 
 interface ActionItem {
   id: string;
@@ -42,12 +43,12 @@ export function ActionsPage() {
 
   return (
     <div className="mx-auto max-w-5xl space-y-5">
-      <div>
-        <h1 className="flex items-center gap-2 text-2xl font-black text-ink">
-          <CircleAlert className="h-6 w-6" /> Perlu Tindakan ({items.length})
-        </h1>
-        <p className="text-sm font-semibold text-ink/70">Antrean prioritas harga khusus, QC hasil, tugas belum diklaim, pencairan afiliasi, pengiriman gagal, dan eskalasi AI.</p>
-      </div>
+      <PageHeader
+        icon={<CircleAlert className="h-6 w-6 sm:h-7 sm:w-7" strokeWidth={2.4} />}
+        iconTone="lemon"
+        title={`Perlu Tindakan (${items.length})`}
+        subtitle="Antrean prioritas yang menunggu tindak lanjut Anda."
+      />
 
       {loading ? (
         <div className="pop-card h-32 animate-pulse bg-paper-muted" />

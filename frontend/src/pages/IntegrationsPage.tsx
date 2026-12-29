@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   KeyRound,
   LogOut,
+  Plug,
   Plus,
   QrCode,
   RefreshCw,
@@ -18,6 +19,7 @@ import { useToast } from '../context/ToastContext';
 import { apiFetch, ApiError } from '../lib/api';
 import { cn, formatDateTimeID } from '../lib/utils';
 import { PopSelect } from '../components/mint/PopSelect';
+import { PageHeader } from '../components/mint/PageHeader';
 
 interface GowaDevice {
   id: string;
@@ -250,18 +252,17 @@ export function IntegrationsPage() {
 
   return (
     <div className="mx-auto max-w-6xl space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-black text-ink">Manajemen Sesi & Integrasi GOWA</h1>
-          <p className="text-sm font-semibold text-ink/70">
-            Seluruh sesi WhatsApp dikelola langsung di sini tanpa perlu membuka halaman GOWA.
-            {baseUrl && <span className="ml-1 font-extrabold text-ink">({baseUrl})</span>}
-          </p>
-        </div>
-        <button type="button" disabled={busy} onClick={load} className="pop-btn inline-flex items-center gap-1.5 bg-paper px-3.5 py-2 text-xs">
-          <RefreshCw className="h-4 w-4" /> Segarkan Sesi
-        </button>
-      </div>
+      <PageHeader
+        icon={<Plug className="h-6 w-6 sm:h-7 sm:w-7" strokeWidth={2.4} />}
+        iconTone="mint"
+        title="Sesi & Integrasi GOWA"
+        subtitle={baseUrl ? `Kelola seluruh sesi WhatsApp (${baseUrl}).` : 'Kelola seluruh sesi WhatsApp terhubung ke dashboard.'}
+        actions={
+          <button type="button" disabled={busy} onClick={load} className="pop-btn inline-flex flex-auto items-center justify-center gap-1.5 bg-paper px-3.5 py-2 text-xs sm:flex-none">
+            <RefreshCw className="h-4 w-4" /> Segarkan Sesi
+          </button>
+        }
+      />
 
       {/* Add new session */}
       <form onSubmit={handleAddDevice} className="pop-card flex flex-wrap items-end gap-3 p-4">

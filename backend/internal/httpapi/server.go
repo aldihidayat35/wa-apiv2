@@ -787,95 +787,152 @@ func (s *Server) handleDashboardSummary(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	period := r.URL.Query().Get("period")
-	days := 7
-	label := "7 Hari Terakhir"
+	days := 0
+	label := "1 Tahun Terakhir"
 	switch period {
 	case "1d":
 		days = 1
 		label = "Hari Ini"
+	case "7d":
+		days = 7
+		label = "7 Hari Terakhir"
 	case "30d":
 		days = 30
 		label = "30 Hari Terakhir"
+	case "1y", "":
+		period = "1y"
+		label = "1 Tahun Terakhir"
 	default:
-		period = "7d"
+		period = "1y"
+		label = "1 Tahun Terakhir"
 	}
 
 	loc := s.cfg.Location
 	nowLocal := time.Now().In(loc)
-	endLocal := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day()+1, 0, 0, 0, 0, loc)
-	startLocal := endLocal.AddDate(0, 0, -days)
-	prevStartLocal := startLocal.AddDate(0, 0, -days)
+	var startLocal, endLocal, prevStartLocal time.Time
+	if period == "1y" {
+		monthStart := time.Date(nowLocal.Year(), nowLocal.Month(), 1, 0, 0, 0, 0, loc)
+		endLocal = monthStart.AddDate(0, 1, 0)
+		startLocal = monthStart.AddDate(0, -11, 0)
+		prevStartLocal = startLocal.AddDate(-1, 0, 0)
+	} else {
+		endLocal = time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day()+1, 0, 0, 0, 0, loc)
+		startLocal = endLocal.AddDate(0, 0, -days)
+		prevStartLocal = startLocal.AddDate(0, 0, -days)
+	}
 
 	ctx := r.Context()
-	queryStats := func(from, to time.Time) (inb, outSent, outDel, contacts int64) {
+	queryStats := func(from, to time.Time) (inb, outSent, aiReplied, contacts int64) {
 		if brandFilter != nil {
 			_ = s.pool.QueryRow(ctx, `
 				SELECT
 					COUNT(DISTINCT m.gateway_message_id) FILTER (WHERE m.direction = 'inbound')::bigint,
 					COUNT(DISTINCT m.gateway_message_id) FILTER (WHERE m.direction = 'outbound')::bigint,
-					COUNT(DISTINCT m.gateway_message_id) FILTER (WHERE m.direction = 'outbound' AND m.delivery_status IN ('delivered', 'read'))::bigint,
+					COUNT(DISTINCT m.gateway_message_id) FILTER (WHERE m.direction = 'outbound' AND m.origin = 'ai')::bigint,
 					COUNT(DISTINCT m.conversation_id)::bigint
 				FROM messages m
 				JOIN conversations cv ON cv.id = m.conversation_id
 				WHERE cv.brand_id = $3 AND m.sent_at >= $1 AND m.sent_at < $2 AND m.gateway_message_id IS NOT NULL
-			`, from.UTC(), to.UTC(), *brandFilter).Scan(&inb, &outSent, &outDel, &contacts)
+			`, from.UTC(), to.UTC(), *brandFilter).Scan(&inb, &outSent, &aiReplied, &contacts)
 		} else {
 			_ = s.pool.QueryRow(ctx, `
 				SELECT
 					COUNT(DISTINCT gateway_message_id) FILTER (WHERE direction = 'inbound')::bigint,
 					COUNT(DISTINCT gateway_message_id) FILTER (WHERE direction = 'outbound')::bigint,
-					COUNT(DISTINCT gateway_message_id) FILTER (WHERE direction = 'outbound' AND delivery_status IN ('delivered', 'read'))::bigint,
+					COUNT(DISTINCT gateway_message_id) FILTER (WHERE direction = 'outbound' AND origin = 'ai')::bigint,
 					COUNT(DISTINCT conversation_id)::bigint
 				FROM messages
 				WHERE sent_at >= $1 AND sent_at < $2 AND gateway_message_id IS NOT NULL
-			`, from.UTC(), to.UTC()).Scan(&inb, &outSent, &outDel, &contacts)
+			`, from.UTC(), to.UTC()).Scan(&inb, &outSent, &aiReplied, &contacts)
 		}
 		return
 	}
-	inb, outSent, outDel, contacts := queryStats(startLocal, endLocal)
-	pInb, pOutSent, pOutDel, pContacts := queryStats(prevStartLocal, startLocal)
+	inb, outSent, aiReplied, contacts := queryStats(startLocal, endLocal)
+	pInb, pOutSent, pAIReplied, pContacts := queryStats(prevStartLocal, startLocal)
 
-	// Daily series (in business timezone)
+	// Series (monthly for 1y, daily otherwise, in business timezone)
 	type chartPoint struct {
-		Label    string `json:"label"`
-		Date     string `json:"date"`
-		Inbound  int64  `json:"inbound"`
-		Outbound int64  `json:"outbound"`
+		Label     string `json:"label"`
+		Date      string `json:"date"`
+		Inbound   int64  `json:"inbound"`
+		Outbound  int64  `json:"outbound"`
+		AIReplied int64  `json:"ai_replied"`
 	}
 	dayNames := []string{"Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"}
-	series := make([]chartPoint, 0, days)
-	for i := 0; i < days; i++ {
-		dStart := startLocal.AddDate(0, 0, i)
-		dEnd := dStart.AddDate(0, 0, 1)
-		var di, do int64
-		if brandFilter != nil {
-			_ = s.pool.QueryRow(ctx, `
-				SELECT
-					COUNT(DISTINCT m.gateway_message_id) FILTER (WHERE m.direction = 'inbound')::bigint,
-					COUNT(DISTINCT m.gateway_message_id) FILTER (WHERE m.direction = 'outbound')::bigint
-				FROM messages m
-				JOIN conversations cv ON cv.id = m.conversation_id
-				WHERE cv.brand_id = $3 AND m.sent_at >= $1 AND m.sent_at < $2 AND m.gateway_message_id IS NOT NULL
-			`, dStart.UTC(), dEnd.UTC(), *brandFilter).Scan(&di, &do)
-		} else {
-			_ = s.pool.QueryRow(ctx, `
-				SELECT
-					COUNT(DISTINCT gateway_message_id) FILTER (WHERE direction = 'inbound')::bigint,
-					COUNT(DISTINCT gateway_message_id) FILTER (WHERE direction = 'outbound')::bigint
-				FROM messages
-				WHERE sent_at >= $1 AND sent_at < $2 AND gateway_message_id IS NOT NULL
-			`, dStart.UTC(), dEnd.UTC()).Scan(&di, &do)
+	monthNames := []string{"", "Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"}
+	var series []chartPoint
+	if period == "1y" {
+		series = make([]chartPoint, 0, 12)
+		for i := 0; i < 12; i++ {
+			mStart := startLocal.AddDate(0, i, 0)
+			mEnd := mStart.AddDate(0, 1, 0)
+			var mi, mo, mai int64
+			if brandFilter != nil {
+				_ = s.pool.QueryRow(ctx, `
+					SELECT
+						COUNT(DISTINCT m.gateway_message_id) FILTER (WHERE m.direction = 'inbound')::bigint,
+						COUNT(DISTINCT m.gateway_message_id) FILTER (WHERE m.direction = 'outbound')::bigint,
+						COUNT(DISTINCT m.gateway_message_id) FILTER (WHERE m.direction = 'outbound' AND m.origin = 'ai')::bigint
+					FROM messages m
+					JOIN conversations cv ON cv.id = m.conversation_id
+					WHERE cv.brand_id = $3 AND m.sent_at >= $1 AND m.sent_at < $2 AND m.gateway_message_id IS NOT NULL
+				`, mStart.UTC(), mEnd.UTC(), *brandFilter).Scan(&mi, &mo, &mai)
+			} else {
+				_ = s.pool.QueryRow(ctx, `
+					SELECT
+						COUNT(DISTINCT gateway_message_id) FILTER (WHERE direction = 'inbound')::bigint,
+						COUNT(DISTINCT gateway_message_id) FILTER (WHERE direction = 'outbound')::bigint,
+						COUNT(DISTINCT gateway_message_id) FILTER (WHERE direction = 'outbound' AND origin = 'ai')::bigint
+					FROM messages
+					WHERE sent_at >= $1 AND sent_at < $2 AND gateway_message_id IS NOT NULL
+				`, mStart.UTC(), mEnd.UTC()).Scan(&mi, &mo, &mai)
+			}
+			series = append(series, chartPoint{
+				Label:     monthNames[int(mStart.Month())],
+				Date:      mStart.Format("2006-01"),
+				Inbound:   mi,
+				Outbound:  mo,
+				AIReplied: mai,
+			})
 		}
-		lbl := dayNames[dStart.Weekday()]
-		if days > 7 {
-			lbl = dStart.Format("02/01")
+	} else {
+		series = make([]chartPoint, 0, days)
+		for i := 0; i < days; i++ {
+			dStart := startLocal.AddDate(0, 0, i)
+			dEnd := dStart.AddDate(0, 0, 1)
+			var di, do, dai int64
+			if brandFilter != nil {
+				_ = s.pool.QueryRow(ctx, `
+					SELECT
+						COUNT(DISTINCT m.gateway_message_id) FILTER (WHERE m.direction = 'inbound')::bigint,
+						COUNT(DISTINCT m.gateway_message_id) FILTER (WHERE m.direction = 'outbound')::bigint,
+						COUNT(DISTINCT m.gateway_message_id) FILTER (WHERE m.direction = 'outbound' AND m.origin = 'ai')::bigint
+					FROM messages m
+					JOIN conversations cv ON cv.id = m.conversation_id
+					WHERE cv.brand_id = $3 AND m.sent_at >= $1 AND m.sent_at < $2 AND m.gateway_message_id IS NOT NULL
+				`, dStart.UTC(), dEnd.UTC(), *brandFilter).Scan(&di, &do, &dai)
+			} else {
+				_ = s.pool.QueryRow(ctx, `
+					SELECT
+						COUNT(DISTINCT gateway_message_id) FILTER (WHERE direction = 'inbound')::bigint,
+						COUNT(DISTINCT gateway_message_id) FILTER (WHERE direction = 'outbound')::bigint,
+						COUNT(DISTINCT gateway_message_id) FILTER (WHERE direction = 'outbound' AND origin = 'ai')::bigint
+					FROM messages
+					WHERE sent_at >= $1 AND sent_at < $2 AND gateway_message_id IS NOT NULL
+				`, dStart.UTC(), dEnd.UTC()).Scan(&di, &do, &dai)
+			}
+			lbl := dayNames[dStart.Weekday()]
+			if days > 7 {
+				lbl = dStart.Format("02/01")
+			}
+			series = append(series, chartPoint{
+				Label:     lbl,
+				Date:      dStart.Format("2006-01-02"),
+				Inbound:   di,
+				Outbound:  do,
+				AIReplied: dai,
+			})
 		}
-		series = append(series, chartPoint{
-			Label:    lbl,
-			Date:     dStart.Format("2006-01-02"),
-			Inbound:  di,
-			Outbound: do,
-		})
 	}
 
 	// Brand comparison breakdown (used when viewing "Semua Brand")
@@ -1097,7 +1154,7 @@ func (s *Server) handleDashboardSummary(w http.ResponseWriter, r *http.Request) 
 		"stats": []map[string]any{
 			{"key": "inbound", "label": "Pesan Masuk", "value": inb, "delta_pct": pctDelta(inb, pInb), "tooltip": "ID pesan unik yang diterima dari pelanggan pada periode ini."},
 			{"key": "outbound", "label": "Pesan Terkirim", "value": outSent, "delta_pct": pctDelta(outSent, pOutSent), "tooltip": "ID pesan unik keluar yang diterima gateway WhatsApp."},
-			{"key": "delivered", "label": "Pesan Terkirim Berhasil", "value": outDel, "delta_pct": pctDelta(outDel, pOutDel), "tooltip": "Pesan keluar yang memiliki tanda terima sampai tujuan."},
+			{"key": "ai_replied", "label": "Pesan Dibalas AI", "value": aiReplied, "delta_pct": pctDelta(aiReplied, pAIReplied), "tooltip": "Pesan keluar yang dibalas otomatis oleh AI Agent pada periode ini."},
 			{"key": "contacts", "label": "Kontak Aktif", "value": contacts, "delta_pct": pctDelta(contacts, pContacts), "tooltip": "Pelanggan unik yang berinteraksi dalam periode terpilih."},
 		},
 		"chart":          series,

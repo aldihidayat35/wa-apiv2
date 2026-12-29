@@ -5,6 +5,7 @@ import { formatDateTimeID, formatNumberID, formatRupiah } from '../lib/utils';
 import { useAuth } from '../context/AuthContext';
 import { BrandBadge, useBrand } from '../context/BrandContext';
 import { useToast } from '../context/ToastContext';
+import { PageHeader } from '../components/mint/PageHeader';
 
 interface BrandFin {
   brand_id: string;
@@ -97,25 +98,27 @@ export function ReportsPage() {
 
   return (
     <div className="mx-auto max-w-6xl space-y-5">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="flex items-center gap-2 text-2xl font-black text-ink"><BarChart2 className="h-6 w-6" /> Laporan Operasional & Keuangan</h1>
-          <p className="text-sm font-semibold text-ink/70">Zona waktu: {data?.timezone || timezone} · Perhitungan biaya langsung per brand (tanpa pembagian overhead).</p>
-        </div>
-        <div className="flex flex-wrap items-end gap-2">
-          <div>
-            <label className="mb-1 block text-[10px] font-black uppercase">Dari</label>
-            <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} className="rounded-xl border-2 border-ink bg-paper px-2.5 py-1.5 text-xs font-bold" />
+      <PageHeader
+        icon={<BarChart2 className="h-6 w-6 sm:h-7 sm:w-7" strokeWidth={2.4} />}
+        iconTone="lilac"
+        title="Laporan Operasional & Keuangan"
+        subtitle="Ringkasan performa pesanan dan arus kas per periode."
+        actions={
+          <div className="flex w-full flex-wrap items-end gap-2 sm:w-auto">
+            <div className="flex-auto sm:flex-none">
+              <label className="mb-1 block text-[10px] font-black uppercase">Dari</label>
+              <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} className="w-full rounded-xl border-2 border-ink bg-paper px-2.5 py-1.5 text-xs font-bold" />
+            </div>
+            <div className="flex-auto sm:flex-none">
+              <label className="mb-1 block text-[10px] font-black uppercase">Sampai</label>
+              <input type="date" value={to} onChange={(e) => setTo(e.target.value)} className="w-full rounded-xl border-2 border-ink bg-paper px-2.5 py-1.5 text-xs font-bold" />
+            </div>
+            <button type="button" onClick={handleExportCSV} className="pop-btn flex flex-auto items-center justify-center gap-1.5 bg-mint px-3.5 py-2 text-xs font-black sm:flex-none">
+              <Download className="h-3.5 w-3.5" /> Ekspor CSV
+            </button>
           </div>
-          <div>
-            <label className="mb-1 block text-[10px] font-black uppercase">Sampai</label>
-            <input type="date" value={to} onChange={(e) => setTo(e.target.value)} className="rounded-xl border-2 border-ink bg-paper px-2.5 py-1.5 text-xs font-bold" />
-          </div>
-          <button type="button" onClick={handleExportCSV} className="pop-btn flex items-center gap-1.5 bg-mint px-3.5 py-2 text-xs font-black">
-            <Download className="h-3.5 w-3.5" /> Ekspor CSV
-          </button>
-        </div>
-      </div>
+        }
+      />
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         {[

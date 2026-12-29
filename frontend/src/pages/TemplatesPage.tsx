@@ -18,6 +18,7 @@ import {
 import { useToast } from '../context/ToastContext';
 import { useBrand } from '../context/BrandContext';
 import { apiFetch, ApiError } from '../lib/api';
+import { PageHeader } from '../components/mint/PageHeader';
 import { cn, formatDateTimeID } from '../lib/utils';
 import { useAuth } from '../context/AuthContext';
 import { PopSelect } from '../components/mint/PopSelect';
@@ -401,36 +402,33 @@ export function TemplatesPage() {
   return (
     <div className="mx-auto max-w-6xl space-y-5">
       {/* Header & Main Actions */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="flex items-center gap-2 text-2xl font-black text-ink">
-            <Layers className="h-6 w-6" strokeWidth={2.5} /> Template Chat
-          </h1>
-          <p className="text-sm font-semibold text-ink/70">
-            Kelola template balasan cepat dengan gambar WebP otomatis, paket per sesi WhatsApp, serta cadangan impor/ekspor JSON.
-          </p>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <input
-            ref={importInputRef}
-            type="file"
-            accept=".json,application/json"
-            onChange={handleImportFile}
-            className="hidden"
-          />
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => importInputRef.current?.click()}
-            className="pop-btn inline-flex items-center gap-1.5 bg-paper px-3 py-2 text-xs"
-          >
-            <Upload className="h-4 w-4" /> Impor JSON
-          </button>
+      <PageHeader
+        icon={<Layers className="h-6 w-6 sm:h-7 sm:w-7" strokeWidth={2.4} />}
+        iconTone="lilac"
+        title="Template Chat"
+        subtitle="Kelola balasan cepat, media WebP, dan ekspor JSON."
+        actions={
+          <div className="flex w-full flex-wrap gap-2 sm:w-auto">
+            <input
+              ref={importInputRef}
+              type="file"
+              accept=".json,application/json"
+              onChange={handleImportFile}
+              className="hidden"
+            />
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => importInputRef.current?.click()}
+              className="pop-btn inline-flex flex-auto items-center justify-center gap-1.5 bg-paper px-3 py-2 text-xs sm:flex-none"
+            >
+              <Upload className="h-4 w-4" /> Impor JSON
+            </button>
           <button
             type="button"
             disabled={busy}
             onClick={handleExport}
-            className="pop-btn inline-flex items-center gap-1.5 bg-paper px-3 py-2 text-xs"
+            className="pop-btn inline-flex flex-auto items-center justify-center gap-1.5 bg-paper px-3 py-2 text-xs sm:flex-none"
           >
             <Download className="h-4 w-4" /> Ekspor Cadangan
           </button>
@@ -442,19 +440,20 @@ export function TemplatesPage() {
               setPkgDesc('');
               setPkgModalOpen(true);
             }}
-            className="pop-btn inline-flex items-center gap-1.5 bg-lilac px-3 py-2 text-xs"
+            className="pop-btn inline-flex flex-auto items-center justify-center gap-1.5 bg-lilac px-3 py-2 text-xs sm:flex-none"
           >
             <FolderKanban className="h-4 w-4" /> Kelola Paket
           </button>
           <button
             type="button"
             onClick={openCreateModal}
-            className="pop-btn inline-flex items-center gap-1.5 bg-lemon px-3.5 py-2 text-xs"
+            className="pop-btn inline-flex flex-auto items-center justify-center gap-1.5 bg-lemon px-3.5 py-2 text-xs sm:flex-none"
           >
             <Plus className="h-4 w-4" strokeWidth={2.8} /> Tambah Template
           </button>
         </div>
-      </div>
+        }
+      />
 
       {/* Session Package Assignment Strip */}
       <div className="pop-card p-4">

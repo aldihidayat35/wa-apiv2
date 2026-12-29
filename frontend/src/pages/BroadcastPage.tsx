@@ -15,6 +15,7 @@ import { apiFetch } from '../lib/api';
 import { BrandBadge, useBrand } from '../context/BrandContext';
 import { useToast } from '../context/ToastContext';
 import { PopSelect } from '../components/mint/PopSelect';
+import { PageHeader } from '../components/mint/PageHeader';
 import { cn } from '../lib/utils';
 
 interface BroadcastItem {
@@ -234,22 +235,22 @@ export function BroadcastPage() {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-black tracking-tight">Broadcast Multi-Brand</h1>
-          <p className="text-sm font-semibold text-ink/70">
-            Penerima, template, nomor pengirim, jadwal, dan laporan dipisahkan ketat per brand. Nomor WA internal Owner otomatis dikecualikan.
-          </p>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <button type="button" onClick={() => void handleRunDue()} className="pop-btn flex items-center gap-1.5 bg-paper px-3.5 py-2 text-xs font-black">
-            <Play className="h-3.5 w-3.5" /> Jalankan Jatuh Tempo
-          </button>
-          <button type="button" onClick={openCreateModal} className="pop-btn flex items-center gap-1.5 bg-lemon px-4 py-2 text-sm font-black">
-            <Plus className="h-4 w-4" strokeWidth={2.8} /> Buat Broadcast
-          </button>
-        </div>
-      </div>
+      <PageHeader
+        icon={<Megaphone className="h-6 w-6 sm:h-7 sm:w-7" strokeWidth={2.4} />}
+        iconTone="lemon"
+        title="Broadcast Multi-Brand"
+        subtitle="Kelola kampanye siaran terjadwal terpisah per brand."
+        actions={
+          <div className="flex w-full flex-wrap gap-2 sm:w-auto">
+            <button type="button" onClick={() => void handleRunDue()} className="pop-btn flex flex-auto items-center justify-center gap-1.5 bg-paper px-3.5 py-2 text-xs font-black sm:flex-none">
+              <Play className="h-3.5 w-3.5" /> Jalankan Jatuh Tempo
+            </button>
+            <button type="button" onClick={openCreateModal} className="pop-btn flex flex-auto items-center justify-center gap-1.5 bg-lemon px-4 py-2 text-sm font-black sm:flex-none">
+              <Plus className="h-4 w-4" strokeWidth={2.8} /> Buat Broadcast
+            </button>
+          </div>
+        }
+      />
 
       {loading ? (
         <div className="pop-card bg-paper p-8 text-center text-sm font-bold text-ink/60">Memuat broadcast…</div>

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -101,6 +101,57 @@ interface LiveMessage {
 }
 
 const QUICK_REACTIONS = ['⏳', '✅', '👍', '❤️', '😂', '🙏', '✈️'];
+const ID_WEEKDAYS = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
+
+function getDateKeyInTZ(iso?: string | null, tz = 'Asia/Jakarta'): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(d);
+  } catch {
+    return d.toISOString().slice(0, 10);
+  }
+}
+
+function dayDiffFromKeys(fromKey: string, toKey: string): number {
+  const [fy, fm, fd] = fromKey.split('-').map(Number);
+  const [ty, tm, td] = toKey.split('-').map(Number);
+  if (!fy || !fm || !fd || !ty || !tm || !td) return 999;
+  const fromUTC = Date.UTC(fy, fm - 1, fd);
+  const toUTC = Date.UTC(ty, tm - 1, td);
+  return Math.round((toUTC - fromUTC) / 86_400_000);
+}
+
+function formatChatDateDivider(iso?: string | null, tz = 'Asia/Jakarta'): string {
+  const msgKey = getDateKeyInTZ(iso, tz);
+  if (!msgKey) return '';
+  const now = new Date();
+  const todayKey = getDateKeyInTZ(now.toISOString(), tz);
+  const diff = dayDiffFromKeys(msgKey, todayKey);
+  if (diff === 0) return 'Hari ini';
+  if (diff === 1) return 'Kemarin';
+  const [y, m, d] = msgKey.split('-').map(Number);
+  const noonUTC = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+  if (diff >= 2 && diff <= 6) {
+    return ID_WEEKDAYS[noonUTC.getUTCDay()];
+  }
+  try {
+    return new Intl.DateTimeFormat('id-ID', {
+      timeZone: 'UTC',
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+    }).format(noonUTC);
+  } catch {
+    return msgKey;
+  }
+}
 
 function parsePayTrigger(raw: string): { amount: number; label: string } | null {
   const m = raw.trim().match(/^#pay-([^\s]+)(?:\s+([\s\S]+))?$/i);
@@ -323,6 +374,9 @@ export function InboxPage() {
   const [customEmojiOpenId, setCustomEmojiOpenId] = useState<string | null>(null);
   const [customEmojiInput, setCustomEmojiInput] = useState('');
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [floatingDateLabel, setFloatingDateLabel] = useState('');
+  const [floatingDateVisible, setFloatingDateVisible] = useState(false);
+  const floatingDateTimerRef = useRef<number | null>(null);
   const threadScrollRef = useRef<HTMLDivElement | null>(null);
   const autoScrollRef = useRef(true);
   const [mediaOpen, setMediaOpen] = useState(false);
@@ -767,6 +821,12 @@ export function InboxPage() {
     setCustomEmojiInput('');
     autoScrollRef.current = true;
     setShowScrollBottom(false);
+    setFloatingDateLabel('');
+    setFloatingDateVisible(false);
+    if (floatingDateTimerRef.current !== null) {
+      window.clearTimeout(floatingDateTimerRef.current);
+      floatingDateTimerRef.current = null;
+    }
     if (sourceMode === 'live' && activeJID) {
       setParams({ jid: activeJID });
       void loadLiveMessages(activeJID);
@@ -785,7 +845,49 @@ export function InboxPage() {
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     setShowScrollBottom(distanceFromBottom > 160);
     autoScrollRef.current = distanceFromBottom <= 160;
+
+    // WhatsApp-style floating sticky date pill tracking top visible message
+    const nodes = el.querySelectorAll<HTMLElement>('[data-msg-date]');
+    if (nodes.length > 0) {
+      const containerRect = el.getBoundingClientRect();
+      const threshold = containerRect.top + (isMobile ? 88 : 16);
+      let picked = '';
+      let firstVisible = '';
+      for (const node of nodes) {
+        const label = node.dataset.msgDate || '';
+        if (!label) continue;
+        const rect = node.getBoundingClientRect();
+        if (!firstVisible && rect.bottom > containerRect.top + (isMobile ? 72 : 4)) {
+          firstVisible = label;
+        }
+        if (rect.top <= threshold) {
+          picked = label;
+        } else {
+          break;
+        }
+      }
+      const nextLabel = picked || firstVisible;
+      if (nextLabel) {
+        setFloatingDateLabel(nextLabel);
+        setFloatingDateVisible(true);
+        if (floatingDateTimerRef.current !== null) {
+          window.clearTimeout(floatingDateTimerRef.current);
+        }
+        floatingDateTimerRef.current = window.setTimeout(() => {
+          setFloatingDateVisible(false);
+          floatingDateTimerRef.current = null;
+        }, 1400);
+      }
+    }
   };
+
+  useEffect(() => {
+    return () => {
+      if (floatingDateTimerRef.current !== null) {
+        window.clearTimeout(floatingDateTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (autoScrollRef.current) {
@@ -838,6 +940,12 @@ export function InboxPage() {
     if (sourceMode !== 'sim' || !simConvId) return;
     setExpandedOrderId('');
     setOrderFilter('all');
+    setFloatingDateLabel('');
+    setFloatingDateVisible(false);
+    if (floatingDateTimerRef.current !== null) {
+      window.clearTimeout(floatingDateTimerRef.current);
+      floatingDateTimerRef.current = null;
+    }
     apiFetch<{
       messages: typeof simMessages;
       orders: OrderSum[];
@@ -1596,13 +1704,13 @@ export function InboxPage() {
                     </button>
                   )}
                 </div>
-                <div className="flex flex-wrap gap-1">
+                <div className="flex flex-wrap gap-1.5">
                   {([['all', 'Semua'], ['dm', 'Personal'], ['group', 'Grup'], ['archived', 'Arsip']] as const).map(([k, lbl]) => (
                     <button
                       key={k}
                       type="button"
                       onClick={() => setLiveFilter(k)}
-                      className={cn('rounded-full border border-ink px-2 py-0.5 text-[10px] font-black', liveFilter === k ? 'bg-mint' : 'bg-paper-muted')}
+                      className={cn('flex-auto justify-center rounded-full border border-ink px-2.5 py-1 text-center text-[10px] font-black', liveFilter === k ? 'bg-mint' : 'bg-paper-muted')}
                     >
                       {lbl}
                     </button>
@@ -1736,8 +1844,8 @@ export function InboxPage() {
             isMobile && mobileLayer === 0 && 'pointer-events-none invisible'
           )}
         >
-          {/* Mobile Header: 1 clean row (← Name | AI Mode | (!) Orders | ⋮ Menu) */}
-          <div className="relative z-30 flex shrink-0 items-center justify-between gap-1.5 border-b-2 border-ink bg-paper-muted px-2.5 py-2 lg:hidden">
+          {/* Mobile Header: floating mint rounded bar matching main navbar (← Name | AI Mode | (!) Orders | ⋮ Menu) */}
+          <div className="absolute left-2.5 right-2.5 top-[calc(0.5rem+env(safe-area-inset-top))] z-30 flex h-[60px] items-center justify-between gap-1.5 rounded-[18px] border-2 border-ink bg-mint px-2.5 shadow-pop lg:hidden">
             <div className="flex min-w-0 flex-1 items-center gap-2">
               <button
                 type="button"
@@ -1805,7 +1913,7 @@ export function InboxPage() {
                   <MoreVertical className="h-4 w-4" strokeWidth={2.6} />
                 </button>
                 {mobileMoreOpen && (
-                  <div className="pop-card absolute right-0 top-11 z-50 w-52 space-y-1 p-1.5 shadow-pop">
+                  <div className="pop-card absolute right-0 top-[56px] z-50 w-52 space-y-1 p-1.5 shadow-pop">
                     {sourceMode === 'live' && activeJID && (
                       <>
                         <button
@@ -1976,7 +2084,7 @@ export function InboxPage() {
           </div>
 
           {activeMemoryResetAt && !(sourceMode === 'live' && activeIsGroup) && (
-            <div className="flex shrink-0 items-center justify-between gap-2 border-b-2 border-ink bg-lemon-soft px-3.5 py-1.5 text-[11px] font-bold text-ink">
+            <div className="hidden shrink-0 items-center justify-between gap-2 border-b-2 border-ink bg-lemon-soft px-3.5 py-1.5 text-[11px] font-bold text-ink lg:flex">
               <div className="flex min-w-0 items-center gap-1.5">
                 <Brain className="h-3.5 w-3.5 shrink-0" />
                 <span className="truncate">
@@ -1995,16 +2103,51 @@ export function InboxPage() {
           )}
 
           <div className="relative flex min-h-0 flex-1 flex-col">
+            {floatingDateLabel && (
+              <div
+                aria-hidden="true"
+                className={cn(
+                  'pointer-events-none absolute left-1/2 top-[calc(4.85rem+env(safe-area-inset-top))] z-20 -translate-x-1/2 transition-opacity duration-200 lg:top-2.5',
+                  floatingDateVisible ? 'opacity-100' : 'opacity-0'
+                )}
+              >
+                <span className="inline-block rounded-full border-2 border-ink bg-paper/95 px-3 py-0.5 text-[11px] font-black text-ink shadow-pop-sm backdrop-blur-[2px]">
+                  {floatingDateLabel}
+                </span>
+              </div>
+            )}
             <div
               ref={threadScrollRef}
               onScroll={handleThreadScroll}
-              className="no-scrollbar flex-1 space-y-2.5 overflow-y-auto bg-paper p-4"
+              className="no-scrollbar flex-1 space-y-2.5 overflow-y-auto bg-paper px-3 pb-4 pt-[calc(5.15rem+env(safe-area-inset-top))] lg:p-4"
             >
+            {activeMemoryResetAt && !(sourceMode === 'live' && activeIsGroup) && (
+              <div className="flex items-center justify-between gap-2 rounded-[12px] border-2 border-ink bg-lemon-soft px-3 py-1.5 text-[11px] font-bold text-ink shadow-pop-sm lg:hidden">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <Brain className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">
+                    Memori AI direset ({formatTimeID(activeMemoryResetAt)})
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={resettingMemory}
+                  onClick={() => void handleMemoryResetAction('restore')}
+                  className="pop-btn inline-flex shrink-0 items-center gap-1 bg-paper px-2 py-0.5 text-[10px] font-black disabled:opacity-50"
+                >
+                  <RotateCcw className="h-3 w-3" /> Pulihkan
+                </button>
+              </div>
+            )}
             {sourceMode === 'live' ? (
               liveMessages.length === 0 ? (
                 <div className="flex h-full items-center justify-center text-sm font-bold text-ink/60">Belum ada pesan tersimpan pada chat ini.</div>
               ) : (
                 liveMessages.map((m, idx) => {
+                  const dateKey = getDateKeyInTZ(m.timestamp, timezone);
+                  const prevDateKey = idx > 0 ? getDateKeyInTZ(liveMessages[idx - 1].timestamp, timezone) : '';
+                  const showDateDivider = Boolean(dateKey && dateKey !== prevDateKey);
+                  const dateLabel = formatChatDateDivider(m.timestamp, timezone);
                   const isSticker = m.media_type === 'sticker' && !failedMediaIds[m.id];
                   const isInlineImage = m.media_type === 'image' && !failedMediaIds[m.id];
                   const isStickerOnly = isSticker && !m.content;
@@ -2022,7 +2165,15 @@ export function InboxPage() {
                   ).map(([, v]) => v);
 
                   return (
-                    <div key={m.id} className={cn('group flex flex-col', m.is_from_me ? 'items-end' : 'items-start')}>
+                    <Fragment key={m.id}>
+                      {showDateDivider && (
+                        <div data-date-divider={dateLabel} className="my-2 flex justify-center">
+                          <span className="rounded-full border-2 border-ink bg-paper-muted px-3 py-0.5 text-[11px] font-black text-ink shadow-pop-sm">
+                            {dateLabel}
+                          </span>
+                        </div>
+                      )}
+                      <div data-msg-date={dateLabel} className={cn('group flex flex-col', m.is_from_me ? 'items-end' : 'items-start')}>
                       {isStickerOnly ? (
                         <div className="relative flex flex-col items-end">
                           {!m.is_from_me && m.sender_display_name && (
@@ -2251,18 +2402,34 @@ export function InboxPage() {
                         )}
                       </div>
                     </div>
+                    </Fragment>
                   );
                 })
               )
             ) : (
-              simMessages.map((m) => (
-                <div key={m.id} className={cn('flex', m.direction === 'outbound' ? 'justify-end' : 'justify-start')}>
-                  <div className={cn('max-w-[82%] rounded-[14px] border-2 border-ink px-3.5 py-2 shadow-pop-sm', m.direction === 'outbound' ? 'bg-mint-soft' : 'bg-paper-muted')}>
-                    <div className="text-[10px] font-black uppercase text-ink/60">{m.origin}</div>
-                    <div className="text-sm font-semibold">{m.body}</div>
-                  </div>
-                </div>
-              ))
+              simMessages.map((m, idx) => {
+                const dateKey = getDateKeyInTZ(m.sent_at, timezone);
+                const prevDateKey = idx > 0 ? getDateKeyInTZ(simMessages[idx - 1].sent_at, timezone) : '';
+                const showDateDivider = Boolean(dateKey && dateKey !== prevDateKey);
+                const dateLabel = formatChatDateDivider(m.sent_at, timezone);
+                return (
+                  <Fragment key={m.id}>
+                    {showDateDivider && (
+                      <div data-date-divider={dateLabel} className="my-2 flex justify-center">
+                        <span className="rounded-full border-2 border-ink bg-paper-muted px-3 py-0.5 text-[11px] font-black text-ink shadow-pop-sm">
+                          {dateLabel}
+                        </span>
+                      </div>
+                    )}
+                    <div data-msg-date={dateLabel} className={cn('flex', m.direction === 'outbound' ? 'justify-end' : 'justify-start')}>
+                      <div className={cn('max-w-[82%] rounded-[14px] border-2 border-ink px-3.5 py-2 shadow-pop-sm', m.direction === 'outbound' ? 'bg-mint-soft' : 'bg-paper-muted')}>
+                        <div className="text-[10px] font-black uppercase text-ink/60">{m.origin}</div>
+                        <div className="text-sm font-semibold">{m.body}</div>
+                      </div>
+                    </div>
+                  </Fragment>
+                );
+              })
             )}
 
             {activeDrafts.length > 0 && (
@@ -2787,7 +2954,7 @@ export function InboxPage() {
                               setExpandedOrderId('');
                             }}
                             className={cn(
-                              'rounded-full border-2 border-ink px-2.5 py-0.5 text-[10px] font-black transition-colors',
+                              'flex-auto justify-center rounded-full border-2 border-ink px-2.5 py-0.5 text-center text-[10px] font-black transition-colors',
                               orderFilter === key ? 'bg-mint shadow-pop-sm' : 'bg-paper hover:bg-paper-muted'
                             )}
                           >
@@ -3056,7 +3223,7 @@ export function InboxPage() {
                         type="button"
                         onClick={() => setQrisAmt(String(p.val))}
                         className={cn(
-                          'rounded-full border-2 border-ink px-2.5 py-0.5 text-[10px] font-black',
+                          'flex-auto justify-center rounded-full border-2 border-ink px-2.5 py-0.5 text-center text-[10px] font-black',
                           Number(qrisAmt) === p.val ? 'bg-lemon shadow-pop-sm' : 'bg-paper hover:bg-lemon-soft'
                         )}
                       >

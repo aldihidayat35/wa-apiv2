@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { AILabZoneMeta, AIZoneFlowchart, SimImageGateReport } from '../components/mint/AIZoneFlowchart';
 import { SimChatComposer, SimDraftFile } from '../components/mint/SimChatComposer';
+import { PageHeader } from '../components/mint/PageHeader';
 import { useBrand } from '../context/BrandContext';
 import { useToast } from '../context/ToastContext';
 import { apiFetch } from '../lib/api';
@@ -166,7 +167,7 @@ function formatIDR(val: number): string {
 }
 
 export function AILabPage() {
-  const { activeBrandId, activeBrand } = useBrand();
+  const { activeBrandId } = useBrand();
   const { toast } = useToast();
 
   const [sourceMode, setSourceMode] = useState<'simulator' | 'live'>('simulator');
@@ -421,40 +422,32 @@ export function AILabPage() {
   return (
     <div className="space-y-4">
       {/* Header Bar */}
-      <div className="pop-card flex flex-wrap items-center justify-between gap-3 bg-mint p-4">
-        <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <Workflow className="h-5 w-5" strokeWidth={2.6} />
-            <h1 className="text-lg font-black">AI Lab &amp; Visual Zone Tracker</h1>
-            {activeBrand?.name && (
-              <span className="rounded-full border-2 border-ink bg-lemon px-2.5 py-0.5 text-[10px] font-black">
-                {activeBrand.name}
-              </span>
-            )}
-          </div>
-          <p className="mt-0.5 text-xs font-bold text-ink/80">
-            Pantau posisi zona AI secara visual (Flow Chart), uji pesan list + multi-file/gambar + Smart Image Gate dalam sandbox aman (0 WA nyata terkirim).
-          </p>
-        </div>
+      <div className="pop-card space-y-3 bg-mint p-4">
+        <PageHeader
+          icon={<Workflow className="h-6 w-6 sm:h-7 sm:w-7" strokeWidth={2.4} />}
+          iconTone="paper"
+          title="AI Lab & Zone Tracker"
+          subtitle="Pantau alur zona AI dan uji percakapan di sandbox aman."
+        />
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex overflow-hidden rounded-[10px] border-2 border-ink bg-paper">
+          <div className="inline-flex w-full overflow-hidden rounded-[10px] border-2 border-ink bg-paper sm:w-auto">
             <button
               type="button"
               onClick={() => setSourceMode('simulator')}
-              className={cn('px-3 py-1.5 text-xs font-black transition-colors', sourceMode === 'simulator' ? 'bg-lemon text-ink' : 'hover:bg-paper-muted')}
+              className={cn('flex-1 px-3 py-1.5 text-center text-xs font-black transition-colors sm:flex-none', sourceMode === 'simulator' ? 'bg-lemon text-ink' : 'hover:bg-paper-muted')}
             >
               <Wand2 className="mr-1 inline h-3.5 w-3.5" /> Simulator Latihan
             </button>
             <button
               type="button"
               onClick={() => setSourceMode('live')}
-              className={cn('border-l-2 border-ink px-3 py-1.5 text-xs font-black transition-colors', sourceMode === 'live' ? 'bg-lilac-soft text-ink' : 'hover:bg-paper-muted')}
+              className={cn('flex-1 border-l-2 border-ink px-3 py-1.5 text-center text-xs font-black transition-colors sm:flex-none', sourceMode === 'live' ? 'bg-lilac-soft text-ink' : 'hover:bg-paper-muted')}
             >
               <Radio className="mr-1 inline h-3.5 w-3.5" /> Pantau Chat WA Nyata
             </button>
           </div>
-          <Link to="/ai-training" className="pop-btn inline-flex items-center gap-1 bg-paper px-3 py-1.5 text-xs">
+          <Link to="/ai-training" className="pop-btn inline-flex flex-auto items-center justify-center gap-1 bg-paper px-3 py-1.5 text-xs sm:flex-none">
             <GraduationCap className="h-3.5 w-3.5" /> Pelatihan AI
           </Link>
         </div>

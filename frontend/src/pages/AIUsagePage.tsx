@@ -1,8 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
 import {
   Activity,
-  ArrowLeft,
   BarChart3,
   Coins,
   Download,
@@ -16,6 +14,7 @@ import { useToast } from '../context/ToastContext';
 import { apiFetch, ApiError } from '../lib/api';
 import { cn, formatRupiah } from '../lib/utils';
 import { PopSelect } from '../components/mint/PopSelect';
+import { PageHeader } from '../components/mint/PageHeader';
 
 interface UsageSummary {
   total_calls: number;
@@ -227,23 +226,16 @@ export function AIUsagePage() {
   return (
     <div className="mx-auto max-w-6xl space-y-5">
       {/* Header */}
-      <div className="pop-card flex flex-wrap items-center justify-between gap-4 bg-lilac-soft p-5">
-        <div className="space-y-1">
-          <Link
-            to="/automation"
-            className="inline-flex items-center gap-1 rounded-full border border-ink bg-paper px-2.5 py-0.5 text-[11px] font-black hover:bg-lemon-soft"
-          >
-            <ArrowLeft className="h-3 w-3" /> Kembali ke AI & Otomasi
-          </Link>
-          <h1 className="flex items-center gap-2 text-2xl font-black">
-            <BarChart3 className="h-6 w-6" /> Laporan Usage & Biaya AI
-          </h1>
-          <p className="text-sm font-bold text-ink/75">
-            Pantau pemakaian token, estimasi biaya Rupiah, dan rincian kegunaan setiap panggilan AI & Vision.
-          </p>
-        </div>
+      <div className="pop-card space-y-3 bg-lilac-soft p-4 sm:p-5">
+        <PageHeader
+          icon={<BarChart3 className="h-6 w-6 sm:h-7 sm:w-7" strokeWidth={2.4} />}
+          iconTone="paper"
+          title="Laporan Usage & Biaya AI"
+          subtitle="Pantau pemakaian token, biaya, dan rincian panggilan AI."
+          backLink={{ to: '/automation', label: 'Kembali ke AI & Otomasi' }}
+        />
         <div className="flex flex-wrap items-center gap-2">
-          <div className="flex rounded-[10px] border-2 border-ink bg-paper p-0.5">
+          <div className="flex w-full rounded-[10px] border-2 border-ink bg-paper p-0.5 sm:w-auto">
             {RANGE_OPTIONS.map((opt) => (
               <button
                 key={opt.key}
@@ -253,7 +245,7 @@ export function AIUsagePage() {
                   setRange(opt.key);
                 }}
                 className={cn(
-                  'rounded-[7px] px-3 py-1 text-xs font-black transition-colors',
+                  'flex-1 rounded-[7px] px-2.5 py-1.5 text-center text-xs font-black transition-colors sm:flex-none sm:px-3',
                   range === opt.key ? 'bg-lemon text-ink shadow-pop-sm' : 'text-ink/70 hover:bg-lemon-soft'
                 )}
               >
@@ -261,20 +253,22 @@ export function AIUsagePage() {
               </button>
             ))}
           </div>
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => void load()}
-            className="pop-btn inline-flex h-9 items-center gap-1.5 bg-paper px-3 text-xs disabled:opacity-60"
-          >
-            <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} /> Muat Ulang
-          </button>
-          <a
-            href={exportUrl}
-            className="pop-btn inline-flex h-9 items-center gap-1.5 bg-mint px-3 text-xs"
-          >
-            <Download className="h-3.5 w-3.5" /> Export CSV
-          </a>
+          <div className="flex w-full flex-wrap gap-2 sm:w-auto">
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => void load()}
+              className="pop-btn inline-flex h-9 flex-auto items-center justify-center gap-1.5 bg-paper px-3 text-xs disabled:opacity-60 sm:flex-none"
+            >
+              <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} /> Muat Ulang
+            </button>
+            <a
+              href={exportUrl}
+              className="pop-btn inline-flex h-9 flex-auto items-center justify-center gap-1.5 bg-mint px-3 text-xs sm:flex-none"
+            >
+              <Download className="h-3.5 w-3.5" /> Export CSV
+            </a>
+          </div>
         </div>
       </div>
 
