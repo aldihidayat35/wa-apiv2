@@ -314,16 +314,41 @@ func isOrderIntent(msg string) bool {
 	return false
 }
 
+var qrisTypoRe = regexp.MustCompile(`\bq(?:i+r+i*s+|r+i+s+s+|rs)(nya)?\b`)
+
+func normalizeQRISSpelling(low string) string {
+	return qrisTypoRe.ReplaceAllString(low, "qris$1")
+}
+
 func isPaymentDestinationRequest(msg string) bool {
-	low := strings.ToLower(strings.TrimSpace(msg))
+	low := normalizeQRISSpelling(strings.ToLower(strings.TrimSpace(msg)))
+	if low == "" {
+		return false
+	}
+	for _, neg := range []string{
+		"selain qris", "bukan qris", "tanpa qris",
+		"gagal scan", "error qris", "qris error", "qris gagal",
+		"ga bisa scan", "gak bisa scan", "tidak bisa scan",
+	} {
+		if strings.Contains(low, neg) {
+			return false
+		}
+	}
+	clean := strings.Trim(low, ".!?,😊🙏 ")
+	if clean == "qris" {
+		return true
+	}
 	for _, kw := range []string{
 		"kirim ke mana", "kirim kemana",
 		"bayar ke mana", "bayar kemana",
 		"bayarnya ke mana", "bayarnya kemana",
 		"transfer ke mana", "transfer kemana",
 		"tf ke mana", "tf kemana",
-		"no rek", "nomor rekening",
+		"no rek", "nomor rekening", "rekeningnya", "minta rek", "kirim rek",
 		"minta qris", "kirim qris", "qris nya", "qrisnya", "mana qris", "scan qris",
+		"pake qris", "pakai qris", "make qris", "bayar qris", "via qris", "lewat qris",
+		"qris kak", "qris min", "qris dong", "qris aja", "qris ya", "mau qris", "boleh qris",
+		"kirimkan qris", "barcode qris", "minta barcode", "kirim barcode", "kode qris", "kode qr",
 	} {
 		if strings.Contains(low, kw) {
 			return true
@@ -1763,6 +1788,17 @@ func (s *Server) issueUpfrontFullCheckQRIS(
 	amount int64,
 	svcID ...*uuid.UUID,
 ) (res stageTurnResult, err error) {
+	return s.issueUpfrontFullCheckQRISWithDoc(ctx, brandID, convID, orderID, orderCode, svcName, deviceID, waJID, amount, true, svcID...)
+}
+
+func (s *Server) issueUpfrontFullCheckQRISWithDoc(
+	ctx context.Context,
+	brandID, convID, orderID uuid.UUID,
+	orderCode, svcName, deviceID, waJID string,
+	amount int64,
+	hasDoc bool,
+	svcID ...*uuid.UUID,
+) (res stageTurnResult, err error) {
 	var resolvedSvcID *uuid.UUID
 	if len(svcID) > 0 && svcID[0] != nil && *svcID[0] != uuid.Nil {
 		sid := *svcID[0]
@@ -1801,7 +1837,10 @@ func (s *Server) issueUpfrontFullCheckQRIS(
 	if cerr := tx.Commit(ctx); cerr != nil {
 		return res, cerr
 	}
-	caption := fmt.Sprintf("Siap Kak, file-nya sudah kami terima untuk %s ya 😊 Untuk pembayarannya di awal ya Kak (%s), silakan payment di sini. Kalau sudah bayar kabari kami ya.", svcName, formatRupiahID(amount))
+	caption := fmt.Sprintf("Siap Kak, ini QRIS untuk %s sebesar %s ya 😊 Silakan payment di sini, kalau sudah bayar dan file-nya siap boleh langsung dikirim ya Kak.", svcName, formatRupiahID(amount))
+	if hasDoc {
+		caption = fmt.Sprintf("Siap Kak, file-nya sudah kami terima untuk %s ya 😊 Untuk pembayarannya di awal ya Kak (%s), silakan payment di sini. Kalau sudah bayar kabari kami ya.", svcName, formatRupiahID(amount))
+	}
 	qrisMsgID, qerr := s.sendOutboundStageQRISWithCaption(ctx, convID, deviceID, waJID, orderID, orderCode, invCode, brandID, amount, caption)
 	if qerr != nil {
 		_, _ = s.pool.Exec(ctx, `UPDATE orders SET agent_stage=$2, dp_qris_sent_at=NULL WHERE id=$1`, orderID, StageMenungguSetujuDP)
@@ -2906,10 +2945,11 @@ func (s *Server) runStage1Turn(
 			return res, insErr
 		}
 		_, _ = s.pool.Exec(ctx, `UPDATE conversations SET active_order_id = $2, updated_at = NOW() WHERE id = $1`, convID, newOrderID)
-		// Fast-track: if this is an upfront check service (CEK-*) and client already sent a document, emit QRIS immediately on Turn 1!
-		if isUpfrontFullPaymentService(matchedSvcCode, svcName) && svcPrice > 0 && s.hasRecentDocumentForConv(ctx, brandID, convID, att) {
+		// Fast-track: if this is an upfront check service (CEK-*) and client already sent a document OR explicitly asks for QRIS, emit QRIS immediately on Turn 1!
+		hasDoc := s.hasRecentDocumentForConv(ctx, brandID, convID, att)
+		if isUpfrontFullPaymentService(matchedSvcCode, svcName) && svcPrice > 0 && (hasDoc || isPaymentDestinationRequest(trimmed)) {
 			mID := matchedSvcID
-			if qRes, qErr := s.issueUpfrontFullCheckQRIS(ctx, brandID, convID, newOrderID, newCode, svcName, deviceID, waJID, svcPrice, &mID); qErr == nil {
+			if qRes, qErr := s.issueUpfrontFullCheckQRISWithDoc(ctx, brandID, convID, newOrderID, newCode, svcName, deviceID, waJID, svcPrice, hasDoc, &mID); qErr == nil {
 				markEvent(newOrderID, "stage1_upfront_qris_sent")
 				return qRes, nil
 			}
@@ -3044,10 +3084,11 @@ func (s *Server) runStage1Turn(
 					    last_question_type = 'offer_form', last_question_key = '', updated_at = NOW()
 					WHERE id = $1
 				`, orderID, newSvcID, newSvcName, newSvcPrice, StageSapaanAwal)
-				// Fast-track: switching to upfront check service (CEK-*) with document already sent -> emit Dynamic QRIS immediately!
-				if isUpfrontFullPaymentService(newSvcCode, newSvcName) && newSvcPrice > 0 && s.hasRecentDocumentForConv(ctx, brandID, convID, att) {
+				// Fast-track: switching to upfront check service (CEK-*) with document already sent OR explicit QRIS request -> emit Dynamic QRIS immediately!
+				hasDoc := s.hasRecentDocumentForConv(ctx, brandID, convID, att)
+				if isUpfrontFullPaymentService(newSvcCode, newSvcName) && newSvcPrice > 0 && (hasDoc || isPaymentDestinationRequest(trimmed)) {
 					nID := newSvcID
-					if qRes, qErr := s.issueUpfrontFullCheckQRIS(ctx, brandID, convID, orderID, orderCode, newSvcName, deviceID, waJID, newSvcPrice, &nID); qErr == nil {
+					if qRes, qErr := s.issueUpfrontFullCheckQRISWithDoc(ctx, brandID, convID, orderID, orderCode, newSvcName, deviceID, waJID, newSvcPrice, hasDoc, &nID); qErr == nil {
 						markEvent(orderID, "stage1_service_switched_upfront_qris")
 						return qRes, nil
 					}
@@ -3074,12 +3115,11 @@ func (s *Server) runStage1Turn(
 	}
 
 	// Live conversational DP sync: if the previous outbound AI message already offered DP
-	// (even while DB agent_stage lagged in VALIDASI_FORM/MENUNGGU_FORM/GALI_KEBUTUHAN because client answered conversationally),
-	// and client replies affirmatively ("boleh kak", "oke", "ya", "lanjut", etc.),
+	// OR client explicitly asked for QRIS on a fixed-price non-upfront service,
 	// validate a rounded 20–30% DP amount via backend rules and transition cleanly into StageMenungguSetujuDP so QRIS is sent immediately!
 	if (orderStage == StageSapaanAwal || orderStage == StageMenungguForm || orderStage == StageValidasiForm || orderStage == StageGaliKebutuhan) &&
 		(isDPApprovalAnswer(trimmed) || isShortAffirmative(trimmed)) &&
-		!strings.Contains(trimmed, "?") {
+		(!strings.Contains(trimmed, "?") || isPaymentDestinationRequest(trimmed)) {
 		var prevOutbound string
 		_ = s.pool.QueryRow(ctx, `
 			SELECT COALESCE(body, '') FROM messages
@@ -3089,7 +3129,8 @@ func (s *Server) runStage1Turn(
 		`, convID, resetAt).Scan(&prevOutbound)
 		prevLower := strings.ToLower(prevOutbound)
 		prevOfferedDP := lastQType == "confirm_dp" || (strings.Contains(prevLower, "dp") && (strings.Contains(prevLower, "lanjut dp") || strings.Contains(prevLower, "mau dp") || strings.Contains(prevLower, "ok dp") || strings.Contains(prevLower, "rp")))
-		if prevOfferedDP && dpQRISSentAt == nil && svcIsFixedPrice {
+		explicitQRIS := isPaymentDestinationRequest(trimmed) && !isUpfrontFullPaymentService(svcCode, svcNameLookup)
+		if (prevOfferedDP || explicitQRIS) && dpQRISSentAt == nil && svcIsFixedPrice && netAmt > 0 {
 			// Guard against stale DB service/price: if the AI's preceding summary explicitly names
 			// a different active catalog service, synchronize the order before calculating DP!
 			if sm := summaryServiceRe.FindStringSubmatch(prevOutbound); len(sm) >= 2 {
@@ -3127,14 +3168,15 @@ func (s *Server) runStage1Turn(
 	// --- STAGE MACHINE ---
 	switch orderStage {
 	case StageSapaanAwal:
-		// Fast-track upfront check service (CEK-*) once client already sent their file -> emit Dynamic QRIS right away!
-		if isUpfrontFullPaymentService(svcCode, svcNameLookup) && netAmt > 0 && s.hasRecentDocumentForConv(ctx, brandID, convID, att) {
+		// Fast-track upfront check service (CEK-*) once client already sent their file OR explicitly asks for QRIS -> emit Dynamic QRIS right away!
+		hasDoc := s.hasRecentDocumentForConv(ctx, brandID, convID, att)
+		if isUpfrontFullPaymentService(svcCode, svcNameLookup) && netAmt > 0 && (hasDoc || isPaymentDestinationRequest(trimmed)) {
 			var sPtr *uuid.UUID
 			if resolvedSvcID != uuid.Nil {
 				sid := resolvedSvcID
 				sPtr = &sid
 			}
-			if qRes, qErr := s.issueUpfrontFullCheckQRIS(ctx, brandID, convID, orderID, orderCode, svcName, deviceID, waJID, netAmt, sPtr); qErr == nil {
+			if qRes, qErr := s.issueUpfrontFullCheckQRISWithDoc(ctx, brandID, convID, orderID, orderCode, svcName, deviceID, waJID, netAmt, hasDoc, sPtr); qErr == nil {
 				markEvent(orderID, "stage1_upfront_qris_sent")
 				return qRes, nil
 			}
