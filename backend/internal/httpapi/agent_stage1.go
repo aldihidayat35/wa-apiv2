@@ -314,6 +314,48 @@ func isOrderIntent(msg string) bool {
 	return false
 }
 
+// isUpfrontCheckOrderIntent detects clear intent to order/reorder a checking service (Cek Turnitin / AI / iThenticate)
+// so Dynamic QRIS is sent immediately without waiting for file upload. Pure price inquiries return false.
+func isUpfrontCheckOrderIntent(msg string) bool {
+	if isOrderIntent(msg) || isPaymentDestinationRequest(msg) {
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(msg))
+	if low == "" {
+		return false
+	}
+	hasCommit := false
+	for _, kw := range []string{
+		"mau cek", "ingin cek", "pengen cek", "pgn cek",
+		"jadi cek", "jdinya cek", "jadinya cek",
+		"order cek", "pesan cek", "cek lagi", "cek ulang", "di cek lagi", "dicek lagi",
+		"cek in", "cekin", "tolong cek", "minta cek", "bantu cek",
+		"cek file", "cek dokumen", "cek skripsi", "cek makalah", "cek artikel", "cek jurnal",
+		"ini untuk cek", "langsung cek", "gas cek",
+	} {
+		if strings.Contains(low, kw) {
+			hasCommit = true
+			break
+		}
+	}
+	if !hasCommit {
+		return false
+	}
+	for _, pq := range []string{"berapa", "brp", "brapa", "harga", "tarif", "biaya", "pricelist", "daftar harga"} {
+		if strings.Contains(low, pq) {
+			strongCommit := strings.Contains(low, "mau cek") || strings.Contains(low, "jadi cek") ||
+				strings.Contains(low, "jdinya cek") || strings.Contains(low, "jadinya cek") ||
+				strings.Contains(low, "order") || strings.Contains(low, "pesan") ||
+				strings.Contains(low, "cek lagi") || strings.Contains(low, "cek ulang") ||
+				strings.Contains(low, "di cek lagi") || strings.Contains(low, "dicek lagi")
+			if !strongCommit {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 var qrisTypoRe = regexp.MustCompile(`\bq(?:i+r+i*s+|r+i+s+s+|rs)(nya)?\b`)
 
 func normalizeQRISSpelling(low string) string {
@@ -623,6 +665,40 @@ func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.U
 		strings.Contains(low, "turunkan ai") ||
 		strings.Contains(low, "turunin ai") ||
 		strings.Contains(low, "humanize")
+
+	// When client says they will paraphrase THEMSELVES before re-checking (e.g. "Apa bisa di cek lagi kah kak? Saya mau parafrase dlu"),
+	// match the checking service (CEK-TURNITIN / CEK-PAKET-TA), NOT the paraphrasing service (PRF-20 Rp65.000).
+	selfParaphraseRecheck := (strings.Contains(low, "saya mau parafrase") ||
+		strings.Contains(low, "aku mau parafrase") ||
+		strings.Contains(low, "mau parafrase dlu") ||
+		strings.Contains(low, "mau parafrase dulu") ||
+		strings.Contains(low, "parafrase sendiri") ||
+		strings.Contains(low, "parafase sendiri") ||
+		strings.Contains(low, "parafrase dlu") ||
+		strings.Contains(low, "parafrase dulu")) &&
+		(strings.Contains(low, "cek lagi") || strings.Contains(low, "di cek lagi") || strings.Contains(low, "dicek lagi") ||
+			strings.Contains(low, "cek ulang") || strings.Contains(low, "di cek ulang") || strings.Contains(low, "dicek ulang") ||
+			strings.Contains(low, "recheck"))
+	if selfParaphraseRecheck {
+		targetCode := "CEK-TURNITIN"
+		if hasAITerm {
+			targetCode = "CEK-PAKET-TA"
+		}
+		for _, c := range cands {
+			if strings.EqualFold(c.code, targetCode) {
+				return resolveMatch(c)
+			}
+		}
+		for _, c := range cands {
+			if strings.EqualFold(c.code, "CEK-TURNITIN") {
+				return resolveMatch(c)
+			}
+		}
+		hasParafraseTerm = false
+		if !hasAITerm {
+			hasTurnitinTerm = true
+		}
+	}
 
 	if hasParafraseTerm {
 		var targetCode string
@@ -2773,13 +2849,15 @@ func (s *Server) runStage1Turn(
 				resolvedSvcName = svcName
 			}
 			var currentPrice int64
+			var resolvedSvcCode string
 			if past.ServiceID != "" {
 				if parsedID, perr := uuid.Parse(past.ServiceID); perr == nil {
-					var pName string
+					var pCode, pName string
 					var pBase int64
-					if s.pool.QueryRow(ctx, `SELECT name, base_price FROM services WHERE id=$1 AND brand_id=$2 AND is_active=TRUE`, parsedID, brandID).Scan(&pName, &pBase) == nil {
+					if s.pool.QueryRow(ctx, `SELECT code, name, base_price FROM services WHERE id=$1 AND brand_id=$2 AND is_active=TRUE`, parsedID, brandID).Scan(&pCode, &pName, &pBase) == nil {
 						sid := parsedID
 						resolvedSvcID = &sid
+						resolvedSvcCode = pCode
 						resolvedSvcName = pName
 						currentPrice = pBase
 					}
@@ -2788,6 +2866,7 @@ func (s *Server) runStage1Turn(
 			if resolvedSvcID == nil && ok {
 				sid := matchedSvcID
 				resolvedSvcID = &sid
+				resolvedSvcCode = matchedSvcCode
 				resolvedSvcName = svcName
 				currentPrice = svcPrice
 			}
@@ -2832,6 +2911,15 @@ func (s *Server) runStage1Turn(
 				_ = tx.Commit(ctx)
 			}
 			_, _ = s.pool.Exec(ctx, `UPDATE conversations SET active_order_id = $2, updated_at = NOW() WHERE id = $1`, convID, newOrderID)
+
+			// Fast-track upfront check reorder (CEK-*) -> emit Dynamic QRIS immediately without waiting for file upload!
+			hasDoc := s.hasRecentDocumentForConv(ctx, brandID, convID, att)
+			if isUpfrontFullPaymentService(resolvedSvcCode, resolvedSvcName) && currentPrice > 0 && (hasDoc || isPaymentDestinationRequest(trimmed) || isUpfrontCheckOrderIntent(trimmed)) {
+				if qRes, qErr := s.issueUpfrontFullCheckQRISWithDoc(ctx, brandID, convID, newOrderID, newCode, resolvedSvcName, deviceID, waJID, currentPrice, hasDoc, resolvedSvcID); qErr == nil {
+					markEvent(newOrderID, "stage2_repeat_upfront_qris_sent")
+					return qRes, nil
+				}
+			}
 
 			fallback := fmt.Sprintf("Boleh, Kak. Yang kemarin formatnya %s, ya? Untuk kali ini topiknya apa, Kak? Ada perubahan ketentuan atau deadline?", reusable)
 			reply := s1Reply(map[string]any{
@@ -2945,9 +3033,9 @@ func (s *Server) runStage1Turn(
 			return res, insErr
 		}
 		_, _ = s.pool.Exec(ctx, `UPDATE conversations SET active_order_id = $2, updated_at = NOW() WHERE id = $1`, convID, newOrderID)
-		// Fast-track: if this is an upfront check service (CEK-*) and client already sent a document OR explicitly asks for QRIS, emit QRIS immediately on Turn 1!
+		// Fast-track: if this is an upfront check service (CEK-*) and client already sent a document OR explicitly asks for QRIS OR expresses check order intent, emit QRIS immediately on Turn 1!
 		hasDoc := s.hasRecentDocumentForConv(ctx, brandID, convID, att)
-		if isUpfrontFullPaymentService(matchedSvcCode, svcName) && svcPrice > 0 && (hasDoc || isPaymentDestinationRequest(trimmed)) {
+		if isUpfrontFullPaymentService(matchedSvcCode, svcName) && svcPrice > 0 && (hasDoc || isPaymentDestinationRequest(trimmed) || isUpfrontCheckOrderIntent(trimmed)) {
 			mID := matchedSvcID
 			if qRes, qErr := s.issueUpfrontFullCheckQRISWithDoc(ctx, brandID, convID, newOrderID, newCode, svcName, deviceID, waJID, svcPrice, hasDoc, &mID); qErr == nil {
 				markEvent(newOrderID, "stage1_upfront_qris_sent")
@@ -3084,9 +3172,9 @@ func (s *Server) runStage1Turn(
 					    last_question_type = 'offer_form', last_question_key = '', updated_at = NOW()
 					WHERE id = $1
 				`, orderID, newSvcID, newSvcName, newSvcPrice, StageSapaanAwal)
-				// Fast-track: switching to upfront check service (CEK-*) with document already sent OR explicit QRIS request -> emit Dynamic QRIS immediately!
+				// Fast-track: switching to upfront check service (CEK-*) with document already sent OR explicit QRIS request OR clear check order intent -> emit Dynamic QRIS immediately!
 				hasDoc := s.hasRecentDocumentForConv(ctx, brandID, convID, att)
-				if isUpfrontFullPaymentService(newSvcCode, newSvcName) && newSvcPrice > 0 && (hasDoc || isPaymentDestinationRequest(trimmed)) {
+				if isUpfrontFullPaymentService(newSvcCode, newSvcName) && newSvcPrice > 0 && (hasDoc || isPaymentDestinationRequest(trimmed) || isUpfrontCheckOrderIntent(trimmed)) {
 					nID := newSvcID
 					if qRes, qErr := s.issueUpfrontFullCheckQRISWithDoc(ctx, brandID, convID, orderID, orderCode, newSvcName, deviceID, waJID, newSvcPrice, hasDoc, &nID); qErr == nil {
 						markEvent(orderID, "stage1_service_switched_upfront_qris")
@@ -3168,9 +3256,9 @@ func (s *Server) runStage1Turn(
 	// --- STAGE MACHINE ---
 	switch orderStage {
 	case StageSapaanAwal:
-		// Fast-track upfront check service (CEK-*) once client already sent their file OR explicitly asks for QRIS -> emit Dynamic QRIS right away!
+		// Fast-track upfront check service (CEK-*) once client already sent their file OR explicitly asks for QRIS OR expresses check order intent -> emit Dynamic QRIS right away!
 		hasDoc := s.hasRecentDocumentForConv(ctx, brandID, convID, att)
-		if isUpfrontFullPaymentService(svcCode, svcNameLookup) && netAmt > 0 && (hasDoc || isPaymentDestinationRequest(trimmed)) {
+		if isUpfrontFullPaymentService(svcCode, svcNameLookup) && netAmt > 0 && (hasDoc || isPaymentDestinationRequest(trimmed) || isUpfrontCheckOrderIntent(trimmed)) {
 			var sPtr *uuid.UUID
 			if resolvedSvcID != uuid.Nil {
 				sid := resolvedSvcID

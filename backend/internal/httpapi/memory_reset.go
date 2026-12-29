@@ -618,3 +618,301 @@ func (s *Server) tryHandleActiveOrderAdditionalInstruction(
 	slog.Info("active_order_note.recorded", "order_id", orderID, "order_code", orderCode, "conv_id", convID)
 	return true, reply
 }
+
+func hasReorderOrNewOrderSignal(msg string, hasNonProofDoc bool) bool {
+	if hasNonProofDoc {
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(msg))
+	for _, kw := range []string{
+		"file baru", "dokumen baru", "cek lagi", "cek ulang", "di cek lagi", "dicek lagi",
+		"order lagi", "pesan lagi", "reorder", "re-order", "pre-order", "preorder",
+		"yang baru", "yg baru", "order baru", "mau cek", "mau pesan", "mau order",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// tryHandleProactivePaymentProof handles unsolicited/reorder payment-proof screenshots
+// (e.g., returning client paid directly to a previous QRIS before a new invoice was issued).
+// It reconciles the intended service/amount, creates or updates a staging draft order + pending invoice +
+// dp_verification_requests row, links any accompanying document attachment, notifies Owner WA for Reply ACC,
+// and replies warmly without confirming payment success prematurely.
+func (s *Server) tryHandleProactivePaymentProof(
+	ctx context.Context,
+	brandID, convID, custID uuid.UUID,
+	deviceID, waJID, custName, combinedInbound string,
+	waitedAtts []chatAttachmentRow,
+	proof *paymentProofAlertPayload,
+	autoSend bool,
+) (handled bool, reply string, err error) {
+	if s.pool == nil || proof == nil || convID == uuid.Nil {
+		return false, "", nil
+	}
+
+	hasNonProofDoc := false
+	for _, a := range waitedAtts {
+		if a.ID == proof.AttachmentID || a.GatewayMessageID == proof.SourceMsgID {
+			continue
+		}
+		if a.InferredRole != "payment_proof" {
+			hasNonProofDoc = true
+			break
+		}
+	}
+
+	// Check existing unpaid pre-payment draft order.
+	var draftID uuid.UUID
+	var draftCode, draftTitle string
+	var draftSvcID *uuid.UUID
+	var draftNet int64
+	hasDraft := s.pool.QueryRow(ctx, `
+		SELECT id, order_code, title, service_id, COALESCE(net_amount, 0)
+		FROM orders
+		WHERE brand_id = $1 AND conversation_id = $2
+		  AND status = 'draft' AND COALESCE(payment_status, 'unpaid') = 'unpaid'
+		  AND COALESCE(agent_stage, '') IN ('SAPAAN_AWAL', 'MENUNGGU_FORM', 'VALIDASI_FORM', 'GALI_KEBUTUHAN', 'MENUNGGU_SETUJU_DP')
+		ORDER BY updated_at DESC
+		LIMIT 1
+	`, brandID, convID).Scan(&draftID, &draftCode, &draftTitle, &draftSvcID, &draftNet) == nil
+
+	// If an ACTIVE (not closed/cancelled) order was verified < 30m ago AND there is no unpaid draft
+	// AND no reorder/new-file signal, let tryHandleLatePaymentProofAfterACC handle it as a duplicate proof.
+	var recentActiveVerified bool
+	_ = s.pool.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1
+			FROM dp_verification_requests dv
+			JOIN orders o ON o.id = dv.order_id
+			WHERE dv.brand_id = $1 AND dv.conversation_id = $2
+			  AND dv.status = 'verified'
+			  AND dv.verified_at >= NOW() - interval '30 minutes'
+			  AND o.status = 'active'
+		)
+	`, brandID, convID).Scan(&recentActiveVerified)
+	if recentActiveVerified && !hasDraft && !hasReorderOrNewOrderSignal(combinedInbound, hasNonProofDoc) {
+		return false, "", nil
+	}
+
+	proofAmt := int64(0)
+	if proof.Analysis != nil && proof.Analysis.Amount > 0 {
+		proofAmt = proof.Analysis.Amount
+	}
+
+	// Resolve intended service & amount (avoid locking onto a wrong draft price like Parafrase Rp65k when proof is Rp10k).
+	var resolvedSvcID *uuid.UUID
+	var resolvedSvcCode, resolvedTitle string
+	resolvedAmt := proofAmt
+	if mID, mCode, mName, mPrice, _, matched := s.matchBrandServiceForMessage(ctx, brandID, combinedInbound); matched && mPrice > 0 {
+		sid := mID
+		resolvedSvcID = &sid
+		resolvedSvcCode = mCode
+		resolvedTitle = mName
+		resolvedAmt = mPrice
+	} else {
+		// 1) Check client's most recent closed order service (ideal for reorders like Nita Dewi Cek Turnitin Rp10.000).
+		var pID uuid.UUID
+		var pCode, pName string
+		var pPrice int64
+		if s.pool.QueryRow(ctx, `
+			SELECT s.id, s.code, s.name, s.base_price
+			FROM orders o
+			JOIN services s ON s.id = o.service_id
+			WHERE o.brand_id = $1 AND o.customer_id = $2
+			  AND o.status = 'closed' AND s.is_active = TRUE
+			ORDER BY o.updated_at DESC
+			LIMIT 1
+		`, brandID, custID).Scan(&pID, &pCode, &pName, &pPrice) == nil && (proofAmt == 0 || pPrice == proofAmt) {
+			sid := pID
+			resolvedSvcID = &sid
+			resolvedSvcCode = pCode
+			resolvedTitle = pName
+			resolvedAmt = pPrice
+		}
+		// 2) Match active fixed-price service by exact proof amount (preferring CEK-* checking services).
+		if resolvedSvcID == nil && proofAmt > 0 {
+			if s.pool.QueryRow(ctx, `
+				SELECT id, code, name, base_price FROM services
+				WHERE brand_id = $1 AND is_active = TRUE AND is_fixed_price = TRUE AND base_price = $2
+				ORDER BY CASE WHEN UPPER(code) LIKE 'CEK-%' THEN 0 ELSE 1 END, name ASC
+				LIMIT 1
+			`, brandID, proofAmt).Scan(&pID, &pCode, &pName, &pPrice) == nil {
+				sid := pID
+				resolvedSvcID = &sid
+				resolvedSvcCode = pCode
+				resolvedTitle = pName
+				resolvedAmt = pPrice
+			}
+		}
+		// 3) Fall back to existing draft or generic order using proofAmt.
+		if resolvedSvcID == nil {
+			if hasDraft && (proofAmt == 0 || draftNet == proofAmt) {
+				resolvedSvcID = draftSvcID
+				resolvedTitle = draftTitle
+				resolvedAmt = draftNet
+				if resolvedAmt <= 0 {
+					resolvedAmt = proofAmt
+				}
+			} else if proofAmt > 0 {
+				resolvedTitle = "Pesanan Baru"
+				resolvedAmt = proofAmt
+			} else {
+				return false, "", nil
+			}
+		}
+	}
+	if resolvedAmt <= 0 {
+		return false, "", nil
+	}
+
+	isFull := isUpfrontFullPaymentService(resolvedSvcCode, resolvedTitle) || (proofAmt > 0 && proofAmt >= resolvedAmt)
+	invType := "dp"
+	invPrefix := "INV-DP"
+	dpPct := 30
+	expectedAmt := resolvedAmt
+	if isFull {
+		invType = "full"
+		invPrefix = "INV-FULL"
+		dpPct = 100
+	} else {
+		var brandPaySettings json.RawMessage
+		_ = s.pool.QueryRow(ctx, `SELECT payment_settings FROM brands WHERE id = $1`, brandID).Scan(&brandPaySettings)
+		if calcDP, calcPct, needsOwner, _ := selectDPAmountInRange(resolvedAmt, brandPaySettings); !needsOwner && calcDP > 0 {
+			expectedAmt = calcDP
+			dpPct = calcPct
+		} else if proofAmt > 0 && proofAmt < resolvedAmt {
+			expectedAmt = proofAmt
+		}
+	}
+
+	orderID := draftID
+	orderCode := draftCode
+	now := time.Now().UTC()
+	tx, terr := s.pool.Begin(ctx)
+	if terr != nil {
+		return false, "", terr
+	}
+	if hasDraft {
+		_, uerr := tx.Exec(ctx, `
+			UPDATE orders
+			SET service_id = COALESCE($2, service_id),
+			    title = $3,
+			    total_amount = $4, net_amount = $4, remaining_amount = $4,
+			    dp_percent = $5, dp_amount = $6, dp_offered_amount = $6,
+			    dp_offered_at = COALESCE(dp_offered_at, $7),
+			    payment_reported_at = $7,
+			    agent_stage = $8,
+			    last_question_type = 'await_owner_acc',
+			    updated_at = $7
+			WHERE id = $1
+		`, orderID, resolvedSvcID, resolvedTitle, resolvedAmt, dpPct, expectedAmt, now, StageMenungguVerifikasiOwner)
+		if uerr != nil {
+			_ = tx.Rollback(ctx)
+			return false, "", uerr
+		}
+	} else {
+		orderID = uuid.New()
+		orderCode = stagingOrderCode(orderID)
+		_, ierr := tx.Exec(ctx, `
+			INSERT INTO orders (
+				id, brand_id, conversation_id, order_code, customer_id, service_id, title, status, payment_status,
+				total_amount, discount_amount, net_amount, dp_percent, dp_amount, paid_amount, remaining_amount,
+				latest_source, agent_stage, dp_offered_amount, dp_offered_at, payment_reported_at,
+				last_question_type, is_recorded
+			) VALUES (
+				$1,$2,$3,$4,$5,$6,$7,'draft','unpaid',
+				$8,0,$8,$9,$10,0,$8,
+				'whatsapp',$11,$10,$12,$12,
+				'await_owner_acc',FALSE
+			)
+		`, orderID, brandID, convID, orderCode, custID, resolvedSvcID, resolvedTitle, resolvedAmt, dpPct, expectedAmt, StageMenungguVerifikasiOwner, now)
+		if ierr != nil {
+			_ = tx.Rollback(ctx)
+			return false, "", ierr
+		}
+	}
+	_, _ = tx.Exec(ctx, `UPDATE conversations SET active_order_id = $2, updated_at = $3 WHERE id = $1`, convID, orderID, now)
+	_, _ = tx.Exec(ctx, `
+		UPDATE invoices SET status = 'cancelled', updated_at = $2
+		WHERE order_id = $1 AND invoice_type IN ('dp','full') AND status IN ('created','pending')
+	`, orderID, now)
+	invID := uuid.New()
+	invCode := fmt.Sprintf("%s-%s", invPrefix, strings.ToUpper(invID.String()[:6]))
+	payURL := fmt.Sprintf("http://127.0.0.1:%d/pay-sim/%s", s.cfg.Port, invCode)
+	exp := now.Add(24 * time.Hour)
+	if _, perr := tx.Exec(ctx, `
+		INSERT INTO invoices (id, brand_id, order_id, invoice_code, invoice_type, amount, currency, status, provider, payment_url, expires_at)
+		VALUES ($1,$2,$3,$4,$5,$6,'IDR','pending','qris_manual_acc',$7,$8)
+	`, invID, brandID, orderID, invCode, invType, expectedAmt, payURL, exp); perr != nil {
+		_ = tx.Rollback(ctx)
+		return false, "", perr
+	}
+	gcfg := s.loadGlobalSettings(ctx)
+	ownerPhone := normalizeOwnerWAPhone(gcfg.OwnerWANumber)
+	verID := uuid.New()
+	if _, verr := tx.Exec(ctx, `
+		INSERT INTO dp_verification_requests (
+			id, brand_id, order_id, conversation_id, invoice_id, expected_amount, payment_ref, owner_phone_snapshot, status
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pending')
+	`, verID, brandID, orderID, convID, invID, expectedAmt, proof.Filename, ownerPhone); verr != nil {
+		_ = tx.Rollback(ctx)
+		return false, "", verr
+	}
+	if cerr := tx.Commit(ctx); cerr != nil {
+		return false, "", cerr
+	}
+
+	// Link all attachments in this batch (proof image + accompanying new document) to the reconciled order.
+	for _, a := range waitedAtts {
+		_, _ = s.pool.Exec(ctx, `UPDATE chat_attachments SET linked_order_id = $2, updated_at = NOW() WHERE id = $1`, a.ID, orderID)
+	}
+
+	if hasNonProofDoc {
+		reply = "Terima kasih Kak, bukti pembayaran dan filenya sudah kami terima. Pembayarannya lagi dicek tim dulu ya, nanti langsung kami kabari 🙏"
+	} else {
+		reply = "Terima kasih Kak, bukti pembayarannya sudah kami terima. Lagi dicek tim dulu ya, nanti langsung kami kabari 🙏"
+	}
+	if autoSend {
+		if _, serr := s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai"); serr != nil {
+			slog.Warn("proactive_payment_proof.reply_failed", "order_id", orderID, "err", serr)
+		}
+	}
+
+	notifyDev, notifyMsgID, nerr := s.sendOwnerPaymentVerificationAlert(ctx, ownerPaymentAlertParams{
+		BrandID: brandID, OrderID: orderID, ConvID: convID, InvID: invID,
+		OrderCode: orderCode, InvCode: invCode, DeviceID: deviceID,
+		Amount: expectedAmt, PaymentRef: proof.Filename, Proof: proof,
+	})
+	if nerr != nil {
+		_, _ = s.pool.Exec(ctx, `
+			UPDATE dp_verification_requests SET status='failed', notify_device_id=$2, last_error=$3, updated_at=NOW()
+			WHERE id=$1
+		`, verID, notifyDev, nerr.Error())
+	} else {
+		_, _ = s.pool.Exec(ctx, `
+			UPDATE dp_verification_requests SET notify_device_id=$2, notify_gateway_message_id=$3, updated_at=NOW()
+			WHERE id=$1
+		`, verID, notifyDev, notifyMsgID)
+		s.scheduleOwnerCallReminder(ctx, ownerCallReminderInput{
+			SourceType:             "dp_verification",
+			SourceID:               &verID,
+			BrandID:                &brandID,
+			ConversationID:         &convID,
+			OwnerPhone:             ownerPhone,
+			DeviceID:               notifyDev,
+			NotifyGatewayMessageID: notifyMsgID,
+			Summary:                fmt.Sprintf("Verifikasi pembayaran proaktif Rp%d (%s)", expectedAmt, orderCode),
+		})
+	}
+	slog.Info("proactive_payment_proof.owner_notified",
+		"order_id", orderID,
+		"order_code", orderCode,
+		"service", resolvedTitle,
+		"amount", expectedAmt,
+		"has_doc", hasNonProofDoc,
+	)
+	return true, reply, nil
+}

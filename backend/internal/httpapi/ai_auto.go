@@ -369,10 +369,31 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 	if len(waitedAtts) > 0 {
 		fileAnalysis = s.analyzeBatchAttachments(ctx, convBrandID, convID, custID, combinedInbound, waitedAtts)
 
-		// If a payment-proof screenshot arrives shortly after Owner already ACC'd (no unpaid order awaiting payment),
-		// send a warm 1-time confirmation reply instead of multi-order clarification or LLM guesswork.
+		// If a fresh payment-proof screenshot arrives while awaitingPay == false:
+		// 1) First try proactive/reorder payment verification (e.g. returning client paid to old QRIS before invoice issued) -> send to Owner for Reply ACC!
+		// 2) Only if it's a duplicate proof for an already-active order verified < 30m ago, fall through to tryHandleLatePaymentProofAfterACC.
 		// NEVER fire for pure text follow-ups where preloadedProof only came from an older attachment.
 		if preloadedProof != nil && !awaitingPay && batchContainsGatewayMessageID(batch, preloadedProof.SourceMsgID) {
+			if pHandled, pReply, pErr := s.tryHandleProactivePaymentProof(ctx, convBrandID, convID, custID, deviceID, waJID, custName, combinedInbound, waitedAtts, preloadedProof, aiMode == "auto"); pErr != nil {
+				slog.Warn("proactive_payment_proof.failed", "conv_id", convID, "err", pErr)
+			} else if pHandled {
+				runID := uuid.New()
+				pOut := ai.StructuredResponse{
+					Intent:     "proactive_payment_proof_verification",
+					DraftReply: pReply,
+					ModelID:    "proactive-payment-proof",
+				}
+				pb, _ := json.Marshal(pOut)
+				st := "sent"
+				if aiMode != "auto" {
+					st = "drafted"
+				}
+				_, _ = s.pool.Exec(ctx, `
+					INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
+					VALUES ($1,$2,$3,$4,'proactive-payment-proof','v1','proactive_payment_proof_verification',$5,$6,$7)
+				`, runID, convBrandID, convID, chatVersion, pReply, pb, st)
+				return nil
+			}
 			if handled, lateReply, _ := s.tryHandleLatePaymentProofAfterACC(ctx, convBrandID, convID, deviceID, waJID, preloadedProof, aiMode == "auto"); handled {
 				runID := uuid.New()
 				lOut := ai.StructuredResponse{

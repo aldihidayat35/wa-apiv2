@@ -351,6 +351,9 @@ func (s *Server) applySmartImageGateAndVision(
 	}
 
 	// Read <= 5 non-documentation images via Vision AI (active chat model).
+	// If Vision detects an unsolicited/proactive payment_proof screenshot (e.g. captionless reorder payment to old QRIS),
+	// immediately extract payment details and promote it into a paymentProofAlertPayload for Owner Reply ACC.
+	var promotedProof *paymentProofAlertPayload
 	for _, idx := range imgIndices {
 		a := &atts[idx]
 		if hasVisionExtractedPage(*a) {
@@ -425,6 +428,55 @@ func (s *Server) applySmartImageGateAndVision(
 		case "payment_proof":
 			role = "payment_proof"
 			roleReason = "AI mendeteksi gambar bukti pembayaran."
+			capText := strings.TrimSpace(a.Caption)
+			if capText == "" {
+				capText = strings.TrimSpace(combinedInbound)
+			}
+			pStart := time.Now()
+			analysis := s.analyzePaymentProofWithActiveModel(ctx, raw, a.MimeType, expectedAmt, capText)
+			pLat := int(time.Since(pStart).Milliseconds())
+			summaryLine := "Bukti pembayaran terdeteksi"
+			if analysis.Analyzed {
+				summaryLine = fmt.Sprintf("Bukti pembayaran terdeteksi (status: %s, nominal: %s, kanal: %s)", analysis.Status, formatRupiahID(analysis.Amount), analysis.Channel)
+			}
+			body = summaryLine
+			pStatus := "sent"
+			pErr := ""
+			if !analysis.Analyzed {
+				pStatus = "failed"
+				pErr = analysis.FallbackNote
+			}
+			s.recordAIUsage(ctx, aiUsageRecord{
+				BrandID:        brandID,
+				ConversationID: &cidPtr,
+				ModelID:        analysis.ModelID,
+				PromptVersion:  "vision-proof-v1",
+				UsagePurpose:   "vision_payment_proof",
+				UsageDetail:    fmt.Sprintf("Baca bukti pembayaran proaktif · %s (status: %s, nominal: %s)", a.Filename, analysis.Status, formatRupiahID(analysis.Amount)),
+				Intent:         "vision_payment_proof",
+				DraftReply:     summaryLine,
+				TokensIn:       analysis.TokensIn,
+				TokensOut:      analysis.TokensOut,
+				CostIDR:        analysis.CostIDR,
+				LatencyMS:      pLat,
+				Status:         pStatus,
+				ErrorMessage:   pErr,
+			})
+			promotedProof = &paymentProofAlertPayload{
+				AttachmentID: a.ID,
+				SourceMsgID:  a.GatewayMessageID,
+				ImageBytes:   raw,
+				Filename:     a.Filename,
+				MimeType:     a.MimeType,
+				Analysis:     &analysis,
+			}
+			slog.Info("image_gate.layer2_promoted_payment_proof",
+				"conversation_id", convID,
+				"attachment_id", a.ID,
+				"analyzed", analysis.Analyzed,
+				"status", analysis.Status,
+				"amount", analysis.Amount,
+			)
 		}
 		if body != "" {
 			a.Pages = []AttachmentPage{{Page: 1, Heading: truncatePreview(cleanSummary, 100), Text: body, Method: "vision"}}
@@ -444,5 +496,5 @@ func (s *Server) applySmartImageGateAndVision(
 			`, a.ID, pb, a.WordCount, role, roleReason, a.InjectionDetected)
 		}
 	}
-	return atts, nil
+	return atts, promotedProof
 }
