@@ -2418,7 +2418,7 @@ export function InboxPage() {
               </div>
             )}
 
-            <div className="flex gap-2">
+            <div className="flex items-center gap-1.5 sm:gap-2">
               {sourceMode === 'live' && (
                 <>
                   <button type="button" onClick={() => setMediaOpen((o) => !o)} title="Lampirkan media" className="pop-btn flex h-10 w-10 shrink-0 items-center justify-center bg-paper">
@@ -2444,9 +2444,9 @@ export function InboxPage() {
                 onChange={(e) => setComposer(e.target.value)}
                 onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void handleSendText(); } }}
                 placeholder={editTarget ? 'Tulis revisi pesan…' : qrisActive ? 'Tulis pesan atau #pay-nominal…' : 'Tulis pesan WhatsApp…'}
-                className="pop-focus h-10 flex-1 rounded-[10px] border-2 border-ink bg-paper px-3 text-sm font-bold"
+                className="pop-focus h-10 min-w-0 flex-1 rounded-[10px] border-2 border-ink bg-paper px-2.5 text-sm font-bold sm:px-3"
               />
-              <button type="button" disabled={sending} onClick={handleSendText} className="pop-btn inline-flex h-10 items-center gap-1.5 bg-mint px-4 text-xs disabled:opacity-60">
+              <button type="button" disabled={sending} onClick={handleSendText} className="pop-btn inline-flex h-10 shrink-0 items-center gap-1.5 bg-mint px-3 text-xs disabled:opacity-60 sm:px-4">
                 <Send className="h-4 w-4" /> {editTarget ? 'Simpan' : 'Kirim'}
               </button>
             </div>

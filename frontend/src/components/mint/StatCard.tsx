@@ -211,7 +211,7 @@ export function StatCard({ label, value, deltaPct, tooltip, tone, icon, sparkDat
           >
             {icon}
           </span>
-          <span className="truncate text-[14px] font-extrabold leading-tight text-ink">{label}</span>
+          <span className="line-clamp-2 text-[13px] font-extrabold leading-snug text-ink sm:text-[14px]">{label}</span>
         </div>
         <span className="shrink-0 text-ink/55 group-hover:text-ink" aria-label={tooltip}>
           <Info className="h-4 w-4" strokeWidth={2.2} />
