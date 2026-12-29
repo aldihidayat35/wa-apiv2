@@ -334,8 +334,14 @@ func isPaymentDestinationRequest(msg string) bool {
 
 func isDPApprovalAnswer(msg string) bool {
 	low := strings.ToLower(strings.TrimSpace(msg))
-	if strings.Contains(low, "tunggu") || strings.Contains(low, "nanti") || strings.Contains(low, "nego") || strings.Contains(low, "kurang") || strings.Contains(low, "mahal") {
-		return false
+	for _, block := range []string{
+		"tunggu", "nanti", "nego", "kurang", "mahal",
+		"sebentar", "bentar", "bntr", "sabar", "otw",
+		"lagi bayar", "lagi tf", "lagi transfer", "lagi buka",
+	} {
+		if strings.Contains(low, block) {
+			return false
+		}
 	}
 	isPayDest := isPaymentDestinationRequest(low)
 	if !isPayDest {
@@ -3495,7 +3501,7 @@ func (s *Server) runStage1Turn(
 			// first reconcile any stale generic "Tugas Custom" (service_id IS NULL) draft against recent inbound messages
 			// (e.g. client mentioned "cek turnitin" moments ago before asking "mana qris nya kak"),
 			// then ALWAYS emit the real Dynamic QRIS image immediately (never let LLM write a fake promise!).
-			if isPaymentDestinationRequest(trimmed) || isDPApprovalAnswer(trimmed) {
+			if isPaymentDestinationRequest(trimmed) || (dpQRISSentAt == nil && isDPApprovalAnswer(trimmed)) {
 				if resolvedSvcID == uuid.Nil || strings.EqualFold(strings.TrimSpace(orderTitle), "Tugas Custom") {
 					if mRows, merr := s.pool.Query(ctx, `
 						SELECT COALESCE(body, '') FROM messages

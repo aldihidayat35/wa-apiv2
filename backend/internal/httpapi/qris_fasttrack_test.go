@@ -127,4 +127,30 @@ func TestQRISFastTrackAndStaleSwitchAndResend(t *testing.T) {
 	if err != nil || !r3.QRISSent || r3.QRISAmount != 10000 || !strings.Contains(strings.ToLower(r3.ReplyText), "lunas di awal") {
 		t.Fatalf("expected Turn-1 Turnitin QRIS Rp10.000, got res=%+v err=%v", r3, err)
 	}
+
+	// 4. Regression: after QRIS is already sent, casual acknowledgements must NOT resend a duplicate QRIS!
+	if isDPApprovalAnswer("oke sebentar kak") {
+		t.Fatalf("expected isDPApprovalAnswer('oke sebentar kak') = false")
+	}
+	if isDPApprovalAnswer("siap bentar ya kak") {
+		t.Fatalf("expected isDPApprovalAnswer('siap bentar ya kak') = false")
+	}
+	if isDPApprovalAnswer("otw transfer kak") {
+		t.Fatalf("expected isDPApprovalAnswer('otw transfer kak') = false")
+	}
+	if !isDPApprovalAnswer("boleh kak") {
+		t.Fatalf("expected isDPApprovalAnswer('boleh kak') = true")
+	}
+	r4a, err := srv.runStage1Turn(ctx, brandID, cv2, c2, dev, j2, "Klien Cek Baru", "QFT-4A", "oke sebentar kak", nil, true)
+	if err != nil || r4a.QRISSent || r4a.Intent == "stage1_qris_resent" {
+		t.Fatalf("expected NO duplicate QRIS on 'oke sebentar kak', got res=%+v err=%v", r4a, err)
+	}
+	r4b, err := srv.runStage1Turn(ctx, brandID, cv2, c2, dev, j2, "Klien Cek Baru", "QFT-4B", "siap kak", nil, true)
+	if err != nil || r4b.QRISSent || r4b.Intent == "stage1_qris_resent" {
+		t.Fatalf("expected NO duplicate QRIS on 'siap kak', got res=%+v err=%v", r4b, err)
+	}
+	r4c, err := srv.runStage1Turn(ctx, brandID, cv2, c2, dev, j2, "Klien Cek Baru", "QFT-4C", "kirim ulang qris nya kak", nil, true)
+	if err != nil || !r4c.QRISSent || r4c.QRISAmount != 10000 {
+		t.Fatalf("expected QRIS re-send on explicit 'kirim ulang qris nya kak', got res=%+v err=%v", r4c, err)
+	}
 }
