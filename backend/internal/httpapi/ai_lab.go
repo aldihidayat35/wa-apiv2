@@ -1354,18 +1354,19 @@ func (s *Server) handleSendAILabMessage(w http.ResponseWriter, r *http.Request) 
 					meta = &aiLabTurnMeta{Intent: "offer_full_upfront", ModelID: "sandbox-engine"}
 					break
 				}
-				dpAmt, dpPct, _, _ := selectDPAmountInRange(st.NetAmount, paySettings)
+				dpAmt, dpPct, settlementNote, _, _ := resolveDPForService(st.ServiceCode, st.ServiceName, st.NetAmount, paySettings)
 				if dpAmt <= 0 {
 					dpAmt = roundPaymentToThousand(st.NetAmount * 25 / 100)
 					dpPct = 25
+					settlementNote = "setelah tugas selesai"
 				}
 				st.DPAmount = dpAmt
 				st.MinDPAmount = dpAmt
 				st.DPPercent = dpPct
 				zoneAfter = ZoneMenungguSetujuDP
-				zoneReason = "Ringkasan terkonfirmasi → tawarkan DP 20–30%"
-				replyText = fmt.Sprintf("Oke Kak, totalnya %s ya. Untuk mulai proses, DP-nya %s (%d%%), sisanya dibayar setelah tugas selesai. Kalau mau langsung lunas atau DP lebih besar juga boleh kok. Lanjut kirim QRIS-nya ya Kak?",
-					formatRupiahID(st.NetAmount), formatRupiahID(dpAmt), dpPct)
+				zoneReason = "Ringkasan terkonfirmasi → tawarkan DP"
+				replyText = fmt.Sprintf("Oke Kak, totalnya %s ya. Untuk mulai proses, DP-nya %s (%d%%), sisanya dibayar %s. Kalau mau langsung lunas atau DP lebih besar juga boleh kok. Lanjut kirim QRIS-nya ya Kak?",
+					formatRupiahID(st.NetAmount), formatRupiahID(dpAmt), dpPct, settlementNote)
 				meta = &aiLabTurnMeta{Intent: "offer_dp", ModelID: "sandbox-engine"}
 				break
 			}

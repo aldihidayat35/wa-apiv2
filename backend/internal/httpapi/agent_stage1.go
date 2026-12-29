@@ -132,6 +132,42 @@ func canOfferDP(
 }
 
 // selectDPAmountInRange picks a rounded DP amount strictly inside [20%, 30%] of total (or brand's configured sub-range within [20%, 30%]).
+// serviceFixedDPAmount returns the fixed DP nominal and settlement phrasing for services
+// that override the default 20–30% DP range (e.g. Publikasi Jurnal Sinta 5 & OJS).
+func serviceFixedDPAmount(serviceCode, serviceName string) (dpAmt int64, settlementNote string, ok bool) {
+	code := strings.ToUpper(strings.TrimSpace(serviceCode))
+	name := strings.ToLower(strings.TrimSpace(serviceName))
+	switch {
+	case code == "PUB-SINTA5-FULL" || code == "PUB-SINTA5-ART" || strings.Contains(name, "sinta 5") || strings.Contains(name, "sinta5"):
+		return 200000, "setelah LOA siap", true
+	case code == "PUB-OJS" || code == "PUB-OJS-LAY" || (strings.Contains(name, "publikasi") && strings.Contains(name, "ojs")) || strings.Contains(name, "jurnal ojs"):
+		return 50000, "setelah LOA terbit", true
+	default:
+		return 0, "", false
+	}
+}
+
+func resolveDPForService(serviceCode, serviceName string, total int64, paymentSettings json.RawMessage) (amount int64, pct int, settlementNote string, needsOwnerDecision bool, reason string) {
+	if fixedDP, note, ok := serviceFixedDPAmount(serviceCode, serviceName); ok && fixedDP > 0 {
+		if total > 0 && fixedDP > total {
+			fixedDP = total
+		}
+		if total > 0 {
+			pct = int(math.Round(float64(fixedDP) * 100.0 / float64(total)))
+			if pct < 1 {
+				pct = 1
+			} else if pct > 100 {
+				pct = 100
+			}
+		} else {
+			pct = 100
+		}
+		return fixedDP, pct, note, false, ""
+	}
+	amt, p, need, rsn := selectDPAmountInRange(total, paymentSettings)
+	return amt, p, "setelah tugasnya selesai", need, rsn
+}
+
 // It never uses a hardcoded single percentage from examples.
 func selectDPAmountInRange(total int64, paymentSettings json.RawMessage) (amount int64, pct int, needsOwnerDecision bool, reason string) {
 	if total <= 0 {
@@ -640,6 +676,59 @@ func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.U
 				_ = json.Unmarshal(rawFC, &c.fc)
 			}
 			cands = append(cands, c)
+		}
+	}
+
+	// Guard: Sinta 1–4 / Scopus (non-Sinta 5, non-OJS) stay custom so Owner checks availability & price.
+	isSinta5 := strings.Contains(low, "sinta 5") || strings.Contains(low, "sinta5")
+	isLowerSintaOrScopus := strings.Contains(low, "sinta 1") || strings.Contains(low, "sinta1") ||
+		strings.Contains(low, "sinta 2") || strings.Contains(low, "sinta2") ||
+		strings.Contains(low, "sinta 3") || strings.Contains(low, "sinta3") ||
+		strings.Contains(low, "sinta 4") || strings.Contains(low, "sinta4") ||
+		strings.Contains(low, "scopus")
+	if isLowerSintaOrScopus && !isSinta5 && !strings.Contains(low, "ojs") {
+		return uuid.Nil, "", "", 0, ServiceFormConfig{}, false
+	}
+
+	// Publikasi Jurnal Sinta 5 & OJS (check BEFORE TKT-JURNAL so "publikasi jurnal" never collides with "buat jurnal").
+	if isSinta5 {
+		hasOwnArticle := strings.Contains(low, "artikel sudah ada") ||
+			strings.Contains(low, "artikelnya sudah ada") ||
+			strings.Contains(low, "sudah ada artikel") ||
+			strings.Contains(low, "udah ada artikel") ||
+			strings.Contains(low, "sudah punya artikel") ||
+			strings.Contains(low, "udah punya artikel") ||
+			strings.Contains(low, "naskah sudah ada") ||
+			strings.Contains(low, "tinggal submit") ||
+			strings.Contains(low, "tinggal publish") ||
+			strings.Contains(low, "tinggal publikasi") ||
+			strings.Contains(low, "cuma submit") ||
+			strings.Contains(low, "hanya submit") ||
+			strings.Contains(low, "sudah jadi artikel") ||
+			strings.Contains(low, "file artikel")
+		targetCode := "PUB-SINTA5-FULL"
+		if hasOwnArticle {
+			targetCode = "PUB-SINTA5-ART"
+		}
+		for _, c := range cands {
+			if strings.EqualFold(c.code, targetCode) {
+				return resolveMatch(c)
+			}
+		}
+	}
+	if strings.Contains(low, "ojs") {
+		wantsLayout := strings.Contains(low, "layout") ||
+			strings.Contains(low, "lay out") ||
+			strings.Contains(low, "tata letak") ||
+			strings.Contains(low, "rapikan")
+		targetCode := "PUB-OJS"
+		if wantsLayout {
+			targetCode = "PUB-OJS-LAY"
+		}
+		for _, c := range cands {
+			if strings.EqualFold(c.code, targetCode) {
+				return resolveMatch(c)
+			}
 		}
 	}
 
@@ -3359,7 +3448,7 @@ func (s *Server) runStage1Turn(
 					`, orderID, sumSvcID, sumSvcName, sumSvcPrice)
 				}
 			}
-			dpAmt, dpPct, needsOwner, _ := selectDPAmountInRange(netAmt, brandPaySettings)
+			dpAmt, dpPct, _, needsOwner, _ := resolveDPForService(svcCode, svcNameLookup, netAmt, brandPaySettings)
 			if !needsOwner && dpAmt > 0 {
 				if _, uerr := s.pool.Exec(ctx, `
 					UPDATE orders
@@ -4415,17 +4504,19 @@ func (s *Server) attemptAtomicDPOffer(
 	}
 	fullUpfront := isUpfrontFullPaymentService(svcCode, svcName)
 	var (
-		dpAmt         int64
-		dpPct         int
-		needsDecision bool
-		reason        string
+		dpAmt          int64
+		dpPct          int
+		settlementNote string
+		needsDecision  bool
+		reason         string
 	)
 	if fullUpfront {
 		dpAmt = totalAmt
 		dpPct = 100
+		settlementNote = "di awal"
 		needsDecision = false
 	} else {
-		dpAmt, dpPct, needsDecision, reason = selectDPAmountInRange(totalAmt, brandPaySettings)
+		dpAmt, dpPct, settlementNote, needsDecision, reason = resolveDPForService(svcCode, svcName, totalAmt, brandPaySettings)
 	}
 	if needsDecision {
 		_ = tx.Rollback(ctx)
@@ -4462,12 +4553,13 @@ func (s *Server) attemptAtomicDPOffer(
 	}
 
 	dpStr := formatRupiahID(dpAmt)
-	fallback := fmt.Sprintf("Oke Kak, untuk pesanan ini DP-nya %s ya, sisanya dibayar setelah tugasnya selesai. Ini QRIS-nya, kalau sudah bayar kabari kami ya 😊", dpStr)
+	fallback := fmt.Sprintf("Oke Kak, untuk pesanan ini DP-nya %s ya, sisanya dibayar %s. Ini QRIS-nya, kalau sudah bayar kabari kami ya 😊", dpStr, settlementNote)
 	stageCtx := map[string]any{
 		"stage":               StageMenungguBayarDP,
 		"action":              "offer_dp_with_qris",
 		"exact_dp_amount_str": dpStr,
-		"instruction":         "Tulis 1-2 kalimat singkat & ramah sebagai caption gambar QRIS: sebutkan DP tepat sebesar exact_dp_amount_str, jelaskan sisa dibayar setelah selesai, dan minta kabari setelah transfer. Jangan menulis 'mau lanjut?' karena gambar QRIS langsung dikirim bersama teks ini.",
+		"settlement_note":     settlementNote,
+		"instruction":         "Tulis 1-2 kalimat singkat & ramah sebagai caption gambar QRIS: sebutkan DP tepat sebesar exact_dp_amount_str, jelaskan sisa dibayar sesuai settlement_note, dan minta kabari setelah transfer. Jangan menulis 'mau lanjut?' karena gambar QRIS langsung dikirim bersama teks ini.",
 	}
 	if fullUpfront {
 		fallback = fmt.Sprintf("Untuk pembayarannya di awal ya Kak sebesar %s. Ini QRIS-nya, kalau sudah bayar kabari kami ya 😊", dpStr)
@@ -4659,18 +4751,19 @@ func (s *Server) composeStageReplyWithAI(
 		(strings.Contains(strings.ToLower(reply), "dp") && (strings.Contains(strings.ToLower(reply), "lanjut dp") || strings.Contains(strings.ToLower(reply), "mau dp")))) {
 		var ordID uuid.UUID
 		var ordNet int64
-		var ordStage string
+		var ordStage, ordSvcCode, ordTitle string
 		var qrisAt *time.Time
 		if qerr := s.pool.QueryRow(ctx, `
-			SELECT id, net_amount, COALESCE(agent_stage,''), dp_qris_sent_at
-			FROM orders
-			WHERE brand_id = $1 AND conversation_id = $2 AND agent_stage IS NOT NULL AND agent_stage <> $3
-			ORDER BY updated_at DESC LIMIT 1
-		`, brandID, convID, StageDiproses).Scan(&ordID, &ordNet, &ordStage, &qrisAt); qerr == nil && ordID != uuid.Nil && qrisAt == nil &&
+			SELECT o.id, o.net_amount, COALESCE(o.agent_stage,''), o.dp_qris_sent_at, COALESCE(s.code,''), COALESCE(o.title,'')
+			FROM orders o
+			LEFT JOIN services s ON s.id = o.service_id
+			WHERE o.brand_id = $1 AND o.conversation_id = $2 AND o.agent_stage IS NOT NULL AND o.agent_stage <> $3
+			ORDER BY o.updated_at DESC LIMIT 1
+		`, brandID, convID, StageDiproses).Scan(&ordID, &ordNet, &ordStage, &qrisAt, &ordSvcCode, &ordTitle); qerr == nil && ordID != uuid.Nil && qrisAt == nil &&
 			(ordStage == StageSapaanAwal || ordStage == StageMenungguForm || ordStage == StageValidasiForm || ordStage == StageGaliKebutuhan) {
 			var bPay json.RawMessage
 			_ = s.pool.QueryRow(ctx, `SELECT payment_settings FROM brands WHERE id = $1`, brandID).Scan(&bPay)
-			if dpAmt, dpPct, needsOwner, _ := selectDPAmountInRange(ordNet, bPay); !needsOwner && dpAmt > 0 {
+			if dpAmt, dpPct, _, needsOwner, _ := resolveDPForService(ordSvcCode, ordTitle, ordNet, bPay); !needsOwner && dpAmt > 0 {
 				_, _ = s.pool.Exec(ctx, `
 					UPDATE orders
 					SET agent_stage = $2, status = 'awaiting_initial_payment',

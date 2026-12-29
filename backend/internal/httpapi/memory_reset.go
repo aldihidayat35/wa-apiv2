@@ -780,7 +780,7 @@ func (s *Server) tryHandleProactivePaymentProof(
 	} else {
 		var brandPaySettings json.RawMessage
 		_ = s.pool.QueryRow(ctx, `SELECT payment_settings FROM brands WHERE id = $1`, brandID).Scan(&brandPaySettings)
-		if calcDP, calcPct, needsOwner, _ := selectDPAmountInRange(resolvedAmt, brandPaySettings); !needsOwner && calcDP > 0 {
+		if calcDP, calcPct, _, needsOwner, _ := resolveDPForService(resolvedSvcCode, resolvedTitle, resolvedAmt, brandPaySettings); !needsOwner && calcDP > 0 {
 			expectedAmt = calcDP
 			dpPct = calcPct
 		} else if proofAmt > 0 && proofAmt < resolvedAmt {
