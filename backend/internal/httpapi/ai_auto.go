@@ -428,13 +428,19 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 				if aiMode != "auto" {
 					st = "drafted"
 				}
+				detail := "Bukti pembayaran diteruskan ke Owner WA & dibalas cek dulu ke klien"
+				traceStatus := "completed"
+				if strings.TrimSpace(pReply) == "" {
+					detail = "Bukti pembayaran diteruskan ke Owner WA (ack sudah dikirim sebelumnya)"
+					traceStatus = "silent"
+				}
 				_, _ = s.pool.Exec(ctx, `
 					INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status, usage_purpose, usage_detail)
-					VALUES ($1,$2,$3,$4,'proactive-payment-proof','v2','payment_proof_owner_handoff',$5,$6,$7,'payment_proof_owner_handoff','Bukti pembayaran diteruskan senyap ke Owner WA')
-				`, runID, convBrandID, convID, chatVersion, pReply, pb, st)
-				s.traceStepStart(ctx, traceID, "owner_alert", "owner_alert", "Verifikasi Bukti Pembayaran", "Diteruskan senyap ke Owner WA (0 pesan ke klien)")
+					VALUES ($1,$2,$3,$4,'proactive-payment-proof','v3','payment_proof_owner_handoff',$5,$6,$7,'payment_proof_owner_handoff',$8)
+				`, runID, convBrandID, convID, chatVersion, pReply, pb, st, detail)
+				s.traceStepStart(ctx, traceID, "owner_alert", "owner_alert", "Verifikasi Bukti Pembayaran", detail)
 				s.traceStepUpdate(ctx, traceID, "owner_alert", "done", "Owner WA dinotifikasi")
-				s.finishAITrace(ctx, traceID, "silent", "", "")
+				s.finishAITrace(ctx, traceID, traceStatus, pReply, "")
 				s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
 					"event": "order.updated", "device_id": deviceID, "chat_jid": waJID,
 				}}, "owner")
@@ -587,38 +593,9 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 			return nil
 		}
 
-		if !hasValidProof && fileAnalysis.AllUnclearNoText {
-			if isSuperseded() {
-				return context.Canceled
-			}
-			askMsg := "File-nya sudah kami terima ya, Kak. Ini mau dijadikan bahan utama, contoh format, atau dokumen yang mau direvisi?"
-			runID := uuid.New()
-			fOut := ai.StructuredResponse{
-				Intent:              "clarify_file_purpose",
-				CandidateOrderCodes: codes,
-				ClarificationNeeded: true,
-				DraftReply:          askMsg,
-				ModelID:             "stage4-file-purpose",
-			}
-			fb, _ := json.Marshal(fOut)
-			if aiMode == "auto" {
-				if gwMsgID, serr := s.sendOutboundStageText(ctx, convBrandID, convID, deviceID, waJID, askMsg, "ai"); serr == nil {
-					_, _ = s.pool.Exec(ctx, `
-						INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
-						VALUES ($1,$2,$3,$4,'stage4-file-purpose','stage4-v1','clarify_file_purpose',$5,$6,'sent')
-					`, runID, convBrandID, convID, chatVersion, askMsg, fb)
-					s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
-						"event": "message", "device_id": deviceID, "chat_jid": waJID, "message_id": gwMsgID, "origin": "ai",
-					}}, "owner")
-				}
-			} else {
-				_, _ = s.pool.Exec(ctx, `
-					INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
-					VALUES ($1,$2,$3,$4,'stage4-file-purpose','stage4-v1','clarify_file_purpose',$5,$6,'drafted')
-				`, runID, convBrandID, convID, chatVersion, askMsg, fb)
-			}
-			return nil
-		}
+		// Do NOT short-circuit captionless documents/PDFs/images with a robotic
+		// "bahan utama, contoh format, atau dokumen yang mau direvisi" reply.
+		// Let the LLM read the extracted content and summarize naturally or ask briefly.
 	}
 
 	// Stage 3 Multi-Order Management (many orders in one chat, permanent Orderan XX numbering, groups, multi-intent, clarifications).

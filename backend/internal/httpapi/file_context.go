@@ -154,6 +154,7 @@ func (s *Server) loadAttachmentsForBatch(ctx context.Context, brandID, convID uu
 	if len(ids) > 0 {
 		queryRows(selectCols+`
 			WHERE brand_id = $1 AND conversation_id = $2
+			  AND LOWER(COALESCE(media_type, '')) <> 'sticker'
 			  AND (gateway_message_id = ANY($3::text[]) OR quoted_gateway_id = ANY($3::text[]))
 			ORDER BY received_at ASC
 		`, brandID, convID, ids)
@@ -177,6 +178,7 @@ func (s *Server) loadAttachmentsForBatch(ctx context.Context, brandID, convID uu
 		}
 		queryRows(selectCols+`
 			WHERE brand_id = $1 AND conversation_id = $2
+			  AND LOWER(COALESCE(media_type, '')) <> 'sticker'
 			  AND received_at >= NOW() - interval '30 minutes'
 			  AND COALESCE(inferred_role, '') <> 'payment_proof'
 			  AND NOT (processing_status = 'failed' AND (media_type IN ('video','audio','ptt') OR detected_kind IN ('video','audio','unsupported')))

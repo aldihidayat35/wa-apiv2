@@ -590,10 +590,9 @@ func (s *Server) applySmartImageGateAndVision(
 				WHERE id=$1
 			`, a.ID, pb, a.WordCount, role, roleReason, a.InjectionDetected)
 		}
-		// Only ack non-payment, non-documentation images AFTER Vision confirms it is safe (payment proofs remain 100% silent!).
-		if vres.Category != "payment_proof" && vres.Category != "documentation" && promotedProof == nil {
-			s.sendFileReadingAckIfEligible(ctx, brandID, convID, deviceID, waJID, a.GatewayMessageID, "image", a.Filename, a.MimeType, a.Caption)
-		}
+		// Do NOT send premature "Kami cek dulu gambarnya ya, Kak" for task images;
+		// AI reads the image content directly and responds naturally.
+		_ = promotedProof
 	}
 	return atts, promotedProof
 }

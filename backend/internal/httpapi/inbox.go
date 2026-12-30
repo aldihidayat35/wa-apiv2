@@ -254,7 +254,8 @@ func (s *Server) processNativeGowaWebhook(ctx context.Context, event, deviceID s
 				}(deviceID, chatJID, mp.ID, quotedID, qAmt, qLabel)
 			}
 		}
-		if !mp.IsFromMe && !strings.HasSuffix(chatJID, "@g.us") && res != nil && res["status"] == "stored" {
+		isSticker := strings.EqualFold(strings.TrimSpace(contentType), "sticker") || strings.EqualFold(strings.TrimSpace(mType), "sticker")
+		if !mp.IsFromMe && !strings.HasSuffix(chatJID, "@g.us") && !isSticker && res != nil && res["status"] == "stored" {
 			if cid, ok := res["conversation_id"].(uuid.UUID); ok {
 				attRef := ""
 				if hasMedia {

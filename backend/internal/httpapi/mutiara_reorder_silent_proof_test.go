@@ -169,7 +169,7 @@ func TestMutiaraReorderMultiFileAndSilentPaymentProof(t *testing.T) {
 		t.Fatalf("A3: expected 1-bubble QRIS 20000 after client confirmed 2 files, got res=%+v err=%v", rA3, err)
 	}
 
-	// A4: Client sends payment proof screenshot Rp20.000 -> MUST be 100% SILENT to client, notify Owner!
+	// A4: Client sends payment proof screenshot Rp20.000 -> brief check ack (1 msg) to client & notify Owner!
 	var beforeOut int
 	_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM messages WHERE conversation_id=$1 AND direction='outbound'`, cv1).Scan(&beforeOut)
 	proof := &paymentProofAlertPayload{
@@ -187,13 +187,13 @@ func TestMutiaraReorderMultiFileAndSilentPaymentProof(t *testing.T) {
 		},
 	}
 	rA4, err := srv.runStage1Turn(ctx, brandID, cv1, c1, dev, j1, "Mutiara Reorder", "MT-4", "Ditunggu segera ka", &stageInboundAttachment{PaymentProof: proof}, true)
-	if err != nil || !rA4.OwnerNotified || rA4.ReplyText != "" {
-		t.Fatalf("A4: expected silent handoff to owner, got res=%+v err=%v", rA4, err)
+	if err != nil || !rA4.OwnerNotified || rA4.ReplyText != paymentProofCheckAckMessage {
+		t.Fatalf("A4: expected brief payment check ack to client + owner notified, got res=%+v err=%v", rA4, err)
 	}
 	var afterOut int
 	_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM messages WHERE conversation_id=$1 AND direction='outbound'`, cv1).Scan(&afterOut)
-	if afterOut != beforeOut {
-		t.Fatalf("A4: expected 0 outbound messages to client on payment proof, before=%d after=%d", beforeOut, afterOut)
+	if afterOut != beforeOut+1 {
+		t.Fatalf("A4: expected exactly 1 outbound check ack message to client on payment proof, before=%d after=%d", beforeOut, afterOut)
 	}
 
 	// --- Scenario B: Proactive Rp20.000 proof with NO draft & closed Cek Turnitin (10k) -> reconciles to Cek Turnitin (2 file) NOT Paket Cek Turnitin + Cek AI ---
@@ -203,8 +203,8 @@ func TestMutiaraReorderMultiFileAndSilentPaymentProof(t *testing.T) {
 		VALUES ($1,$2,$3,$4,$5,$6,'Cek Turnitin','closed','paid_full',10000,10000,10000,10000,0,'DIPROSES',TRUE,NOW()-interval '10 minutes')
 	`, uuid.New(), brandID, c2, cv2, cekSvcID, "MT-CLS2-"+uuid.NewString()[:4])
 	handledB, replyB, errB := srv.tryHandleProactivePaymentProof(ctx, brandID, cv2, c2, dev, j2, "Mutiara Proactive 2x", "Ditunggu segera ka", nil, proof, true)
-	if errB != nil || !handledB || replyB != "" {
-		t.Fatalf("B: expected handled=true and silent reply='', got handled=%v reply=%q err=%v", handledB, replyB, errB)
+	if errB != nil || !handledB || replyB != paymentProofCheckAckMessage {
+		t.Fatalf("B: expected handled=true and brief check ack, got handled=%v reply=%q err=%v", handledB, replyB, errB)
 	}
 	var bTitle string
 	var bNet int64
@@ -216,11 +216,11 @@ func TestMutiaraReorderMultiFileAndSilentPaymentProof(t *testing.T) {
 	}
 	var bOut int
 	_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM messages WHERE conversation_id=$1 AND direction='outbound'`, cv2).Scan(&bOut)
-	if bOut != 0 {
-		t.Fatalf("B: expected 0 outbound messages to client, got %d", bOut)
+	if bOut != 1 {
+		t.Fatalf("B: expected 1 brief check ack outbound message to client, got %d", bOut)
 	}
 
-	// --- Scenario C: Unmatched Rp37.000 proof with NO draft/closed order -> NO bogus draft, 0 messages to client, forwarded to Owner ---
+	// --- Scenario C: Unmatched Rp37.000 proof with NO draft/closed order -> NO bogus draft, 1 brief check ack to client, forwarded to Owner ---
 	c3, cv3, j3 := newChat("Unknown Proof")
 	oddProof := &paymentProofAlertPayload{
 		AttachmentID: uuid.New(),
@@ -237,13 +237,13 @@ func TestMutiaraReorderMultiFileAndSilentPaymentProof(t *testing.T) {
 		},
 	}
 	handledC, replyC, errC := srv.tryHandleProactivePaymentProof(ctx, brandID, cv3, c3, dev, j3, "Unknown Proof", "", nil, oddProof, true)
-	if errC != nil || !handledC || replyC != "" {
-		t.Fatalf("C: expected handled=true silent='', got handled=%v reply=%q err=%v", handledC, replyC, errC)
+	if errC != nil || !handledC || replyC != paymentProofCheckAckMessage {
+		t.Fatalf("C: expected handled=true and brief check ack, got handled=%v reply=%q err=%v", handledC, replyC, errC)
 	}
 	var cDrafts, cOut int
 	_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM orders WHERE conversation_id=$1`, cv3).Scan(&cDrafts)
 	_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM messages WHERE conversation_id=$1 AND direction='outbound'`, cv3).Scan(&cOut)
-	if cDrafts != 0 || cOut != 0 {
-		t.Fatalf("C: expected 0 bogus drafts & 0 client messages, got drafts=%d out=%d", cDrafts, cOut)
+	if cDrafts != 0 || cOut != 1 {
+		t.Fatalf("C: expected 0 bogus drafts & 1 brief check ack to client, got drafts=%d out=%d", cDrafts, cOut)
 	}
 }

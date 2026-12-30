@@ -789,6 +789,26 @@ func hasReorderOrNewOrderSignal(msg string, hasNonProofDoc bool) bool {
 	return false
 }
 
+const paymentProofCheckAckMessage = "Siap Kak, kami cek dulu pembayarannya ya 😊"
+
+// hasRecentPaymentCheckAck avoids duplicate "kami cek dulu pembayarannya" replies when a client sends multiple screenshots back-to-back.
+func (s *Server) hasRecentPaymentCheckAck(ctx context.Context, convID uuid.UUID) bool {
+	if s.pool == nil || convID == uuid.Nil {
+		return false
+	}
+	var exists bool
+	_ = s.pool.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM messages
+			WHERE conversation_id = $1 AND direction = 'outbound' AND origin = 'ai'
+			  AND (LOWER(COALESCE(body, '')) LIKE '%kami cek dulu pembayarannya%'
+			       OR LOWER(COALESCE(body, '')) LIKE '%pembayaran masih dalam pengecekan%')
+			  AND sent_at >= NOW() - interval '3 minutes'
+		)
+	`, convID).Scan(&exists)
+	return exists
+}
+
 // tryHandleProactivePaymentProof handles unsolicited/reorder payment-proof screenshots
 // (e.g., returning client paid directly to a previous QRIS before a new invoice was issued).
 // It reconciles the intended service/amount, creates or updates a staging draft order + pending invoice +
@@ -956,17 +976,25 @@ func (s *Server) tryHandleProactivePaymentProof(
 				}
 			}
 		}
-		// 4) No confident match -> DO NOT create a bogus draft order! Forward proof + Vision data silently to Owner WA.
+		// 4) No confident match -> DO NOT create a bogus draft order! Forward proof + Vision data to Owner WA
+		// and reply briefly to client once ("Siap Kak, kami cek dulu pembayarannya ya 😊").
 		if resolvedTitle == "" {
 			if _, _, uerr := s.sendOwnerUnmatchedPaymentProofAlert(ctx, brandID, convID, deviceID, custName, waJID, proof); uerr != nil {
 				slog.Warn("proactive_payment_proof.unmatched_alert_failed", "conv_id", convID, "err", uerr)
 			}
-			slog.Info("proactive_payment_proof.unmatched_forwarded_silent",
+			slog.Info("proactive_payment_proof.unmatched_forwarded_owner",
 				"conv_id", convID,
 				"amount", proofAmt,
 				"has_doc", hasNonProofDoc,
 			)
-			return true, "", nil
+			reply = ""
+			if !s.hasRecentPaymentCheckAck(ctx, convID) {
+				reply = paymentProofCheckAckMessage
+				if autoSend {
+					_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+				}
+			}
+			return true, reply, nil
 		}
 	}
 	if resolvedAmt <= 0 {
@@ -1075,8 +1103,14 @@ func (s *Server) tryHandleProactivePaymentProof(
 		_, _ = s.pool.Exec(ctx, `UPDATE chat_attachments SET linked_order_id = $2, updated_at = NOW() WHERE id = $1`, a.ID, orderID)
 	}
 
-	// Silent handoff to Owner WA — NEVER send a reply to the client when a payment proof screenshot arrives.
+	// Forward proof to Owner WA and send a single brief check-ack to the client (deduped within 3m).
 	reply = ""
+	if !s.hasRecentPaymentCheckAck(ctx, convID) {
+		reply = paymentProofCheckAckMessage
+		if autoSend {
+			_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+		}
+	}
 
 	notifyDev, notifyMsgID, nerr := s.sendOwnerPaymentVerificationAlert(ctx, ownerPaymentAlertParams{
 		BrandID: brandID, OrderID: orderID, ConvID: convID, InvID: invID,

@@ -4667,16 +4667,20 @@ func (s *Server) runStage1Turn(
 			UPDATE orders SET agent_stage=$2, payment_reported_at=NOW(), updated_at=NOW() WHERE id=$1
 		`, orderID, StageMenungguVerifikasiOwner)
 
-		// When a payment-proof screenshot arrives, keep the client chat 100% SILENT and forward directly to Owner WA.
-		// Only send a short waiting text if the client merely typed "sudah bayar" with NO proof image.
+		// Send a single brief "kami cek dulu pembayarannya" ack for both screenshot proofs and text payment reports (deduped within 3m).
+		// Never confirm payment success before Owner replies ACC.
 		reply := ""
-		if !hasProofImg {
-			reply = s1Reply(map[string]any{
-				"stage":       StageMenungguVerifikasiOwner,
-				"action":      "payment_reported_waiting_owner_acc",
-				"instruction": "Balas singkat dan sopan bahwa pembayaran sedang dicek tim. DILARANG mengonfirmasi pembayaran berhasil.",
-			}, "Terima kasih, Kak. Kami cek dulu pembayarannya, ya.")
-			if autoSend {
+		if !s.hasRecentPaymentCheckAck(ctx, convID) {
+			if hasProofImg {
+				reply = paymentProofCheckAckMessage
+			} else {
+				reply = s1Reply(map[string]any{
+					"stage":       StageMenungguVerifikasiOwner,
+					"action":      "payment_reported_waiting_owner_acc",
+					"instruction": "Balas singkat dan sopan bahwa pembayaran sedang dicek tim. DILARANG mengonfirmasi pembayaran berhasil.",
+				}, "Terima kasih, Kak. Kami cek dulu pembayarannya, ya.")
+			}
+			if autoSend && strings.TrimSpace(reply) != "" {
 				_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
 			}
 		}
@@ -4790,9 +4794,16 @@ func (s *Server) runStage1Turn(
 			}
 		}
 		if att != nil && hasValidPaymentProofPayload(att.PaymentProof) {
-			markEvent(orderID, "stage1_payment_proof_silent_owner_notified")
+			reply := ""
+			if !s.hasRecentPaymentCheckAck(ctx, convID) {
+				reply = paymentProofCheckAckMessage
+				if autoSend {
+					_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+				}
+			}
+			markEvent(orderID, "stage1_payment_proof_owner_notified")
 			res.Stage = StageMenungguVerifikasiOwner
-			res.ReplyText = ""
+			res.ReplyText = reply
 			return res, nil
 		}
 		reply := s1Reply(map[string]any{

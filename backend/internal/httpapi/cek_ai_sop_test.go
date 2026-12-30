@@ -262,7 +262,7 @@ func TestCekAISOPDirectQRISNoFormNoFilterAndFlexibleReorder(t *testing.T) {
 		t.Fatalf("Case 5c: expected 1-bubble QRIS 24000 after 'Iya', got res=%+v err=%v", r5c, err)
 	}
 
-	// Case 5b: Separate chat with closed Cek AI (GPTZero) Rp12.000 + proactive Rp24.000 proof -> draft "Cek AI (GPTZero) (2 file)" Rp24.000, silent to client.
+	// Case 5b: Separate chat with closed Cek AI (GPTZero) Rp12.000 + proactive Rp24.000 proof -> draft "Cek AI (GPTZero) (2 file)" Rp24.000 + 1 brief check ack.
 	c6, cv6, j6 := newChat("CekAI Proactive2x")
 	_, _ = pool.Exec(ctx, `
 		INSERT INTO orders (id, brand_id, customer_id, conversation_id, service_id, order_code, title, status, payment_status, total_amount, net_amount, dp_amount, paid_amount, remaining_amount, agent_stage, is_recorded, updated_at)
@@ -283,8 +283,8 @@ func TestCekAISOPDirectQRISNoFormNoFilterAndFlexibleReorder(t *testing.T) {
 		},
 	}
 	handled, reply, perr := srv.tryHandleProactivePaymentProof(ctx, brandID, cv6, c6, dev, j6, "CekAI Proactive2x", "Sudah bayar ya kak", nil, proof24k, true)
-	if perr != nil || !handled || reply != "" {
-		t.Fatalf("Case 5b: expected handled=true silent reply='', got handled=%v reply=%q err=%v", handled, reply, perr)
+	if perr != nil || !handled || reply != paymentProofCheckAckMessage {
+		t.Fatalf("Case 5b: expected handled=true brief check ack, got handled=%v reply=%q err=%v", handled, reply, perr)
 	}
 	var gotTitle string
 	var gotNet int64
@@ -296,7 +296,7 @@ func TestCekAISOPDirectQRISNoFormNoFilterAndFlexibleReorder(t *testing.T) {
 	}
 	var c6Out int
 	_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM messages WHERE conversation_id=$1 AND direction='outbound'`, cv6).Scan(&c6Out)
-	if c6Out != 0 {
-		t.Fatalf("Case 5b: expected 0 outbound messages to client, got %d", c6Out)
+	if c6Out != 1 {
+		t.Fatalf("Case 5b: expected 1 brief check ack outbound message to client, got %d", c6Out)
 	}
 }

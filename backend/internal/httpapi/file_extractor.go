@@ -1140,11 +1140,8 @@ func (s *Server) processInboundChatAttachment(
 		InputPreview:   strings.TrimSpace(attCaption),
 	})
 	defer s.finishAITrace(ctx, fileTraceID, "completed", "", "")
-	// For documents, send type-aware quoted ack immediately ("Kami cek dulu PDF-nya/dokumennya ya, Kak").
-	// For images, DEFER ack until after Vision confirms it is NOT a payment-proof screenshot (payment proofs stay 100% silent!).
-	if mediaType == "document" {
-		s.sendFileReadingAckIfEligible(ctx, brandID, convID, deviceID, chatJID, gwMsgID, mediaType, filename, mimeType, attCaption)
-	}
+	// Do NOT send premature "Kami cek dulu ..." holding replies for task documents/PDFs/images.
+	// AI reads the file directly and replies with a natural admin confirmation or SOP action.
 
 	// Skip downloading large video/audio/voice note bytes during extraction; mark unreadable immediately
 	// so Smart Debounce can silently forward the media directly to Owner WA once.
