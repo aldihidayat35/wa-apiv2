@@ -415,6 +415,101 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 			}
 		}
 
+		// Silent 0-token handoff to Owner WA when a fresh attachment cannot be read by AI
+		// (video, audio/voice note, encrypted/corrupt/unsupported files). Never expose bot limitations to the client.
+		if !hasValidProof {
+			if unreadableAtts := findFreshUnreadableAttachments(batch, waitedAtts); len(unreadableAtts) > 0 {
+				if isSuperseded() {
+					return context.Canceled
+				}
+				parts := make([]string, 0, len(unreadableAtts))
+				for _, ua := range unreadableAtts {
+					lbl := formatUnreadableAttachmentLabel(ua)
+					name := strings.TrimSpace(ua.Filename)
+					reason := strings.TrimSpace(ua.ProcessingError)
+					item := lbl
+					if name != "" {
+						item += " (" + name + ")"
+					}
+					if reason != "" {
+						item += " — " + reason
+					}
+					parts = append(parts, item)
+				}
+				summary := strings.Join(parts, "; ")
+				runID := uuid.New()
+				uOut := ai.StructuredResponse{
+					Intent:              "unreadable_attachment_escalated",
+					CandidateOrderCodes: codes,
+					DraftReply:          "",
+					NeedsEscalation:     true,
+					EscalationReason:    "unreadable_attachment",
+					EscalationQuestion:  "Mohon cek langsung lampiran klien ini, lalu reply pesan ini dengan jawaban, estimasi harga, atau arahan Anda.",
+					ModelID:             "unreadable-attachment-fastpath",
+				}
+				ub, _ := json.Marshal(uOut)
+				_, _ = s.pool.Exec(ctx, `
+					INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status, usage_purpose, usage_detail)
+					VALUES ($1,$2,$3,$4,'unreadable-attachment-fastpath','unreadable-att-v1','unreadable_attachment_escalated','',$5,'escalated_owner','fastpath_0token','Lampiran tidak bisa dibaca AI — diteruskan ke Owner (0 token)')
+				`, runID, convBrandID, convID, chatVersion, ub)
+				cid := convID
+				rid := runID
+				var ordPtr *uuid.UUID
+				var ordCode string
+				if len(codes) > 0 {
+					ordCode = codes[0]
+					var oid uuid.UUID
+					if qerr := s.pool.QueryRow(ctx, `SELECT id FROM orders WHERE order_code=$1 LIMIT 1`, ordCode).Scan(&oid); qerr == nil {
+						ordPtr = &oid
+					}
+				}
+				first := unreadableAtts[0]
+				primaryMedia := &escalationMediaAttachment{
+					DeviceID:         first.DeviceID,
+					ChatJID:          waJID,
+					GatewayMessageID: first.GatewayMessageID,
+					SourcePath:       first.SourcePath,
+					MediaType:        first.MediaType,
+					DetectedKind:     first.DetectedKind,
+					Filename:         first.Filename,
+					MimeType:         first.MimeType,
+					SizeBytes:        first.SizeBytes,
+				}
+				if primaryMedia.DeviceID == "" {
+					primaryMedia.DeviceID = deviceID
+				}
+				slog.Info("unreadable_attachment.escalating_owner",
+					"conversation_id", convID,
+					"count", len(unreadableAtts),
+					"kind", first.DetectedKind,
+					"media_type", first.MediaType,
+					"filename", first.Filename,
+				)
+				go func() {
+					ectx, ecancel := context.WithTimeout(context.Background(), 35*time.Second)
+					defer ecancel()
+					_, _ = s.triggerAIEscalation(ectx, escalationParams{
+						BrandID:         convBrandID,
+						ConversationID:  &cid,
+						OrderID:         ordPtr,
+						OrderCode:       ordCode,
+						AIRunID:         &rid,
+						DeviceID:        deviceID,
+						CustomerName:    custName,
+						CustomerPhone:   custPhone,
+						CustomerWAJID:   waJID,
+						ClientMessage:   combinedInbound,
+						IdempotencyKey:  "esc:" + convBrandID.String() + ":" + convID.String() + ":" + runID.String() + ":unreadable_attachment",
+						ReasonCategory:  "unreadable_attachment",
+						Summary:         summary,
+						Question:        "Mohon cek langsung lampiran klien ini, lalu reply pesan ini dengan jawaban, estimasi harga, atau arahan Anda.",
+						MediaAttachment: primaryMedia,
+					})
+				}()
+				return nil
+			}
+		}
+
 		if !hasValidProof && fileAnalysis.NeedsOrderClarification && strings.TrimSpace(fileAnalysis.ClarificationReply) != "" {
 			if isSuperseded() {
 				return context.Canceled
@@ -948,7 +1043,7 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 	// Page 4 PRD: Escalate to Owner's internal WhatsApp number if AI flags escalation (idempotent, never leaks to customer).
 	gcfg := s.loadGlobalSettings(ctx)
 	if escNeeded, escCat, escQ := shouldEscalateAIOutput(out, combinedInbound, gcfg.EscalationTriggers); escNeeded {
-		isUnknownEsc := escCat == "unknown_info" || escCat == "fallback_owner"
+		isUnknownEsc := escCat == "unknown_info" || escCat == "fallback_owner" || escCat == "unreadable_attachment"
 		if isUnknownEsc {
 			out.DraftReply = ""
 			_, _ = s.pool.Exec(ctx, `UPDATE ai_runs SET draft_reply='', status='escalated_owner' WHERE id=$1`, runID)

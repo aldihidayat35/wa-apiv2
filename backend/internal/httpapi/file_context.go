@@ -179,6 +179,7 @@ func (s *Server) loadAttachmentsForBatch(ctx context.Context, brandID, convID uu
 			WHERE brand_id = $1 AND conversation_id = $2
 			  AND received_at >= NOW() - interval '30 minutes'
 			  AND COALESCE(inferred_role, '') <> 'payment_proof'
+			  AND NOT (processing_status = 'failed' AND (media_type IN ('video','audio','ptt') OR detected_kind IN ('video','audio','unsupported')))
 			  AND ($3::timestamptz IS NULL OR received_at >= $3)
 			ORDER BY received_at ASC
 			LIMIT 5
@@ -260,6 +261,60 @@ func (s *Server) waitForBatchAttachments(ctx context.Context, brandID, convID uu
 			return atts, false, pending, ctx.Err()
 		case <-time.After(150 * time.Millisecond):
 		}
+	}
+}
+
+func isAttachmentUnreadableByAI(a chatAttachmentRow) bool {
+	mt := strings.ToLower(strings.TrimSpace(a.MediaType))
+	dk := strings.ToLower(strings.TrimSpace(a.DetectedKind))
+	if mt == "sticker" || a.InferredRole == "payment_proof" || a.InferredRole == "documentation_skipped" {
+		return false
+	}
+	if mt == "video" || mt == "audio" || mt == "ptt" || dk == "video" || dk == "audio" {
+		return true
+	}
+	if a.ProcessingStatus == "failed" {
+		return true
+	}
+	if a.ProcessingStatus == "partial" && a.WordCount == 0 && len(a.UnreadablePages) > 0 {
+		return true
+	}
+	if isImageAttachmentRow(a) && strings.TrimSpace(a.ProcessingError) != "" && a.WordCount == 0 {
+		return true
+	}
+	return false
+}
+
+func findFreshUnreadableAttachments(batch debouncedBatch, atts []chatAttachmentRow) []chatAttachmentRow {
+	var out []chatAttachmentRow
+	for _, a := range atts {
+		if batchContainsGatewayMessageID(batch, a.GatewayMessageID) && isAttachmentUnreadableByAI(a) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func formatUnreadableAttachmentLabel(a chatAttachmentRow) string {
+	mt := strings.ToLower(strings.TrimSpace(a.MediaType))
+	dk := strings.ToLower(strings.TrimSpace(a.DetectedKind))
+	switch {
+	case mt == "video" || dk == "video":
+		return "Video"
+	case mt == "audio" || mt == "ptt" || dk == "audio":
+		return "Audio / Voice Note"
+	case dk == "pdf_encrypted":
+		return "PDF Terkunci"
+	case dk == "zip":
+		return "File Arsip (ZIP)"
+	case dk == "oversized":
+		return "File Terlalu Besar"
+	case dk == "corrupt":
+		return "File Rusak"
+	case isImageAttachmentRow(a):
+		return "Gambar Tidak Terbaca"
+	default:
+		return "File Tidak Didukung"
 	}
 }
 

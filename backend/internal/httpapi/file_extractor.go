@@ -132,6 +132,20 @@ func detectRealFileKind(raw []byte, filename, mimeType string) string {
 	if utf8.Valid(raw) && !bytes.ContainsRune(raw, 0) {
 		return "text"
 	}
+	if strings.HasPrefix(mime, "video/") {
+		return "video"
+	}
+	switch ext {
+	case ".mp4", ".mov", ".mkv", ".webm", ".3gp", ".avi", ".m4v":
+		return "video"
+	}
+	if strings.HasPrefix(mime, "audio/") {
+		return "audio"
+	}
+	switch ext {
+	case ".mp3", ".ogg", ".opus", ".m4a", ".wav", ".aac", ".amr":
+		return "audio"
+	}
 	return "unsupported"
 }
 
@@ -187,6 +201,12 @@ func extractChatFileLocally(ctx context.Context, raw []byte, filename, mimeType 
 	res.DetectedKind = kind
 
 	switch kind {
+	case "video":
+		res.Status = "failed"
+		res.Error = "File video tidak dapat dibaca oleh AI dan perlu dicek langsung oleh owner."
+	case "audio":
+		res.Status = "failed"
+		res.Error = "File audio/voice note tidak dapat dibaca oleh AI dan perlu dicek langsung oleh owner."
 	case "pdf_encrypted":
 		res.Status = "failed"
 		res.Error = "File PDF terkunci/terenkripsi kata sandi sehingga isinya tidak dapat dibaca."
@@ -1082,6 +1102,37 @@ func (s *Server) processInboundChatAttachment(
 	var attCaption string
 	_ = s.pool.QueryRow(ctx, `SELECT COALESCE(caption, '') FROM chat_attachments WHERE id=$1`, attID).Scan(&attCaption)
 	s.sendFileReadingAckIfEligible(ctx, brandID, convID, deviceID, chatJID, gwMsgID, mediaType, attCaption)
+
+	// Skip downloading large video/audio/voice note bytes during extraction; mark unreadable immediately
+	// so Smart Debounce can silently forward the media directly to Owner WA once.
+	lowMediaType := strings.ToLower(strings.TrimSpace(mediaType))
+	if lowMediaType == "video" || lowMediaType == "audio" || lowMediaType == "ptt" {
+		kind := "video"
+		errMsg := "File video tidak dapat dibaca oleh AI dan perlu dicek langsung oleh owner."
+		if lowMediaType == "audio" || lowMediaType == "ptt" {
+			kind = "audio"
+			errMsg = "File audio/voice note tidak dapat dibaca oleh AI dan perlu dicek langsung oleh owner."
+		}
+		_, _ = s.pool.Exec(ctx, `
+			UPDATE chat_attachments
+			SET detected_kind=$2, processing_status='failed', processing_error=$3,
+			    page_count=0, word_count=0, extraction_version=$4,
+			    processed_at=NOW(), updated_at=NOW()
+			WHERE id=$1
+		`, attID, kind, errMsg, currentExtractionVersion)
+		slog.Info("stage4.attachment_extracted",
+			"device_id", deviceID,
+			"conversation_id", convID,
+			"attachment_id", attID,
+			"kind", kind,
+			"status", "failed",
+			"pages", 0,
+			"words", 0,
+			"injection", false,
+			"ms", 0,
+		)
+		return
+	}
 
 	raw, err := s.downloadAndReadGowaAttachment(ctx, deviceID, chatJID, gwMsgID, sourcePath)
 	if err != nil {

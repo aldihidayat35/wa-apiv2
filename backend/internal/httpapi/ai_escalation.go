@@ -1,12 +1,15 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"mime/multipart"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -14,24 +17,38 @@ import (
 	"github.com/google/uuid"
 	"github.com/projekgowa/app/internal/ai"
 	"github.com/projekgowa/app/internal/auth"
+	"github.com/projekgowa/app/internal/gateway"
 	"github.com/projekgowa/app/internal/ws"
 )
 
+type escalationMediaAttachment struct {
+	DeviceID         string
+	ChatJID          string
+	GatewayMessageID string
+	SourcePath       string
+	MediaType        string
+	DetectedKind     string
+	Filename         string
+	MimeType         string
+	SizeBytes        int64
+}
+
 type escalationParams struct {
-	BrandID        uuid.UUID
-	ConversationID *uuid.UUID
-	OrderID        *uuid.UUID
-	OrderCode      string
-	AIRunID        *uuid.UUID
-	DeviceID       string
-	CustomerName   string
-	CustomerPhone  string
-	CustomerWAJID  string
-	ClientMessage  string
-	IdempotencyKey string
-	ReasonCategory string
-	Summary        string
-	Question       string
+	BrandID         uuid.UUID
+	ConversationID  *uuid.UUID
+	OrderID         *uuid.UUID
+	OrderCode       string
+	AIRunID         *uuid.UUID
+	DeviceID        string
+	CustomerName    string
+	CustomerPhone   string
+	CustomerWAJID   string
+	ClientMessage   string
+	IdempotencyKey  string
+	ReasonCategory  string
+	Summary         string
+	Question        string
+	MediaAttachment *escalationMediaAttachment
 }
 
 type escalationDTO struct {
@@ -89,12 +106,141 @@ func shouldEscalateAIOutput(out ai.StructuredResponse, msgText string, triggers 
 		return true, "payment_dispute", "Mohon verifikasi status pembayaran atau permintaan pelanggan ini."
 	case intent == "unknown_info" || intent == "unknown":
 		return true, "unknown_info", "AI belum memiliki data untuk menjawab pesan klien ini. Mohon dicek langsung ya."
+	case intent == "unreadable_attachment" || intent == "attachment_unreadable":
+		return true, "unreadable_attachment", "Lampiran klien tidak dapat dibaca oleh AI. Mohon dicek langsung dan reply pesan ini dengan jawaban/arahan Anda."
 	case intent == "fallback_owner" && allow["fallback_owner"]:
 		return true, "fallback_owner", "Mohon arahan untuk pesan pelanggan ini."
 	case intent == "out_of_policy" && allow["out_of_policy"]:
 		return true, "out_of_policy", "Apakah pengecualian kebijakan dapat diberikan?"
 	}
 	return false, "", ""
+}
+
+func (s *Server) sendEscalationMediaToOwnerLive(
+	ctx context.Context,
+	live *gateway.LiveGOWAGateway,
+	sendDev, ownerJID, caption string,
+	media *escalationMediaAttachment,
+) (string, error) {
+	if media == nil {
+		return "", fmt.Errorf("media kosong")
+	}
+	if media.SizeBytes > maxAttachmentExtractBytes {
+		return "", fmt.Errorf("ukuran media melebihi batas (%d MB)", maxAttachmentExtractBytes/(1<<20))
+	}
+	raw, err := s.downloadAndReadGowaAttachment(ctx, media.DeviceID, media.ChatJID, media.GatewayMessageID, media.SourcePath)
+	if err != nil {
+		return "", err
+	}
+	if len(raw) == 0 || len(raw) > maxAttachmentExtractBytes {
+		return "", fmt.Errorf("ukuran media tidak valid (%d byte)", len(raw))
+	}
+
+	mt := strings.ToLower(strings.TrimSpace(media.MediaType))
+	dk := strings.ToLower(strings.TrimSpace(media.DetectedKind))
+	filename := strings.TrimSpace(filepath.Base(media.Filename))
+	endpoint := "/send/file"
+	fieldName := "file"
+	isAudio := false
+
+	switch {
+	case mt == "video" || dk == "video":
+		endpoint = "/send/video"
+		fieldName = "video"
+		if filename == "" || filename == "." {
+			filename = "lampiran.mp4"
+		}
+	case mt == "audio" || mt == "ptt" || dk == "audio":
+		endpoint = "/send/audio"
+		fieldName = "audio"
+		isAudio = true
+		if filename == "" || filename == "." {
+			filename = "audio.ogg"
+		}
+	case mt == "image" || dk == "image":
+		endpoint = "/send/image"
+		fieldName = "image"
+		if filename == "" || filename == "." {
+			filename = "lampiran.jpg"
+		}
+	default:
+		if filename == "" || filename == "." {
+			filename = "lampiran"
+		}
+	}
+
+	sendBytes := raw
+	sendMIME := strings.TrimSpace(media.MimeType)
+	if endpoint == "/send/image" {
+		if convBytes, convName, convMIME, cerr := ensureGowaSendableImage(ctx, raw, filename); cerr == nil {
+			sendBytes = convBytes
+			filename = convName
+			sendMIME = convMIME
+		}
+	}
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("phone", ownerJID)
+	if !isAudio && strings.TrimSpace(caption) != "" {
+		_ = mw.WriteField("caption", caption)
+	}
+	var partErr error
+	if endpoint == "/send/image" && sendMIME != "" {
+		part, perr := createMultipartFileWithMIME(mw, fieldName, filename, sendMIME)
+		if perr != nil {
+			partErr = perr
+		} else if _, werr := part.Write(sendBytes); werr != nil {
+			partErr = werr
+		}
+	} else {
+		part, perr := mw.CreateFormFile(fieldName, filename)
+		if perr != nil {
+			partErr = perr
+		} else if _, werr := part.Write(sendBytes); werr != nil {
+			partErr = werr
+		}
+	}
+	if partErr != nil {
+		return "", partErr
+	}
+	_ = mw.Close()
+
+	code, respRaw, err := live.ProxyMultipart(ctx, endpoint, sendDev, mw.FormDataContentType(), &buf)
+	if err != nil {
+		return "", err
+	}
+	if code < 200 || code >= 300 {
+		return "", fmt.Errorf("gowa %s HTTP %d: %s", endpoint, code, strings.TrimSpace(string(respRaw)))
+	}
+	var parsed struct {
+		Results struct {
+			MessageID string `json:"message_id"`
+		} `json:"results"`
+	}
+	_ = json.Unmarshal(respRaw, &parsed)
+
+	// Audio messages cannot carry a caption on WhatsApp, so send the escalation card right below it
+	// and return the card's message ID so Owner can swipe-reply directly with answer/price.
+	if isAudio {
+		tCode, tRaw, tErr := live.ProxyJSON(ctx, http.MethodPost, "/send/message", sendDev, map[string]any{
+			"phone":   ownerJID,
+			"message": caption,
+		})
+		if tErr == nil && tCode >= 200 && tCode < 300 {
+			var tParsed struct {
+				Results struct {
+					MessageID string `json:"message_id"`
+				} `json:"results"`
+			}
+			_ = json.Unmarshal(tRaw, &tParsed)
+			if strings.TrimSpace(tParsed.Results.MessageID) != "" {
+				return tParsed.Results.MessageID, nil
+			}
+		}
+		return "", fmt.Errorf("audio terkirim tapi kartu eskalasi gagal dikirim")
+	}
+	return parsed.Results.MessageID, nil
 }
 
 func (s *Server) notifyOwnersEscalation(ctx context.Context, brandID uuid.UUID, title, body, escID string) {
@@ -267,6 +413,7 @@ func (s *Server) triggerAIEscalation(ctx context.Context, p escalationParams) (e
 	}
 
 	isPriceQuote := p.ReasonCategory == "needs_owner_price" || p.ReasonCategory == "custom_quote"
+	isUnreadableAtt := p.ReasonCategory == "unreadable_attachment"
 	if isPriceQuote {
 		msgText = fmt.Sprintf("💰 *CEK HARGA FLEKSIBEL*\n\n• Brand: %s\n• Referensi: %s\n• Sesi WA: %s\n• Klien: %s",
 			brandName, refLabel, devLabel, clientLabel)
@@ -278,6 +425,17 @@ func (s *Server) triggerAIEscalation(ctx context.Context, p escalationParams) (e
 			msgText += "\n\n📌 *Catatan*\n" + q
 		}
 		msgText += "\n\n👉 *Reply pesan ini dengan harga fix*\n• Contoh: 150k dp 50k\n• Contoh: 150k lunas\n• Contoh: 200k (DP 20–30% otomatis)"
+		msgText += "\n\n🔗 Buka di Ping!:\n" + internalLink
+	} else if isUnreadableAtt {
+		msgText = fmt.Sprintf("📎 *LAMPIRAN PERLU CEK OWNER*\n\n• Brand: %s\n• Sesi WA: %s\n• Klien: %s\n• Referensi: %s\n• Lampiran: %s",
+			brandName, devLabel, clientLabel, refLabel, reasonLine)
+		if quote != "" {
+			msgText += fmt.Sprintf("\n\n💬 *Pesan / Caption Klien*\n\"%s\"", quote)
+		}
+		if q := strings.TrimSpace(p.Question); q != "" {
+			msgText += "\n\n📌 *Catatan*\n" + q
+		}
+		msgText += "\n\n👉 *Reply pesan ini* dengan jawaban/harga/arahan singkat — AI akan merapikannya dengan sopan dan langsung mengirimkannya ke klien (jika ada harga, DP & QRIS otomatis disiapkan)."
 		msgText += "\n\n🔗 Buka di Ping!:\n" + internalLink
 	} else {
 		msgText = fmt.Sprintf("🔔 *PERLU CEK OWNER*\n\n• Brand: %s\n• Sesi WA: %s\n• Klien: %s\n• Referensi: %s\n• Alasan: %s",
@@ -310,6 +468,15 @@ func (s *Server) triggerAIEscalation(ctx context.Context, p escalationParams) (e
 		if live, ok := s.liveGOWA(); ok {
 			sendDev := s.resolveLiveSendDevice(ctx, live, dev)
 			usedDev = sendDev
+			if i == 0 && p.MediaAttachment != nil {
+				if mID, merr := s.sendEscalationMediaToOwnerLive(ctx, live, sendDev, ownerJID, msgText, p.MediaAttachment); merr == nil && strings.TrimSpace(mID) != "" {
+					gwMsgID = mID
+					lastErr = nil
+					break
+				} else if merr != nil {
+					slog.Warn("ai escalation media forward failed, falling back to text", "esc_id", escID, "err", merr)
+				}
+			}
 			code, raw, err := live.ProxyJSON(ctx, http.MethodPost, "/send/message", sendDev, map[string]any{
 				"phone":   ownerJID,
 				"message": msgText,
@@ -753,7 +920,7 @@ func (s *Server) tryHandleOwnerEscalationReply(ctx context.Context, p waHookPayl
 		dpAmt      int64
 		autoDP     bool
 	)
-	if escReason == "needs_owner_price" || escReason == "unknown_info" || escReason == "fallback_owner" {
+	if escReason == "needs_owner_price" || escReason == "unknown_info" || escReason == "fallback_owner" || escReason == "unreadable_attachment" {
 		var brandPaySettings []byte
 		_ = s.pool.QueryRow(ctx, `SELECT payment_settings FROM brands WHERE id = $1`, brandID).Scan(&brandPaySettings)
 		totalAmt, dpAmt, autoDP, hasPricing = parseOwnerFlexiblePricing(ownerGuidance, polished, brandPaySettings)
