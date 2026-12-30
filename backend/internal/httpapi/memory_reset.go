@@ -459,13 +459,41 @@ func (s *Server) handleDiscardOrderDraft(w http.ResponseWriter, r *http.Request)
 		})
 		return
 	}
-	_, _ = tx.Exec(ctx, `UPDATE invoices SET status='cancelled', updated_at=NOW() WHERE order_id=$1 AND status IN ('created','pending')`, orderID)
-	_, _ = tx.Exec(ctx, `UPDATE dp_verification_requests SET status='rejected', updated_at=NOW() WHERE order_id=$1 AND status='pending'`, orderID)
-	_, _ = tx.Exec(ctx, `UPDATE orders SET status='cancelled', agent_stage=NULL, updated_at=NOW() WHERE id=$1`, orderID)
+	if _, err := tx.Exec(ctx, `UPDATE invoices SET status='cancelled', updated_at=NOW() WHERE order_id=$1 AND status IN ('created','pending')`, orderID); err != nil {
+		slog.Error("discard_order_draft.cancel_invoices_failed", "order_id", orderID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "db_error", "message": "Gagal membatalkan tagihan draft"})
+		return
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE owner_call_reminders
+		SET status='cancelled', updated_at=NOW()
+		WHERE source_type='dp_verification'
+		  AND source_id IN (SELECT id FROM dp_verification_requests WHERE order_id=$1)
+		  AND status='pending'
+	`, orderID); err != nil {
+		slog.Error("discard_order_draft.cancel_call_reminders_failed", "order_id", orderID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "db_error", "message": "Gagal membatalkan pengingat telepon draft"})
+		return
+	}
+	if _, err := tx.Exec(ctx, `UPDATE dp_verification_requests SET status='cancelled', updated_at=NOW() WHERE order_id=$1 AND status='pending'`, orderID); err != nil {
+		slog.Error("discard_order_draft.cancel_dp_verify_failed", "order_id", orderID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "db_error", "message": "Gagal membatalkan permintaan verifikasi DP"})
+		return
+	}
+	if _, err := tx.Exec(ctx, `UPDATE orders SET status='cancelled', agent_stage=NULL, updated_at=NOW() WHERE id=$1`, orderID); err != nil {
+		slog.Error("discard_order_draft.cancel_order_failed", "order_id", orderID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "db_error", "message": "Gagal membatalkan draft pesanan"})
+		return
+	}
 	if convID != nil {
-		_, _ = tx.Exec(ctx, `UPDATE conversations SET active_order_id=NULL, updated_at=NOW() WHERE id=$1 AND active_order_id=$2`, *convID, orderID)
+		if _, err := tx.Exec(ctx, `UPDATE conversations SET active_order_id=NULL, updated_at=NOW() WHERE id=$1 AND active_order_id=$2`, *convID, orderID); err != nil {
+			slog.Error("discard_order_draft.clear_active_order_failed", "order_id", orderID, "conv_id", *convID, "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "db_error", "message": "Gagal membersihkan tautan draft aktif"})
+			return
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
+		slog.Error("discard_order_draft.commit_failed", "order_id", orderID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "commit_error"})
 		return
 	}

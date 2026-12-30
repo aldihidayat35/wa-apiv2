@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/projekgowa/app/internal/ai"
 	"github.com/projekgowa/app/internal/auth"
@@ -292,4 +293,92 @@ func TestDeferredOrderRecordingMemoryResetAndPaymentProof(t *testing.T) {
 		t.Fatalf("expected pre-reset messages visible after restore")
 	}
 	_ = time.Second
+}
+
+func TestDiscardOrderDraftWithPendingDPVerification(t *testing.T) {
+	srv, pool, _, _, _ := setupTestServer(t)
+	ctx := context.Background()
+	brandID := srv.ensureDefaultBrand(ctx)
+
+	var ownerID uuid.UUID
+	if err := pool.QueryRow(ctx, `SELECT id FROM users WHERE role='owner' AND is_active=TRUE ORDER BY created_at ASC LIMIT 1`).Scan(&ownerID); err != nil {
+		t.Fatalf("find owner user: %v", err)
+	}
+	custID, convID, orderID, invID, dvID, remID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	phone := "628319" + strings.ReplaceAll(uuid.NewString(), "-", "")[:7]
+	devID := "dev-disc-" + uuid.NewString()[:4]
+
+	t.Cleanup(func() {
+		_, _ = pool.Exec(ctx, `DELETE FROM owner_call_reminders WHERE id=$1`, remID)
+		_, _ = pool.Exec(ctx, `DELETE FROM dp_verification_requests WHERE id=$1`, dvID)
+		_, _ = pool.Exec(ctx, `DELETE FROM invoices WHERE id=$1`, invID)
+		_, _ = pool.Exec(ctx, `DELETE FROM orders WHERE id=$1`, orderID)
+		_, _ = pool.Exec(ctx, `DELETE FROM conversations WHERE id=$1`, convID)
+		_, _ = pool.Exec(ctx, `DELETE FROM customers WHERE id=$1`, custID)
+		_, _ = pool.Exec(ctx, `DELETE FROM brand_devices WHERE device_id=$1`, devID)
+	})
+
+	_, _ = pool.Exec(ctx, `INSERT INTO brand_devices (device_id, brand_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, devID, brandID)
+	if _, err := pool.Exec(ctx, `INSERT INTO customers (id, brand_id, wa_jid, phone, name, avatar_seed) VALUES ($1,$2,$3,$4,'Draft Cancel','dc')`, custID, brandID, phone+"@s.whatsapp.net", phone); err != nil {
+		t.Fatalf("insert customer: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO conversations (id, brand_id, gateway_device_id, customer_id, ai_mode, chat_version) VALUES ($1,$2,$3,$4,'auto',1)`, convID, brandID, devID, custID); err != nil {
+		t.Fatalf("insert conv: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO orders (id, brand_id, conversation_id, order_code, customer_id, title, status, payment_status, total_amount, net_amount, dp_amount, paid_amount, remaining_amount, agent_stage, is_recorded)
+		VALUES ($1,$2,$3,$4,$5,'Paket Cek Turnitin + Cek AI','draft','unpaid',20000,20000,20000,0,20000,'MENUNGGU_VERIFIKASI_OWNER',FALSE)
+	`, orderID, brandID, convID, stagingOrderCode(orderID), custID); err != nil {
+		t.Fatalf("insert draft order: %v", err)
+	}
+	_, _ = pool.Exec(ctx, `UPDATE conversations SET active_order_id=$2 WHERE id=$1`, convID, orderID)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO invoices (id, brand_id, order_id, invoice_code, invoice_type, amount, currency, status, provider, payment_url, expires_at)
+		VALUES ($1,$2,$3,$4,'full',20000,'IDR','pending','qris_manual_acc','http://x',NOW()+interval '1 day')
+	`, invID, brandID, orderID, "INV-DISC-"+uuid.NewString()[:6]); err != nil {
+		t.Fatalf("insert invoice: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO dp_verification_requests (id, brand_id, order_id, conversation_id, invoice_id, expected_amount, status, notify_device_id, notify_gateway_message_id)
+		VALUES ($1,$2,$3,$4,$5,20000,'pending',$6,$7)
+	`, dvID, brandID, orderID, convID, invID, devID, "notif-disc-"+uuid.NewString()[:6]); err != nil {
+		t.Fatalf("insert dp_verification_requests: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO owner_call_reminders (id, source_type, source_id, brand_id, conversation_id, owner_phone, device_id, due_at, status)
+		VALUES ($1,'dp_verification',$2,$3,$4,'6281200000000',$5,NOW()+interval '10 minutes','pending')
+	`, remID, dvID, brandID, convID, devID); err != nil {
+		t.Fatalf("insert owner_call_reminders: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/v1/orders/"+orderID.String()+"/draft", nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", orderID.String())
+	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+	req = req.WithContext(auth.WithPrincipal(req.Context(), &auth.Principal{UserID: ownerID, Role: "owner", FullName: "Owner"}))
+	rec := httptest.NewRecorder()
+
+	srv.handleDiscardOrderDraft(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected HTTP 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var ordStatus string
+	var ordStage *string
+	_ = pool.QueryRow(ctx, `SELECT status, agent_stage FROM orders WHERE id=$1`, orderID).Scan(&ordStatus, &ordStage)
+	if ordStatus != "cancelled" || ordStage != nil {
+		t.Fatalf("expected order cancelled with NULL agent_stage, got status=%q stage=%v", ordStatus, ordStage)
+	}
+	var invStatus, dvStatus, remStatus string
+	_ = pool.QueryRow(ctx, `SELECT status FROM invoices WHERE id=$1`, invID).Scan(&invStatus)
+	_ = pool.QueryRow(ctx, `SELECT status FROM dp_verification_requests WHERE id=$1`, dvID).Scan(&dvStatus)
+	_ = pool.QueryRow(ctx, `SELECT status FROM owner_call_reminders WHERE id=$1`, remID).Scan(&remStatus)
+	if invStatus != "cancelled" || dvStatus != "cancelled" || remStatus != "cancelled" {
+		t.Fatalf("expected cancelled statuses, got inv=%q dv=%q rem=%q", invStatus, dvStatus, remStatus)
+	}
+	var activeOID *uuid.UUID
+	_ = pool.QueryRow(ctx, `SELECT active_order_id FROM conversations WHERE id=$1`, convID).Scan(&activeOID)
+	if activeOID != nil {
+		t.Fatalf("expected conversations.active_order_id NULL, got %v", activeOID)
+	}
 }
