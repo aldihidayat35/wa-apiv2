@@ -216,6 +216,19 @@ func (s *Server) handleConfirmManualPayment(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	s.audit(r.Context(), actor, "payment.manual_confirmed", "invoice", invID.String(), map[string]any{"order_id": orderID, "invoice_code": invCode, "amount": amount, "transfer_ref": ref, "notes": req.Notes})
+	if st, _ := res["order_status"].(string); st == "active" {
+		_, _ = s.ensureOrderDeadlineAt(r.Context(), orderID)
+		var bID uuid.UUID
+		var oCode string
+		_ = s.pool.QueryRow(r.Context(), `SELECT brand_id, order_code FROM orders WHERE id=$1`, orderID).Scan(&bID, &oCode)
+		headline := "Closing Baru: " + oCode
+		if dMap, ok := res["delivery"].(map[string]any); ok {
+			if closed, _ := dMap["order_closed"].(bool); closed {
+				headline = "Pesanan Selesai: " + oCode
+			}
+		}
+		go s.sendOwnerPriorityQueueUpdate(context.Background(), bID, "", headline)
+	}
 	writeJSON(w, code, res)
 }
 

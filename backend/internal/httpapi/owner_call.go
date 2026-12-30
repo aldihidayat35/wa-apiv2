@@ -302,6 +302,13 @@ func (s *Server) processDueOwnerCallReminders(ctx context.Context) int {
 		return 0
 	}
 
+	// Mute 10-minute escalation/DP auto-calls while Owner's DND window is active
+	// (keep pending reminders intact so they resume once DND ends).
+	if _, dndActiveNow, _ := s.resolveEffectiveDND(ctx, s.dndNow()); dndActiveNow {
+		slog.Info("owner_call.muted_by_dnd")
+		return 0
+	}
+
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, source_type, source_id, brand_id, conversation_id, owner_phone, device_id, summary, sent_at, due_at
 		FROM owner_call_reminders
@@ -462,6 +469,7 @@ func (s *Server) StartOwnerCallWatchdog(ctx context.Context) {
 				return
 			case <-ticker.C:
 				tctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+				_ = s.processOwnerDNDWatchdog(tctx)
 				_ = s.processDueOwnerCallReminders(tctx)
 				cancel()
 			}

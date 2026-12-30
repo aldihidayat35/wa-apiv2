@@ -16,6 +16,7 @@ import {
   Megaphone,
   Menu,
   MessageSquare,
+  Moon,
   Package,
   PanelLeftClose,
   PanelLeftOpen,
@@ -33,6 +34,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { BrandBadge, brandDotClass, useBrand } from '../../context/BrandContext';
+import { useToast } from '../../context/ToastContext';
 import { apiFetch } from '../../lib/api';
 import { cn } from '../../lib/utils';
 import { CartoonAvatar } from './CartoonAvatar';
@@ -119,9 +121,40 @@ const AFFILIATE_NAV_GROUPS: NavGroup[] = [
   },
 ];
 
+interface OwnerDNDStatus {
+  enabled: boolean;
+  active_now: boolean;
+  scheduled: boolean;
+  start_at?: string;
+  end_at?: string;
+  wakeup_at?: string;
+  reason?: string;
+  wakeup_minutes: number;
+  wakeup_call_sent: boolean;
+  timezone: string;
+  active_orders_count: number;
+}
+
+function formatDNDClock(iso?: string, tz = 'Asia/Jakarta'): string {
+  if (!iso) return '-';
+  try {
+    return new Intl.DateTimeFormat('id-ID', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      timeZone: tz,
+    })
+      .format(new Date(iso))
+      .replace('.', ':');
+  } catch {
+    return iso;
+  }
+}
+
 export function AppShell({ children }: { children: React.ReactNode }) {
-  const { user, appName, branding, gateway, logout } = useAuth();
+  const { user, appName, branding, timezone, gateway, dndVersion, logout } = useAuth();
   const { brands, activeBrandId, activeBrand, setBrandId, hasBrandAccess, loadingBrands, brandQueryParam } = useBrand();
+  const { toast } = useToast();
   const navigate = useNavigate();
   const location = useLocation();
   const isInbox = location.pathname.startsWith('/inbox');
@@ -135,6 +168,36 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const profileRef = useRef<HTMLDivElement | null>(null);
   const notifRef = useRef<HTMLDivElement | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [dndState, setDndState] = useState<OwnerDNDStatus | null>(null);
+  const [dndBusy, setDndBusy] = useState(false);
+  const [dndStartTime, setDndStartTime] = useState('01:00');
+  const [dndEndTime, setDndEndTime] = useState('06:00');
+
+  useEffect(() => {
+    if (!user || user.role !== 'owner') {
+      setDndState(null);
+      return;
+    }
+    apiFetch<OwnerDNDStatus>('/api/v1/settings/dnd')
+      .then((res) => setDndState(res))
+      .catch(() => {});
+  }, [user, dndVersion]);
+
+  const applyDND = async (payload: Record<string, unknown>, okMsg: string) => {
+    setDndBusy(true);
+    try {
+      const res = await apiFetch<OwnerDNDStatus>('/api/v1/settings/dnd', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+      setDndState(res);
+      toast.success(okMsg);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Gagal memperbarui mode DND.');
+    } finally {
+      setDndBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!profileOpen && !notifOpen) return;
@@ -531,14 +594,133 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <span className="block max-w-[110px] truncate text-[13px] font-black text-ink">{user?.full_name}</span>
                 <span className="block text-[11px] font-bold text-ink/70">{roleLabel}</span>
               </span>
+              {user?.role === 'owner' && dndState?.enabled && (dndState.active_now || dndState.scheduled) && (
+                <span
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded-full border border-ink px-1.5 py-0.5 text-[10px] font-black leading-none',
+                    dndState.active_now ? 'bg-lilac text-ink' : 'bg-lemon text-ink'
+                  )}
+                  title={dndState.active_now ? 'Mode DND aktif' : 'Mode DND terjadwal'}
+                >
+                  <Moon className="h-2.5 w-2.5" strokeWidth={2.6} />
+                  DND
+                </span>
+              )}
               <ChevronDown className="h-4 w-4 text-ink" strokeWidth={2.5} />
             </button>
             {profileOpen && (
-              <div className="pop-card absolute right-0 z-50 mt-2 w-64 max-w-[calc(100vw-1.25rem)] p-2.5">
+              <div className="pop-card no-scrollbar absolute right-0 z-50 mt-2 max-h-[82vh] w-72 max-w-[calc(100vw-1.25rem)] overflow-y-auto p-2.5">
                 <div className="border-b border-warm-line px-2.5 pb-2 pt-1">
                   <div className="truncate text-sm font-black">{user?.full_name}</div>
                   <div className="truncate text-xs font-semibold text-ink/70">{user?.email}</div>
                 </div>
+
+                {user?.role === 'owner' && (
+                  <div className="space-y-2 border-b border-warm-line py-2.5 px-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-black uppercase tracking-wide text-ink/75">
+                        <Moon className="h-3.5 w-3.5" strokeWidth={2.5} />
+                        Masa Kerja / DND
+                      </span>
+                      <span
+                        className={cn(
+                          'rounded-full border border-ink px-2 py-0.5 text-[10px] font-black',
+                          dndState?.active_now
+                            ? 'bg-lilac text-ink'
+                            : dndState?.scheduled
+                              ? 'bg-lemon text-ink'
+                              : 'bg-paper-muted text-ink/60'
+                        )}
+                      >
+                        {dndState?.active_now ? 'Aktif' : dndState?.scheduled ? 'Terjadwal' : 'Nonaktif'}
+                      </span>
+                    </div>
+
+                    {dndState?.enabled && (dndState.active_now || dndState.scheduled) ? (
+                      <div className="space-y-2 rounded-[12px] border-2 border-ink bg-lilac/30 p-2.5">
+                        <div className="text-xs font-black text-ink">
+                          {formatDNDClock(dndState.start_at, timezone)} – {formatDNDClock(dndState.end_at, timezone)}{' '}
+                          {dndState.timezone || 'WIB'}
+                        </div>
+                        {dndState.wakeup_at && (
+                          <div className="text-[11px] font-bold text-ink/80">
+                            Telepon bangun: {formatDNDClock(dndState.wakeup_at, timezone)} {dndState.timezone || 'WIB'}
+                            {dndState.wakeup_call_sent ? ' (terkirim)' : ''}
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          disabled={dndBusy}
+                          onClick={() => void applyDND({ enabled: false }, 'Mode DND dimatikan.')}
+                          className="pop-btn w-full bg-paper px-2.5 py-1.5 text-xs font-black text-danger hover:bg-danger-bg disabled:opacity-60"
+                        >
+                          {dndBusy ? 'Memproses…' : 'Matikan DND'}
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap gap-1.5">
+                          {[
+                            { label: '2 Jam', payload: { enabled: true, duration_minutes: 120 }, msg: 'DND aktif 2 jam ke depan.' },
+                            { label: '4 Jam', payload: { enabled: true, duration_minutes: 240 }, msg: 'DND aktif 4 jam ke depan.' },
+                            { label: '6 Jam', payload: { enabled: true, duration_minutes: 360 }, msg: 'DND aktif 6 jam ke depan.' },
+                            {
+                              label: '01:00–06:00',
+                              payload: { enabled: true, start_time: '01:00', end_time: '06:00', wakeup_minutes: 30 },
+                              msg: 'Mode DND 01:00–06:00 diaktifkan.',
+                            },
+                          ].map((p) => (
+                            <button
+                              key={p.label}
+                              type="button"
+                              disabled={dndBusy}
+                              onClick={() => void applyDND(p.payload, p.msg)}
+                              className="flex-auto rounded-[9px] border-[1.5px] border-ink bg-paper-muted px-2 py-1 text-[11px] font-extrabold text-ink hover:bg-lemon disabled:opacity-60"
+                            >
+                              {p.label}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <label className="block">
+                            <span className="mb-0.5 block text-[10px] font-black text-ink/60">Mulai</span>
+                            <input
+                              type="time"
+                              value={dndStartTime}
+                              onChange={(e) => setDndStartTime(e.target.value)}
+                              className="w-full rounded-[9px] border-[1.5px] border-ink bg-paper px-2 py-1 text-xs font-extrabold text-ink"
+                            />
+                          </label>
+                          <label className="block">
+                            <span className="mb-0.5 block text-[10px] font-black text-ink/60">Sampai</span>
+                            <input
+                              type="time"
+                              value={dndEndTime}
+                              onChange={(e) => setDndEndTime(e.target.value)}
+                              className="w-full rounded-[9px] border-[1.5px] border-ink bg-paper px-2 py-1 text-xs font-extrabold text-ink"
+                            />
+                          </label>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={dndBusy || !dndEndTime}
+                          onClick={() =>
+                            void applyDND(
+                              { enabled: true, start_time: dndStartTime, end_time: dndEndTime, wakeup_minutes: 30 },
+                              `Mode DND ${dndStartTime}–${dndEndTime} diaktifkan.`
+                            )
+                          }
+                          className="pop-btn w-full bg-mint px-2.5 py-1.5 text-xs font-black text-ink disabled:opacity-60"
+                        >
+                          {dndBusy ? 'Menyimpan…' : 'Aktifkan DND'}
+                        </button>
+                        <p className="text-[10px] font-bold leading-snug text-ink/60">
+                          AI tolak deadline di jam DND &amp; telepon 30 mnt sebelum selesai.
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Mobile-only controls moved out of header to prevent overlap */}
                 <div className="space-y-2 border-b border-warm-line py-2.5 lg:hidden">

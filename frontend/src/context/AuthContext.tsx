@@ -20,6 +20,7 @@ interface AuthContextValue {
   simulationMode: boolean;
   gateway: GatewayStatus | null;
   lastGowaEvent: GowaWSEvent | null;
+  dndVersion: number;
   loading: boolean;
   refreshSession: () => Promise<void>;
   refreshBranding: () => Promise<void>;
@@ -39,6 +40,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [simulationMode, setSimulationMode] = useState(false);
   const [gateway, setGateway] = useState<GatewayStatus | null>(null);
   const [lastGowaEvent, setLastGowaEvent] = useState<GowaWSEvent | null>(null);
+  const [dndVersion, setDndVersion] = useState(0);
   const [loading, setLoading] = useState(true);
   const wsRef = useRef<WebSocket | null>(null);
 
@@ -132,6 +134,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setGateway(msg.payload as GatewayStatus);
         } else if (msg.type === 'branding.updated' && msg.payload) {
           applyBrandingState(msg.payload as AppBranding);
+        } else if (msg.type === 'dnd.updated') {
+          setDndVersion((v) => v + 1);
         } else if ((msg.type === 'gowa.event' || msg.type === 'gowa.device') && msg.payload) {
           setLastGowaEvent({ ...msg.payload, ts: Date.now() });
         }
@@ -180,6 +184,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         simulationMode,
         gateway,
         lastGowaEvent,
+        dndVersion,
         loading,
         refreshSession,
         refreshBranding,

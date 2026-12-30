@@ -54,6 +54,17 @@ type PastOrderSummary struct {
 	CreatedAt     string   `json:"created_at"`
 }
 
+// WorkDNDInfo informs the AI of the current business local clock and any active/scheduled DND window.
+type WorkDNDInfo struct {
+	NowLocal        string `json:"now_local"`
+	Timezone        string `json:"timezone"`
+	DNDActiveOrSoon bool   `json:"dnd_active_or_soon"`
+	DNDActiveNow    bool   `json:"dnd_active_now,omitempty"`
+	DNDStartLocal   string `json:"dnd_start_local,omitempty"`
+	DNDEndLocal     string `json:"dnd_end_local,omitempty"`
+	EarliestAfterDND string `json:"earliest_after_dnd,omitempty"`
+}
+
 // Request carries strictly scoped customer context (untrusted text/media treated as data only).
 type Request struct {
 	BrandName           string
@@ -80,6 +91,7 @@ type Request struct {
 	ReasoningEffort    string // "" | "auto" | "low" | "medium" | "high"
 	OmitProfileName    bool
 	StageContext       map[string]any
+	WorkDNDContext     *WorkDNDInfo
 }
 
 type AttachmentMeta struct {
@@ -583,7 +595,13 @@ Balas STRICTLY JSON valid tanpa teks di luar JSON dengan urutan field berikut (i
 - SOP QRIS LANGSUNG LAYANAN PENGECEKAN: Untuk layanan pengecekan (` + "`Cek Turnitin`" + `, ` + "`Cek AI`" + `, ` + "`Paket Cek Turnitin + AI`" + `, ` + "`Cek iThenticate`" + `), JANGAN menyuruh klien kirim file dulu baru kirim QRIS. Sistem otomatis langsung mengirim QRIS begitu klien berniat order/cek/cek ulang, dan klien boleh bayar dulu sebelum mengirim file.
 - Penyebutan nama usaha: gunakan ` + "`brand_name`" + ` langsung tanpa kata "Brand" (contoh: "di JOkiin35"). DILARANG menyebut kata "owner" ke klien; selalu gunakan "tim" atau "tim kami".
 - Format list WA: beri baris kosong (` + "`\\n\\n`" + `) setelah kalimat pengantar bertanda ` + "`:`" + ` sebelum item pertama, setiap poin di baris baru, lalu beri baris kosong (` + "`\\n\\n`" + `) setelah poin terakhir sebelum kalimat lanjutan.
-- Sapa klien hanya dengan "Kak" tanpa nama profil WA/GOWA dan tanpa nomor internal owner. Field ` + "`memory_updates`" + ` opsional (maks 2) hanya untuk preferensi ringan.` + stageInstruction
+- Sapa klien hanya dengan "Kak" tanpa nama profil WA/GOWA dan tanpa nomor internal owner. Field ` + "`memory_updates`" + ` opsional (maks 2) hanya untuk preferensi ringan.
+
+### ATURAN JADWAL KERJA / JAM ISTIRAHAT (PENTING)
+- Gunakan ` + "`now_local`" + ` sebagai patokan waktu saat ini.
+- HANYA jika ` + "`work_dnd_window`" + ` ada DAN klien secara spesifik meminta deadline/selesai di dalam rentang ` + "`dnd_start_local`" + ` sampai sebelum ` + "`dnd_end_local`" + `: sampaikan dengan sopan bahwa jam tersebut belum bisa dan tawarkan waktu paling cepat ` + "`earliest_after_dnd`" + `.
+- Jika klien TIDAK meminta deadline di rentang ` + "`work_dnd_window`" + ` tersebut: DILARANG menyebut jam istirahat/libur/tidak bisa — ikuti saja deadline yang diminta klien.
+- DILARANG menggunakan kata internal "DND", "mode DND", atau "owner" kepada klien.` + stageInstruction
 
 	ctxData := map[string]any{
 		"greeting_rule":       "Sapa klien HANYA dengan 'Kak'. DILARANG menyebut nama profil WhatsApp/GOWA.",
@@ -618,6 +636,14 @@ Balas STRICTLY JSON valid tanpa teks di luar JSON dengan urutan field berikut (i
 	}
 	if len(req.StageContext) > 0 {
 		ctxData["stage_context"] = req.StageContext
+	}
+	if req.WorkDNDContext != nil {
+		if strings.TrimSpace(req.WorkDNDContext.NowLocal) != "" {
+			ctxData["now_local"] = req.WorkDNDContext.NowLocal
+		}
+		if req.WorkDNDContext.DNDActiveOrSoon {
+			ctxData["work_dnd_window"] = req.WorkDNDContext
+		}
 	}
 	userPayload, _ := json.Marshal(ctxData)
 

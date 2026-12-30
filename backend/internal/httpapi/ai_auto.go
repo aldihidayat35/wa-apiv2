@@ -985,6 +985,7 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 		Temperature:         agent.Temperature,
 		MaxTokens:           agent.MaxTokens,
 		ReasoningEffort:     eff.ReasoningEffort,
+		WorkDNDContext:      s.buildWorkDNDContextForAI(ctx),
 	})
 	if aiErr == nil && len(fileAnalysis.Attachments) > 0 {
 		s.recordAttachmentModelMetrics(ctx, convBrandID, convID, fileAnalysis.Attachments, fileAnalysis.AIContexts, 1, out.TokensIn, out.TokensOut)

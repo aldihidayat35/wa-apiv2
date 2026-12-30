@@ -667,6 +667,12 @@ func (s *Server) handleTriggerDeliver(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "message": "Syarat pengiriman belum terpenuhi (wajib disetujui owner & lunas)"})
 		return
 	}
+	if closed, _ := res["order_closed"].(bool); closed {
+		var bID uuid.UUID
+		var oCode string
+		_ = s.pool.QueryRow(r.Context(), `SELECT brand_id, order_code FROM orders WHERE id=$1`, orderID).Scan(&bID, &oCode)
+		go s.sendOwnerPriorityQueueUpdate(context.Background(), bID, "", "Pesanan Selesai: "+oCode)
+	}
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -1012,6 +1018,12 @@ func (s *Server) handleOwnerCompleteOrder(w http.ResponseWriter, r *http.Request
 	if derr != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "approved", "version": nextVer, "delivery_locked": false, "delivery_error": derr.Error()})
 		return
+	}
+	if closed, _ := delivRes["order_closed"].(bool); closed {
+		var bID uuid.UUID
+		var oCode string
+		_ = s.pool.QueryRow(ctx, `SELECT brand_id, order_code FROM orders WHERE id=$1`, orderID).Scan(&bID, &oCode)
+		go s.sendOwnerPriorityQueueUpdate(context.Background(), bID, "", "Pesanan Selesai: "+oCode)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          "approved",

@@ -2682,6 +2682,11 @@ func (s *Server) tryHandleOwnerDPVerificationReply(ctx context.Context, p waHook
 				}
 				ownerConfirm = fmt.Sprintf("✅ Pelunasan %s diverifikasi. Pengiriman file otomatis tertunda (%s) — cek panel pesanan.", orderCode, reason)
 			}
+			if orderClosed {
+				if qBlock, _ := s.buildOwnerPriorityQueueBlock(ctx); qBlock != "" {
+					ownerConfirm += "\n\n" + qBlock
+				}
+			}
 			_, _, _ = live.ProxyJSON(ctx, http.MethodPost, "/send/message", d, map[string]any{
 				"phone":   ownerPhone + "@s.whatsapp.net",
 				"message": ownerConfirm,
@@ -2732,6 +2737,10 @@ func (s *Server) tryHandleOwnerDPVerificationReply(ctx context.Context, p waHook
 		confirmText = "Oke Kak, pembayaran lunasnya sudah terkonfirmasi ya. Pesanannya langsung kami proses sesuai antrean."
 		ownerConfirmMsg = fmt.Sprintf("✅ Pembayaran lunas awal %s diverifikasi & pesanan diproses.", orderCode)
 		wsPayStatus = "paid_full"
+	}
+	_, _ = s.ensureOrderDeadlineAt(ctx, orderID)
+	if qBlock, _ := s.buildOwnerPriorityQueueBlock(ctx); qBlock != "" {
+		ownerConfirmMsg += "\n\n" + qBlock
 	}
 	clientMsgID, sendErr := s.sendOutboundStageText(ctx, brandID, convID, sendDev, waJID, confirmText, "ai")
 	if sendErr == nil && clientMsgID != "" {
@@ -4771,6 +4780,7 @@ func (s *Server) composeStageReplyWithAI(
 		MaxTokens:          agent.MaxTokens,
 		ReasoningEffort:    eff.ReasoningEffort,
 		StageContext:       stageCtx,
+		WorkDNDContext:     s.buildWorkDNDContextForAI(ctx),
 	})
 	if err != nil || strings.TrimSpace(out.DraftReply) == "" {
 		reason := "AI gagal menghasilkan balasan (kosong/timeout)."

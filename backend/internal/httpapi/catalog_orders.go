@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -641,6 +642,10 @@ func (s *Server) handleCreateOrder(w http.ResponseWriter, r *http.Request) {
 		"order_code": orderCode, "is_repeat": isRepeat, "referral_conflict": refConflict,
 		"owner_fast_track": ownerFastTrack, "initial_payment_status": finalPayStatus,
 	})
+	if finalOrderStatus == "active" {
+		_, _ = s.ensureOrderDeadlineAt(ctx, orderID)
+		go s.sendOwnerPriorityQueueUpdate(context.Background(), orderBrandID, "", "Pesanan Baru: "+orderCode)
+	}
 	resp := map[string]any{
 		"id":                orderID,
 		"order_code":        orderCode,
@@ -1052,14 +1057,15 @@ func (s *Server) handlePatchOrderDetails(w http.ResponseWriter, r *http.Request)
 	var brandID uuid.UUID
 	var convIDPtr *uuid.UUID
 	var curVer int
-	var curTitle, curTopic, curDesc, curSpec string
+	var curTitle, curTopic, curDesc, curSpec, curStatus, orderCode string
+	var isRecorded bool
 	var curPages *int
 	var curDL *time.Time
 	err = tx.QueryRow(r.Context(), `
 		SELECT brand_id, conversation_id, COALESCE(version, 1), title, COALESCE(topic,''), COALESCE(description,''),
-		       page_count, deadline_at, COALESCE(special_instructions,'')
+		       page_count, deadline_at, COALESCE(special_instructions,''), status, order_code, COALESCE(is_recorded, FALSE)
 		FROM orders WHERE id = $1 FOR UPDATE
-	`, orderID).Scan(&brandID, &convIDPtr, &curVer, &curTitle, &curTopic, &curDesc, &curPages, &curDL, &curSpec)
+	`, orderID).Scan(&brandID, &convIDPtr, &curVer, &curTitle, &curTopic, &curDesc, &curPages, &curDL, &curSpec, &curStatus, &orderCode, &isRecorded)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 		return
@@ -1086,8 +1092,12 @@ func (s *Server) handlePatchOrderDetails(w http.ResponseWriter, r *http.Request)
 			curPages = nil
 		}
 	}
+	deadlineChanged := false
 	if req.DeadlineAt != nil {
 		du := req.DeadlineAt.UTC()
+		if curDL == nil || !curDL.Equal(du) {
+			deadlineChanged = true
+		}
 		curDL = &du
 	}
 	if req.SpecialInstructions != nil {
@@ -1109,6 +1119,9 @@ func (s *Server) handlePatchOrderDetails(w http.ResponseWriter, r *http.Request)
 	if err := tx.Commit(r.Context()); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "commit_error"})
 		return
+	}
+	if deadlineChanged && curStatus == "active" && isRecorded {
+		s.sendOwnerPriorityQueueUpdate(r.Context(), brandID, "", "Update Deadline: "+orderCode)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id": orderID, "version": curVer + 1, "title": curTitle, "topic": curTopic,
@@ -1145,9 +1158,10 @@ func (s *Server) handleCancelOrder(w http.ResponseWriter, r *http.Request) {
 	var brandID, customerID, convID uuid.UUID
 	var orderCode, title, topic, curStatus, custName, waJID, convDeviceID string
 	var clientOrderNum int
+	var isRecorded bool
 	err = s.pool.QueryRow(r.Context(), `
 		SELECT o.brand_id, o.customer_id, o.order_code, o.title, COALESCE(o.topic, ''),
-		       COALESCE(o.client_order_number, 0), o.status,
+		       COALESCE(o.client_order_number, 0), o.status, COALESCE(o.is_recorded, FALSE),
 		       c.name, c.wa_jid,
 		       COALESCE(cv.id, '00000000-0000-0000-0000-000000000000'::uuid),
 		       COALESCE(cv.gateway_device_id, '')
@@ -1158,7 +1172,7 @@ func (s *Server) handleCancelOrder(w http.ResponseWriter, r *http.Request) {
 		LIMIT 1
 	`, orderID).Scan(
 		&brandID, &customerID, &orderCode, &title, &topic,
-		&clientOrderNum, &curStatus, &custName, &waJID, &convID, &convDeviceID,
+		&clientOrderNum, &curStatus, &isRecorded, &custName, &waJID, &convID, &convDeviceID,
 	)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found", "message": "Pesanan tidak ditemukan"})
@@ -1273,6 +1287,9 @@ func (s *Server) handleCancelOrder(w http.ResponseWriter, r *http.Request) {
 		"notify_error":       notifyErr,
 		"gateway_message_id": gwMsgID,
 	})
+	if curStatus == "active" && isRecorded {
+		s.sendOwnerPriorityQueueUpdate(r.Context(), brandID, strings.TrimSpace(convDeviceID), "Pesanan Dibatalkan: "+orderCode)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":             "cancelled",
 		"reason":             reason,

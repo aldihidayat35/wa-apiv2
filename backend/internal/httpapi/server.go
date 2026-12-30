@@ -55,6 +55,8 @@ type Server struct {
 	ownerCallHangupFn     func(ctx context.Context, deviceID, callID string) error
 	ownerCallStatusFn     func(ctx context.Context, deviceID string) (gateway.CallStatusResponse, error)
 	ownerCallHangupWait   time.Duration
+	dndMu                 sync.Mutex
+	dndNowFn              func() time.Time
 	adminCopilotFn        func(ctx context.Context, req ai.AdminCopilotRequest) (ai.AdminCopilotResponse, error)
 }
 
@@ -141,6 +143,8 @@ func (s *Server) buildRouter() chi.Router {
 				ow.Put("/settings/branding", s.handleUpdateBranding)
 				ow.Get("/settings/owner-call/status", s.handleGetOwnerCallStatus)
 				ow.Post("/settings/owner-call/test", s.handleTestOwnerCall)
+				ow.Get("/settings/dnd", s.handleGetOwnerDND)
+				ow.Put("/settings/dnd", s.handleUpdateOwnerDND)
 
 				// Modul 10: Broadcasts
 				ow.Get("/broadcasts", s.handleListBroadcasts)
