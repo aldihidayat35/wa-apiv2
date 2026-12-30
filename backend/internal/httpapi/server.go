@@ -58,18 +58,23 @@ type Server struct {
 	dndMu                 sync.Mutex
 	dndNowFn              func() time.Time
 	adminCopilotFn        func(ctx context.Context, req ai.AdminCopilotRequest) (ai.AdminCopilotResponse, error)
+	aiTraceMu             sync.Mutex
+	aiTraces              map[uuid.UUID]*aiLiveTraceRecord
+	aiActiveConvTrace     map[uuid.UUID]uuid.UUID
 }
 
 func NewServer(cfg *config.Config, pool *pgxpool.Pool, authSvc *auth.Service, gw gateway.WhatsAppGateway, hub *ws.Hub) *Server {
 	s := &Server{
-		cfg:              cfg,
-		pool:             pool,
-		authSvc:          authSvc,
-		gw:               gw,
-		hub:              hub,
-		mediaInflight:   make(map[string]*mediaFlight),
-		aiDebounceSlots: make(map[string]*debounceSlot),
-		aiDebounceTick:  time.Second,
+		cfg:               cfg,
+		pool:              pool,
+		authSvc:           authSvc,
+		gw:                gw,
+		hub:               hub,
+		mediaInflight:     make(map[string]*mediaFlight),
+		aiDebounceSlots:   make(map[string]*debounceSlot),
+		aiDebounceTick:    time.Second,
+		aiTraces:          make(map[uuid.UUID]*aiLiveTraceRecord),
+		aiActiveConvTrace: make(map[uuid.UUID]uuid.UUID),
 	}
 	s.router = s.buildRouter()
 	return s
@@ -226,6 +231,9 @@ func (s *Server) buildRouter() chi.Router {
 				ow.Get("/ai-runs", s.handleListAIRuns)
 				ow.Get("/ai/usage", s.handleGetAIUsageReport)
 				ow.Get("/ai/usage/export", s.handleExportAIUsageCSV)
+				ow.Get("/ai/traces", s.handleListAITraces)
+				ow.Get("/ai/traces/{id}", s.handleGetAITrace)
+				ow.Delete("/ai/traces", s.handleClearAITraces)
 				ow.Get("/ai/settings", s.handleGetAISettings)
 				ow.Put("/ai/settings", s.handleUpdateAISettings)
 				ow.Post("/ai/test-connection", s.handleTestAIConnection)

@@ -155,6 +155,7 @@ type StructuredResponse struct {
 	TokensOut           int               `json:"tokens_out"`
 	CostIDR             int64             `json:"cost_idr"`
 	ModelID             string            `json:"model_id"`
+	ReasoningContent    string            `json:"reasoning_content,omitempty"`
 }
 
 // ConnectionTestResult reports the outcome of a live SumoPod connectivity and balance check.
@@ -764,5 +765,6 @@ Balas STRICTLY JSON valid tanpa teks di luar JSON dengan urutan field berikut (i
 	out.TokensIn = oai.Usage.PromptTokens
 	out.TokensOut = oai.Usage.CompletionTokens
 	out.CostIDR = estimateCostIDR(p.modelID, out.TokensIn, out.TokensOut)
+	out.ReasoningContent = strings.TrimSpace(oai.Choices[0].Message.ReasoningContent)
 	return out, nil
 }

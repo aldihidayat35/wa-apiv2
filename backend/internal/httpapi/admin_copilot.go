@@ -687,12 +687,28 @@ func (s *Server) handleAskAdminCopilot(w http.ResponseWriter, r *http.Request) {
 	eff := s.loadEffectiveAIConfig(ctx)
 	aiReq.ReasoningEffort = eff.ReasoningEffort
 
+	copTraceID := s.startAITrace(ctx, aiTraceStartParams{
+		BrandID:        brandID,
+		DeviceID:       devID,
+		ConversationID: convID,
+		CustomerName:   custName,
+		CustomerPhone:  custPhone,
+		WAJID:          waJID,
+		Kind:           "admin_copilot",
+		Title:          "Copilot Admin · " + truncateTraceText(question, 50),
+		ModelID:        eff.Model,
+		InputPreview:   question,
+	})
+	s.traceStepStart(ctx, copTraceID, "thinking", "thinking", "Analisis Copilot Admin ("+eff.Model+")", "Membaca konteks chat & order")
+
 	callStart := time.Now()
 	var aiResp ai.AdminCopilotResponse
 	if s.adminCopilotFn != nil {
 		aiResp, err = s.adminCopilotFn(ctx, aiReq)
 	} else {
 		if eff.APIKey == "" {
+			s.traceStepUpdate(ctx, copTraceID, "thinking", "failed", "API Key SumoPod belum dikonfigurasi")
+			s.finishAITrace(ctx, copTraceID, "failed", "", "API Key SumoPod belum dikonfigurasi")
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "ai_not_configured", "message": "API Key SumoPod belum dikonfigurasi."})
 			return
 		}
@@ -703,6 +719,8 @@ func (s *Server) handleAskAdminCopilot(w http.ResponseWriter, r *http.Request) {
 
 	convPtr := convID
 	if err != nil {
+		s.traceStepUpdate(ctx, copTraceID, "thinking", "failed", err.Error())
+		s.finishAITrace(ctx, copTraceID, "failed", "", err.Error())
 		s.recordAIUsage(ctx, aiUsageRecord{
 			BrandID:        brandID,
 			ConversationID: &convPtr,
@@ -718,6 +736,16 @@ func (s *Server) handleAskAdminCopilot(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "ai_failed", "message": "Gagal menghubungi Asisten AI: " + err.Error()})
 		return
 	}
+
+	s.traceStepUpdate(ctx, copTraceID, "thinking", "done", fmt.Sprintf("%d→%d tok", aiResp.TokensIn, aiResp.TokensOut))
+	s.traceSetMeta(ctx, copTraceID, func(d *aiLiveTraceDTO) {
+		d.ModelID = nonEmptyStr(aiResp.ModelID, eff.Model)
+		d.TokensIn = aiResp.TokensIn
+		d.TokensOut = aiResp.TokensOut
+		d.CostIDR = aiResp.CostIDR
+		d.Intent = "admin_copilot_query"
+	})
+	s.finishAITrace(ctx, copTraceID, "completed", aiResp.Answer, "")
 
 	s.recordAIUsage(ctx, aiUsageRecord{
 		BrandID:        brandID,

@@ -5201,6 +5201,16 @@ func (s *Server) composeStageReplyWithAI(
 	provider := ai.NewSumoPodProvider(eff.BaseURL, eff.APIKey, model)
 
 	brandDisplayName, _ := s.loadBrandNameAndColor(ctx, brandID)
+	traceID := s.activeTraceForConv(convID)
+	stageLabel, _ := stageCtx["stage"].(string)
+	actionLabel, _ := stageCtx["action"].(string)
+	if traceID != uuid.Nil {
+		s.traceSetMeta(ctx, traceID, func(d *aiLiveTraceDTO) {
+			d.Kind = "stage1_order"
+			d.ModelID = model
+		})
+		s.traceStepStart(ctx, traceID, "thinking", "thinking", "AI Thinking & Reasoning ("+model+")", strings.TrimSpace(stageLabel+" · "+actionLabel))
+	}
 	out, err := provider.GenerateDraft(ctx, ai.Request{
 		BrandName:          brandDisplayName,
 		CustomerName:       custName,
@@ -5228,12 +5238,29 @@ func (s *Server) composeStageReplyWithAI(
 		if err != nil {
 			reason = err.Error()
 		}
+		if traceID != uuid.Nil {
+			s.traceStepUpdate(ctx, traceID, "thinking", "failed", reason)
+			s.finishAITrace(ctx, traceID, "failed", "", reason)
+		}
 		slog.Warn("stage LLM phrasing failed", "brand_id", brandID, "conv_id", convID, "err", reason)
 		if _, liveGW := s.liveGOWA(); liveGW {
 			s.escalateLiveAIIssueToOwner(ctx, brandID, convID, agent.ID, deviceID, waJID, custName, userMsg, out.ModelID, reason)
 			return ""
 		}
 		return safeFallback
+	}
+	if traceID != uuid.Nil {
+		s.traceStepUpdate(ctx, traceID, "thinking", "done", fmt.Sprintf("Intent: %s · %d→%d tok", out.Intent, out.TokensIn, out.TokensOut))
+		s.traceSetMeta(ctx, traceID, func(d *aiLiveTraceDTO) {
+			d.Intent = nonEmptyStr(out.Intent, actionLabel)
+			d.ModelID = nonEmptyStr(out.ModelID, model)
+			d.TokensIn += out.TokensIn
+			d.TokensOut += out.TokensOut
+			d.CostIDR += out.CostIDR
+			d.ReasoningText = out.ReasoningContent
+			d.Analysis = out.Analysis
+			d.OutputPreview = truncateTraceText(out.DraftReply, 800)
+		})
 	}
 
 	// Hard backend invariants — LLM phrasing may NEVER bypass these!

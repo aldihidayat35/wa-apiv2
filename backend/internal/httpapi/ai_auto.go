@@ -119,6 +119,9 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 		return err
 	}
 	if strings.HasSuffix(waJID, "@g.us") || (aiMode != "auto" && aiMode != "copilot") {
+		if batch.TraceID != uuid.Nil {
+			s.finishAITrace(ctx, batch.TraceID, "cancelled", "", "Mode AI manual atau grup")
+		}
 		return nil
 	}
 
@@ -132,6 +135,39 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 
 	// Customer-scoped active order codes strictly within this brand (never leak across customers/brands).
 	convBrandID, _ := s.resolveBrandForDevice(ctx, deviceID)
+	traceID := batch.TraceID
+	if traceID == uuid.Nil {
+		traceID = s.startAITrace(ctx, aiTraceStartParams{
+			BrandID:        convBrandID,
+			DeviceID:       deviceID,
+			ConversationID: convID,
+			CustomerName:   custName,
+			CustomerPhone:  custPhone,
+			WAJID:          waJID,
+			Kind:           "chat_reply",
+			Title:          "Membalas chat " + custName + " · " + truncateTraceText(combinedInbound, 48),
+			InputPreview:   combinedInbound,
+		})
+	} else {
+		s.traceSetMeta(ctx, traceID, func(d *aiLiveTraceDTO) {
+			d.CustomerName = custName
+			d.CustomerPhone = custPhone
+			d.WAJID = waJID
+			if strings.TrimSpace(combinedInbound) != "" {
+				d.Title = "Membalas chat " + custName + " · " + truncateTraceText(combinedInbound, 48)
+				d.InputPreview = truncateTraceText(combinedInbound, 500)
+			} else {
+				d.Title = "Memproses lampiran · " + custName
+			}
+		})
+	}
+	defer func() {
+		if ctx.Err() == context.Canceled {
+			s.finishAITrace(context.Background(), traceID, "cancelled", "", "Pesan baru masuk saat AI memproses; digabung ulang")
+		} else {
+			s.finishAITrace(ctx, traceID, "completed", "", "")
+		}
+	}()
 	// Silently expire any stale (>24h inactive) unrecorded drafts and soft-reset AI context BEFORE reading state/history.
 	_ = s.expireStaleOrderDrafts(ctx, &convID)
 	codes := make([]string, 0)
@@ -396,6 +432,9 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 					INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status, usage_purpose, usage_detail)
 					VALUES ($1,$2,$3,$4,'proactive-payment-proof','v2','payment_proof_owner_handoff',$5,$6,$7,'payment_proof_owner_handoff','Bukti pembayaran diteruskan senyap ke Owner WA')
 				`, runID, convBrandID, convID, chatVersion, pReply, pb, st)
+				s.traceStepStart(ctx, traceID, "owner_alert", "owner_alert", "Verifikasi Bukti Pembayaran", "Diteruskan senyap ke Owner WA (0 pesan ke klien)")
+				s.traceStepUpdate(ctx, traceID, "owner_alert", "done", "Owner WA dinotifikasi")
+				s.finishAITrace(ctx, traceID, "silent", "", "")
 				s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
 					"event": "order.updated", "device_id": deviceID, "chat_jid": waJID,
 				}}, "owner")
@@ -989,6 +1028,12 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 			"pages_sent_to_model": fileAnalysis.TotalPagesSent,
 		}
 	}
+	s.traceStepStart(ctx, traceID, "retrieval", "retrieval", "Muat Riwayat, Skill & Knowledge Base", "Agent: "+nonEmptyStr(agent.Name, "Default"))
+	s.traceStepUpdate(ctx, traceID, "retrieval", "done", fmt.Sprintf("%d riwayat · %d skill · %d KB · %d file", len(histCtx.Messages), len(ret.SkillSnips), len(ret.KnowledgeSnips), len(fileAnalysis.AIContexts)))
+	s.traceSetMeta(ctx, traceID, func(d *aiLiveTraceDTO) {
+		d.ModelID = model
+	})
+	s.traceStepStart(ctx, traceID, "thinking", "thinking", "AI Thinking & Reasoning ("+model+")", "Menganalisis maksud klien & menyusun balasan")
 	aiStart := time.Now()
 	out, aiErr := provider.GenerateDraft(ctx, ai.Request{
 		BrandName:           brandDisplayName,
@@ -1027,8 +1072,12 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 	aiLatMS := int(time.Since(aiStart).Milliseconds())
 	if aiErr != nil {
 		if ctx.Err() == context.Canceled || isSuperseded() {
+			s.traceStepUpdate(context.Background(), traceID, "thinking", "cancelled", "Dibatalkan karena pesan baru masuk")
+			s.finishAITrace(context.Background(), traceID, "cancelled", "", "Pesan baru masuk saat AI berpikir; digabung ulang")
 			return context.Canceled
 		}
+		s.traceStepUpdate(ctx, traceID, "thinking", "failed", aiErr.Error())
+		s.finishAITrace(ctx, traceID, "failed", "", aiErr.Error())
 		slog.Warn("inbound auto AI failed", "conv_id", convID, "wa_jid", waJID, "agent", agent.Name, "err", aiErr)
 		_, _ = s.pool.Exec(ctx, `
 			INSERT INTO ai_runs (id, brand_id, agent_id, conversation_id, chat_version, model_id, intent, status, error_message, usage_purpose, usage_detail, latency_ms)
@@ -1036,6 +1085,17 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 		`, runID, convBrandID, agentIDPtr, convID, chatVersion, model, aiErr.Error(), "chat_auto_reply", "Gagal balas chat · "+custName, aiLatMS)
 		return aiErr
 	}
+	s.traceStepUpdate(ctx, traceID, "thinking", "done", fmt.Sprintf("Intent: %s · %d→%d tok", out.Intent, out.TokensIn, out.TokensOut))
+	s.traceSetMeta(ctx, traceID, func(d *aiLiveTraceDTO) {
+		d.Intent = out.Intent
+		d.ModelID = nonEmptyStr(out.ModelID, model)
+		d.TokensIn += out.TokensIn
+		d.TokensOut += out.TokensOut
+		d.CostIDR += out.CostIDR
+		d.ReasoningText = out.ReasoningContent
+		d.Analysis = out.Analysis
+		d.OutputPreview = truncateTraceText(out.DraftReply, 800)
+	})
 
 	// If a newer client message arrived while AI was thinking, discard this stale reply and re-merge!
 	if isSuperseded() {
@@ -1121,6 +1181,9 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 		// Silent escalation for unknown_info / fallback_owner: do NOT send any holding message to client;
 		// keep ai_mode='auto' and wait for Owner to reply to the escalation WA message.
 		if isUnknownEsc {
+			s.traceStepStart(ctx, traceID, "owner_alert", "owner_alert", "Eskalasi Senyap ke Owner WA", escCat+": "+escQ)
+			s.traceStepUpdate(ctx, traceID, "owner_alert", "done", "Diteruskan ke Owner WA tanpa membalas klien")
+			s.finishAITrace(ctx, traceID, "escalated", "", escCat+": "+escQ)
 			return nil
 		}
 	}
@@ -1156,23 +1219,33 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 		gwMsgID string
 		sendErr error
 	)
+	s.traceStepStart(ctx, traceID, "delivery", "delivery", "Kirim Balasan ke WhatsApp", "Menyiapkan pengiriman pesan")
 	// Anti-fake-QRIS guard: if the LLM reply directs/promises QRIS payment (e.g.
 	// "tinggal bayar Rp10.000-nya lewat QRIS yang dikirim ke sini"), emit 1 single Dynamic QRIS
 	// image bubble using the reply as its caption instead of sending an empty text promise!
 	if qid, qsent := s.emitQRISIfPaymentDirective(ctx, convBrandID, convID, custID, dev, waJID, out.DraftReply); qsent {
 		gwMsgID = qid
+		s.traceStepUpdate(ctx, traceID, "delivery", "done", "Terkirim 1 bubble QRIS dinamis + caption")
 	} else {
 		gwMsgID, sendErr = s.sendOutboundStageText(ctx, convBrandID, convID, dev, waJID, out.DraftReply, "ai")
+		if sendErr == nil {
+			s.traceStepUpdate(ctx, traceID, "delivery", "done", "Terkirim ke WhatsApp ("+gwMsgID+")")
+		}
 	}
 	if sendErr != nil {
 		if ctx.Err() == context.Canceled {
+			s.traceStepUpdate(context.Background(), traceID, "delivery", "cancelled", "Dibatalkan saat kirim karena pesan baru")
+			s.finishAITrace(context.Background(), traceID, "cancelled", "", "Dibatalkan saat kirim karena pesan baru")
 			_, _ = s.pool.Exec(context.Background(), `UPDATE ai_runs SET status='cancelled', error_message='Dibatalkan saat kirim karena pesan baru' WHERE id=$1`, runID)
 			return context.Canceled
 		}
+		s.traceStepUpdate(ctx, traceID, "delivery", "failed", sendErr.Error())
+		s.finishAITrace(ctx, traceID, "failed", out.DraftReply, "Gagal kirim WA: "+sendErr.Error())
 		slog.Warn("inbound auto AI send failed", "conv_id", convID, "wa_jid", waJID, "err", sendErr)
 		_, _ = s.pool.Exec(ctx, `UPDATE ai_runs SET status='failed', error_message=$2 WHERE id=$1`, runID, sendErr.Error())
 		return sendErr
 	}
+	s.finishAITrace(ctx, traceID, "completed", out.DraftReply, "")
 	_, _ = s.pool.Exec(ctx, `UPDATE ai_runs SET status='sent' WHERE id=$1`, runID)
 	s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
 		"event": "message", "device_id": dev, "chat_jid": waJID, "message_id": gwMsgID, "origin": "ai",

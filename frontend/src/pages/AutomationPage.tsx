@@ -14,6 +14,7 @@ import {
   RefreshCw,
   Settings2,
   Sparkles,
+  Terminal,
   Trash2,
   X,
   XCircle,
@@ -317,6 +318,9 @@ export function AutomationPage() {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="flex items-center gap-2 text-lg font-black"><Settings2 className="h-5 w-5" /> Konfigurasi Penyedia AI (SumoPod)</h2>
           <div className="flex flex-wrap items-center gap-2">
+            <Link to="/ai-tracking" className="pop-btn inline-flex items-center gap-1.5 bg-mint px-3 py-1.5 text-xs">
+              <Terminal className="h-3.5 w-3.5" /> Tracking AI Live
+            </Link>
             <Link to="/ai-usage" className="pop-btn inline-flex items-center gap-1.5 bg-lilac px-3 py-1.5 text-xs">
               <BarChart3 className="h-3.5 w-3.5" /> Laporan Usage AI
             </Link>

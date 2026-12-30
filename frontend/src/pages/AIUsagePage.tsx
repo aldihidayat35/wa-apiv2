@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   Activity,
   BarChart3,
@@ -7,6 +8,7 @@ import {
   Eye,
   RefreshCw,
   Search,
+  Terminal,
   Zap,
 } from 'lucide-react';
 import { useBrand } from '../context/BrandContext';
@@ -233,6 +235,15 @@ export function AIUsagePage() {
           title="Laporan Usage & Biaya AI"
           subtitle="Pantau pemakaian token, biaya, dan rincian panggilan AI."
           backLink={{ to: '/automation', label: 'Kembali ke AI & Otomasi' }}
+          actions={
+            <Link
+              to="/ai-tracking"
+              className="pop-btn inline-flex items-center gap-1.5 bg-mint px-3 py-2 text-xs font-black"
+            >
+              <Terminal className="h-4 w-4" strokeWidth={2.4} />
+              Tracking AI Live
+            </Link>
+          }
         />
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex w-full rounded-[10px] border-2 border-ink bg-paper p-0.5 sm:w-auto">

@@ -1130,6 +1130,16 @@ func (s *Server) processInboundChatAttachment(
 	_, _ = s.pool.Exec(ctx, `UPDATE chat_attachments SET processing_status='reading', updated_at=NOW() WHERE id=$1`, attID)
 	var attCaption string
 	_ = s.pool.QueryRow(ctx, `SELECT COALESCE(caption, '') FROM chat_attachments WHERE id=$1`, attID).Scan(&attCaption)
+	fileTraceID := s.startAITrace(ctx, aiTraceStartParams{
+		BrandID:        brandID,
+		DeviceID:       deviceID,
+		ConversationID: convID,
+		WAJID:          chatJID,
+		Kind:           "file_extract",
+		Title:          "Ekstrak File · " + nonEmptyStr(strings.TrimSpace(filename), mediaType),
+		InputPreview:   strings.TrimSpace(attCaption),
+	})
+	defer s.finishAITrace(ctx, fileTraceID, "completed", "", "")
 	// For documents, send type-aware quoted ack immediately ("Kami cek dulu PDF-nya/dokumennya ya, Kak").
 	// For images, DEFER ack until after Vision confirms it is NOT a payment-proof screenshot (payment proofs stay 100% silent!).
 	if mediaType == "document" {
@@ -1153,6 +1163,9 @@ func (s *Server) processInboundChatAttachment(
 			    processed_at=NOW(), updated_at=NOW()
 			WHERE id=$1
 		`, attID, kind, errMsg, currentExtractionVersion)
+		s.traceStepStart(ctx, fileTraceID, "extract", "attachment", "Analisis "+kind, errMsg)
+		s.traceStepUpdate(ctx, fileTraceID, "extract", "skipped", errMsg)
+		s.finishAITrace(ctx, fileTraceID, "escalated", "", errMsg)
 		slog.Info("stage4.attachment_extracted",
 			"device_id", deviceID,
 			"conversation_id", convID,
@@ -1167,8 +1180,11 @@ func (s *Server) processInboundChatAttachment(
 		return
 	}
 
+	s.traceStepStart(ctx, fileTraceID, "download", "attachment", "Unduh Lampiran WhatsApp", nonEmptyStr(strings.TrimSpace(filename), mediaType))
 	raw, err := s.downloadAndReadGowaAttachment(ctx, deviceID, chatJID, gwMsgID, sourcePath)
 	if err != nil {
+		s.traceStepUpdate(ctx, fileTraceID, "download", "failed", err.Error())
+		s.finishAITrace(ctx, fileTraceID, "failed", "", "Gagal mengunduh lampiran dari WhatsApp: "+err.Error())
 		slog.Warn("stage4.attachment_download_failed", "device_id", deviceID, "conversation_id", convID, "attachment_id", attID, "err", err)
 		_, _ = s.pool.Exec(ctx, `
 			UPDATE chat_attachments
@@ -1177,6 +1193,8 @@ func (s *Server) processInboundChatAttachment(
 		`, attID, "Gagal mengunduh lampiran dari WhatsApp: "+err.Error())
 		return
 	}
+	s.traceStepUpdate(ctx, fileTraceID, "download", "done", fmt.Sprintf("%d byte terunduh", len(raw)))
+	s.traceStepStart(ctx, fileTraceID, "extract", "attachment", "Ekstrak Teks & Halaman", nonEmptyStr(strings.TrimSpace(filename), mediaType))
 
 	shaHex := computeSHA256Hex(raw)
 	sizeBytes := int64(len(raw))

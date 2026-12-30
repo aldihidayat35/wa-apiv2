@@ -21,6 +21,7 @@ type debounceSlot struct {
 	baseDone   bool
 	processing bool
 	cancelRun  context.CancelFunc
+	traceID    uuid.UUID
 }
 
 type debouncedMessage struct {
@@ -45,6 +46,7 @@ type debouncedBatch struct {
 	AttachmentRefs   []string
 	StartedAt        time.Time
 	WaitMS           int64
+	TraceID          uuid.UUID
 }
 
 func makeDebounceKey(deviceID string, convID uuid.UUID) string {
@@ -213,6 +215,7 @@ func (s *Server) enqueueInboundDebounceWithMeta(ctx context.Context, convID uuid
 		delaySec = 0
 	}
 
+	var cancelledTraceID uuid.UUID
 	s.aiDebounceMu.Lock()
 	if s.aiDebounceSlots == nil {
 		s.aiDebounceSlots = make(map[string]*debounceSlot)
@@ -228,9 +231,14 @@ func (s *Server) enqueueInboundDebounceWithMeta(ctx context.Context, convID uuid
 		s.aiDebounceSlots[bufferKey] = slot
 	}
 	if slot.processing && slot.cancelRun != nil {
+		cancelledTraceID = slot.traceID
 		slot.cancelRun()
 		slog.Info("smart_debounce.inflight_cancelled", "device_id", dev, "conversation_id", convID, "generation", slot.generation)
 	}
+	if slot.traceID == uuid.Nil || cancelledTraceID != uuid.Nil {
+		slot.traceID = uuid.Nil
+	}
+	existingTraceID := slot.traceID
 	slot.generation++
 	myGen := slot.generation
 	slot.baseDone = false
@@ -241,6 +249,53 @@ func (s *Server) enqueueInboundDebounceWithMeta(ctx context.Context, convID uuid
 		s.onDebounceTimerFired(bufferKey, myGen)
 	})
 	s.aiDebounceMu.Unlock()
+
+	if cancelledTraceID != uuid.Nil {
+		s.finishAITrace(context.Background(), cancelledTraceID, "cancelled", "", "Pesan baru masuk saat AI memproses; digabung ke batch terbaru")
+	}
+	if existingTraceID == uuid.Nil {
+		var trBrandID uuid.UUID
+		var trName, trPhone string
+		if s.pool != nil {
+			_ = s.pool.QueryRow(ctx, `
+				SELECT cv.brand_id, COALESCE(c.name,''), COALESCE(c.phone,'')
+				FROM conversations cv JOIN customers c ON c.id = cv.customer_id
+				WHERE cv.id = $1
+			`, convID).Scan(&trBrandID, &trName, &trPhone)
+		}
+		preview := strings.TrimSpace(body)
+		if preview == "" && strings.TrimSpace(attachmentRef) != "" {
+			preview = "[Lampiran: " + strings.TrimSpace(attachmentRef) + "]"
+		}
+		newTID := s.startAITrace(ctx, aiTraceStartParams{
+			BrandID:        trBrandID,
+			DeviceID:       dev,
+			ConversationID: convID,
+			CustomerName:   trName,
+			CustomerPhone:  trPhone,
+			WAJID:          chatJID,
+			Kind:           "chat_reply",
+			Title:          "Pesan masuk · " + nonEmptyStr(trName, chatJID),
+			InputPreview:   preview,
+		})
+		s.traceStepStart(ctx, newTID, "debounce", "debounce", "Smart Debounce", "Menunggu pesan klien selesai ("+delay.String()+")")
+		s.aiDebounceMu.Lock()
+		if cur, ok2 := s.aiDebounceSlots[bufferKey]; ok2 && cur.generation == myGen && cur.traceID == uuid.Nil {
+			cur.traceID = newTID
+		}
+		s.aiDebounceMu.Unlock()
+	} else {
+		s.traceStepStart(ctx, existingTraceID, "debounce", "debounce", "Smart Debounce", "Pesan tambahan masuk; timer direset ("+delay.String()+")")
+		if strings.TrimSpace(body) != "" {
+			s.traceSetMeta(ctx, existingTraceID, func(d *aiLiveTraceDTO) {
+				if d.InputPreview == "" {
+					d.InputPreview = truncateTraceText(body, 500)
+				} else {
+					d.InputPreview = truncateTraceText(d.InputPreview+"\n"+body, 500)
+				}
+			})
+		}
+	}
 
 	slog.Info("smart_debounce.buffered",
 		"device_id", dev,
@@ -314,11 +369,15 @@ func (s *Server) onDebounceTimerFired(bufferKey string, gen uint64) {
 			s.aiDebounceMu.Lock()
 			cur, exists := s.aiDebounceSlots[bufferKey]
 			if exists && cur.generation == gen && !cur.processing {
+				extTID := cur.traceID
 				cur.baseDone = true
 				cur.timer = time.AfterFunc(time.Duration(extraSec)*s.debounceUnit(), func() {
 					s.onDebounceTimerFired(bufferKey, gen)
 				})
 				s.aiDebounceMu.Unlock()
+				if extTID != uuid.Nil {
+					s.traceStepStart(context.Background(), extTID, "debounce", "debounce", "Smart Debounce", "Diperpanjang ("+reason+")")
+				}
 				slog.Info("smart_debounce.extended_incomplete",
 					"device_id", dev,
 					"conversation_id", convID,
@@ -346,6 +405,7 @@ func (s *Server) onDebounceTimerFired(bufferKey string, gen uint64) {
 	cur.processing = true
 	cur.timer = nil
 	cur.cancelRun = runCancel
+	batchTraceID := cur.traceID
 	s.aiDebounceMu.Unlock()
 	defer runCancel()
 
@@ -433,6 +493,10 @@ func (s *Server) onDebounceTimerFired(bufferKey string, gen uint64) {
 		AttachmentRefs:   attRefs,
 		StartedAt:        nowStart,
 		WaitMS:           waitMS,
+		TraceID:          batchTraceID,
+	}
+	if batchTraceID != uuid.Nil {
+		s.traceStepUpdate(runCtx, batchTraceID, "debounce", "done", "Digabung "+strings.TrimSpace(time.Duration(waitMS*int64(time.Millisecond)).String()))
 	}
 
 	slog.Info("smart_debounce.flushing",

@@ -239,6 +239,26 @@ func (s *Server) applySmartImageGateAndVision(
 	_ = custID
 	_ = deviceID
 
+	traceID := s.activeTraceForConv(convID)
+	ownTrace := false
+	if traceID == uuid.Nil && len(imgIndices) > 0 {
+		traceID = s.startAITrace(ctx, aiTraceStartParams{
+			BrandID:        brandID,
+			DeviceID:       deviceID,
+			ConversationID: convID,
+			WAJID:          waJID,
+			Kind:           "vision_image",
+			Title:          "Analisis Gambar · " + nonEmptyStr(atts[imgIndices[0]].Filename, "gambar"),
+			InputPreview:   combinedInbound,
+		})
+		ownTrace = true
+		defer func() {
+			if ownTrace {
+				s.finishAITrace(ctx, traceID, "completed", "", "")
+			}
+		}()
+	}
+
 	// --- LAYER 1: Payment Proof Analysis ---
 	// Only consider images that have NOT already been Vision-analyzed as payment_proof,
 	// so historical proof screenshots pulled for a follow-up message never re-trigger Vision or duplicate replies.
@@ -312,12 +332,30 @@ func (s *Server) applySmartImageGateAndVision(
 				`, target.ID, analysis.TokensIn, analysis.TokensOut)
 			}
 			if analysis.Analyzed && !isConfirmedPaymentProofAnalysis(&analysis) {
+				s.traceStepStart(ctx, traceID, "vision_proof_"+target.ID.String(), "vision", "Vision · Cek Bukti Pembayaran", target.Filename)
+				s.traceStepUpdate(ctx, traceID, "vision_proof_"+target.ID.String(), "skipped", "Bukan bukti pembayaran ("+analysis.Status+")")
 				slog.Info("image_gate.layer1_not_payment_proof",
 					"conversation_id", convID,
 					"attachment_id", target.ID,
 					"status", analysis.Status,
 				)
 				continue
+			}
+			s.traceStepStart(ctx, traceID, "vision_proof_"+target.ID.String(), "vision", "Vision · Analisis Bukti Pembayaran ("+target.Filename+")", "Memeriksa nominal & status transfer")
+			if analysis.Analyzed {
+				s.traceStepUpdate(ctx, traceID, "vision_proof_"+target.ID.String(), "done", summaryLine)
+				s.traceSetMeta(ctx, traceID, func(d *aiLiveTraceDTO) {
+					if ownTrace {
+						d.Kind = "vision_payment"
+						d.Title = "Vision Bukti Bayar · " + target.Filename
+					}
+					d.ModelID = nonEmptyStr(analysis.ModelID, d.ModelID)
+					d.TokensIn += analysis.TokensIn
+					d.TokensOut += analysis.TokensOut
+					d.CostIDR += analysis.CostIDR
+				})
+			} else {
+				s.traceStepUpdate(ctx, traceID, "vision_proof_"+target.ID.String(), "failed", nonEmptyStr(analysis.FallbackNote, "Vision gagal membaca bukti"))
 			}
 			pageMethod := "vision"
 			if !analysis.Analyzed {
@@ -376,6 +414,8 @@ func (s *Server) applySmartImageGateAndVision(
 				`, atts[idx].ID, reason)
 			}
 		}
+		s.traceStepStart(ctx, traceID, "vision_gate", "vision", "Smart Image Gate", reason)
+		s.traceStepUpdate(ctx, traceID, "vision_gate", "skipped", reason)
 		slog.Info("image_gate.skipped_documentation",
 			"conversation_id", convID,
 			"burst_count", burstCount,
@@ -399,12 +439,26 @@ func (s *Server) applySmartImageGateAndVision(
 			slog.Warn("image_gate.vision_download_failed", "attachment_id", a.ID, "err", err)
 			continue
 		}
+		vStepKey := "vision_img_" + a.ID.String()
+		s.traceStepStart(ctx, traceID, vStepKey, "vision", "AI Vision · Analisis Gambar ("+a.Filename+")", "Membaca kategori & teks gambar")
 		vStart := time.Now()
 		vres := s.analyzeGeneralImageWithActiveModel(ctx, raw, a.MimeType, a.Caption, combinedInbound)
 		if ctx.Err() != nil {
+			s.traceStepUpdate(ctx, traceID, vStepKey, "cancelled", "Dibatalkan karena pesan baru masuk")
 			return atts, nil
 		}
 		vLat := int(time.Since(vStart).Milliseconds())
+		if vres.Analyzed {
+			s.traceStepUpdate(ctx, traceID, vStepKey, "done", fmt.Sprintf("Kategori: %s · %s", vres.Category, truncateTraceText(vres.Summary, 160)))
+			s.traceSetMeta(ctx, traceID, func(d *aiLiveTraceDTO) {
+				d.ModelID = nonEmptyStr(vres.ModelID, d.ModelID)
+				d.TokensIn += vres.TokensIn
+				d.TokensOut += vres.TokensOut
+				d.CostIDR += vres.CostIDR
+			})
+		} else {
+			s.traceStepUpdate(ctx, traceID, vStepKey, "failed", nonEmptyStr(vres.Error, "Gagal menganalisis gambar"))
+		}
 		vStatus := "sent"
 		if !vres.Analyzed {
 			vStatus = "failed"
