@@ -1054,9 +1054,10 @@ func TestStage4FileUnderstandingAndAcceptanceScenarios(t *testing.T) {
 		env.waitForAttachmentStatus(t, gwManual, true)
 
 		env.mu.Lock()
+		expectedAck := "Kami cek dulu dokumennya ya, Kak"
 		var acks []map[string]any
 		for _, m := range env.sentWA {
-			if msg, _ := m["message"].(string); msg == fileReadingAckMessage {
+			if msg, _ := m["message"].(string); msg == expectedAck {
 				acks = append(acks, m)
 			}
 		}
@@ -1076,7 +1077,7 @@ func TestStage4FileUnderstandingAndAcceptanceScenarios(t *testing.T) {
 		var fileMsgID uuid.UUID
 		_ = env.pool.QueryRow(ctx, `SELECT id FROM messages WHERE conversation_id=$1 AND gateway_message_id=$2`, convAuto, gwAuto1).Scan(&fileMsgID)
 		var outQuoted *uuid.UUID
-		_ = env.pool.QueryRow(ctx, `SELECT quoted_message_id FROM messages WHERE conversation_id=$1 AND origin='ai' AND body=$2 ORDER BY sent_at DESC LIMIT 1`, convAuto, fileReadingAckMessage).Scan(&outQuoted)
+		_ = env.pool.QueryRow(ctx, `SELECT quoted_message_id FROM messages WHERE conversation_id=$1 AND origin='ai' AND body=$2 ORDER BY sent_at DESC LIMIT 1`, convAuto, expectedAck).Scan(&outQuoted)
 		if outQuoted == nil || *outQuoted != fileMsgID {
 			t.Fatalf("expected outbound ack quoted_message_id=%s, got %v", fileMsgID, outQuoted)
 		}

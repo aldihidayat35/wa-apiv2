@@ -2397,6 +2397,259 @@ func (s *Server) sendOwnerDPVerificationAlert(ctx context.Context, brandID, orde
 	})
 }
 
+// sendOwnerUnmatchedPaymentProofAlert forwards a payment-proof screenshot + Vision summary
+// directly to Owner WA when NO matching active draft/service can be determined confidently,
+// avoiding bogus draft creation and keeping the client chat 100% silent.
+func (s *Server) sendOwnerUnmatchedPaymentProofAlert(ctx context.Context, brandID, convID uuid.UUID, deviceID, custName, clientWAJID string, proof *paymentProofAlertPayload) (string, string, error) {
+	brandName, _ := s.loadBrandNameAndColor(ctx, brandID)
+	gcfg := s.loadGlobalSettings(ctx)
+	ownerPhone := normalizeOwnerWAPhone(gcfg.OwnerWANumber)
+	if ownerPhone == "" {
+		return deviceID, "", errString("Nomor WA Owner belum diatur")
+	}
+	ownerJID := ownerPhone + "@s.whatsapp.net"
+	clientPhone := strings.Split(strings.TrimSpace(clientWAJID), "@")[0]
+	clientLabel := strings.TrimSpace(custName)
+	if clientPhone != "" && clientPhone != clientLabel {
+		if clientLabel != "" {
+			clientLabel += " (" + clientPhone + ")"
+		} else {
+			clientLabel = clientPhone
+		}
+	}
+	if clientLabel == "" {
+		clientLabel = "Klien"
+	}
+
+	var sb strings.Builder
+	sb.WriteString("💳 *Bukti Pembayaran Masuk (Belum Ada Order Cocok)*\n\n")
+	if brandName != "" {
+		sb.WriteString("• *Brand:* " + brandName + "\n")
+	}
+	sb.WriteString("• *Klien:* " + clientLabel + "\n")
+	if proof != nil && proof.Analysis != nil && proof.Analysis.Analyzed {
+		a := proof.Analysis
+		if a.Amount > 0 {
+			sb.WriteString("• *Nominal Terbaca:* " + formatRupiahID(a.Amount) + "\n")
+		}
+		if strings.TrimSpace(a.Status) != "" {
+			sb.WriteString("• *Status:* " + strings.TrimSpace(a.Status) + "\n")
+		}
+		if strings.TrimSpace(a.Channel) != "" {
+			sb.WriteString("• *Kanal:* " + strings.TrimSpace(a.Channel) + "\n")
+		}
+		if strings.TrimSpace(a.ReferenceID) != "" {
+			sb.WriteString("• *Ref:* " + strings.TrimSpace(a.ReferenceID) + "\n")
+		}
+	}
+	sb.WriteString("\n⚠️ Belum ditemukan order/draft aktif yang cocok di sistem. Mohon cek manual di chat klien — sistem tidak membuat draft otomatis dan tidak mengirim balasan apa pun ke klien.")
+	ownerMsg := sb.String()
+
+	hasImage := proof != nil && len(proof.ImageBytes) > 0
+	filename := "bukti_pembayaran.jpg"
+	mimeType := "image/jpeg"
+	if hasImage {
+		if fn := strings.TrimSpace(proof.Filename); fn != "" {
+			filename = fn
+		}
+		if mt := strings.TrimSpace(proof.MimeType); strings.HasPrefix(strings.ToLower(mt), "image/") {
+			mimeType = mt
+		}
+	}
+
+	dev := strings.TrimSpace(deviceID)
+	var gwMsgID string
+	var sendErr error
+	if live, ok := s.liveGOWA(); ok {
+		dev = s.resolveLiveSendDevice(ctx, live, dev)
+		if hasImage {
+			var buf bytes.Buffer
+			mw := multipart.NewWriter(&buf)
+			_ = mw.WriteField("phone", ownerJID)
+			_ = mw.WriteField("caption", ownerMsg)
+			if part, perr := createMultipartFileWithMIME(mw, "image", filename, mimeType); perr == nil {
+				_, _ = part.Write(proof.ImageBytes)
+				_ = mw.Close()
+				code, raw, err := live.ProxyMultipart(ctx, "/send/image", dev, mw.FormDataContentType(), &buf)
+				if err == nil && code >= 200 && code < 300 {
+					var parsed struct {
+						Results struct {
+							MessageID string `json:"message_id"`
+						} `json:"results"`
+					}
+					_ = json.Unmarshal(raw, &parsed)
+					gwMsgID = parsed.Results.MessageID
+				}
+			}
+		}
+		if gwMsgID == "" {
+			code, raw, err := live.ProxyJSON(ctx, http.MethodPost, "/send/message", dev, map[string]any{
+				"phone":   ownerJID,
+				"message": ownerMsg,
+			})
+			if err != nil {
+				sendErr = err
+			} else if code < 200 || code >= 300 {
+				sendErr = errString(string(raw))
+			} else {
+				var parsed struct {
+					Results struct {
+						MessageID string `json:"message_id"`
+					} `json:"results"`
+				}
+				_ = json.Unmarshal(raw, &parsed)
+				gwMsgID = parsed.Results.MessageID
+			}
+		}
+	} else {
+		if dev == "" {
+			dev = s.cfg.GowaDeviceID
+		}
+		if hasImage {
+			tmpPath := filepath.Join(os.TempDir(), fmt.Sprintf("ping-unmatched-proof-%d-%s", time.Now().UnixNano(), filepath.Base(filename)))
+			if werr := os.WriteFile(tmpPath, proof.ImageBytes, 0o600); werr == nil {
+				defer os.Remove(tmpPath)
+				if resp, err := s.gw.SendFile(ctx, gateway.SendFileRequest{
+					To: ownerJID, FilePath: tmpPath, Filename: filename, Caption: ownerMsg, SendAs: "media",
+				}); err == nil {
+					gwMsgID = resp.GatewayMessageID
+				}
+			}
+		}
+		if gwMsgID == "" {
+			resp, err := s.gw.SendText(ctx, gateway.SendTextRequest{To: ownerJID, Body: ownerMsg})
+			if err != nil {
+				sendErr = err
+			} else {
+				gwMsgID = resp.GatewayMessageID
+			}
+		}
+	}
+
+	s.notifyOwnersEscalation(ctx, brandID, "Bukti Pembayaran Tanpa Order Cocok • "+brandName,
+		fmt.Sprintf("Klien %s mengirim bukti pembayaran tanpa order/draft aktif yang cocok. Mohon cek manual.", clientLabel), convID.String())
+	if sendErr != nil {
+		return dev, "", sendErr
+	}
+	return dev, gwMsgID, nil
+}
+
+var (
+	explicitQtyDigitRe = regexp.MustCompile(`(?i)\b(\d{1,2})\s*(?:file|dokumen|doc|pdf|lagi|kali|order|orderan|buah|pcs)\b`)
+	explicitQtyCmdRe   = regexp.MustCompile(`(?i)\b(?:pesan|order|cek|kirim)\s+(\d{1,2})\b`)
+	explicitQtyWordRe  = regexp.MustCompile(`(?i)\b(dua|tiga|empat|lima)\s*(?:file|dokumen|doc|pdf|lagi|kali|order|orderan)\b`)
+)
+
+func parseExplicitFileQuantity(msg string) int {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	if low == "" {
+		return 0
+	}
+	if m := explicitQtyDigitRe.FindStringSubmatch(low); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil && n >= 2 && n <= 10 {
+			return n
+		}
+	}
+	if m := explicitQtyCmdRe.FindStringSubmatch(low); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil && n >= 2 && n <= 10 {
+			return n
+		}
+	}
+	if m := explicitQtyWordRe.FindStringSubmatch(low); len(m) == 2 {
+		switch m[1] {
+		case "dua":
+			return 2
+		case "tiga":
+			return 3
+		case "empat":
+			return 4
+		case "lima":
+			return 5
+		}
+	}
+	return 0
+}
+
+func isAdditionalFileOrReorderCue(msg string) bool {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	if low == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"mau yg ini juga", "mau yang ini juga", "yang ini juga", "yg ini juga",
+		"sama ini", "sekalian ini", "sekalian cek", "tambah satu", "tambah 1",
+		"satu lagi", "1 lagi", "cek ini juga", "cek lagi", "order lagi",
+		"pesan lagi", "reorder", "re-order", "2 file", "dua file", "2 lagi",
+		"dua lagi", "sekali langsung dua", "langsung dua", "langsung 2",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) loadRecentClosedCheckService(ctx context.Context, brandID, custID uuid.UUID) (svcID uuid.UUID, svcCode, svcName string, basePrice int64, closedAt time.Time, ok bool) {
+	if s.pool == nil || brandID == uuid.Nil || custID == uuid.Nil {
+		return uuid.Nil, "", "", 0, time.Time{}, false
+	}
+	err := s.pool.QueryRow(ctx, `
+		SELECT s.id, COALESCE(s.code, ''), COALESCE(s.name, ''), s.base_price, o.updated_at
+		FROM orders o
+		JOIN services s ON s.id = o.service_id
+		WHERE o.brand_id = $1 AND o.customer_id = $2
+		  AND o.status = 'closed'
+		  AND s.is_active = TRUE
+		  AND s.base_price > 0
+		  AND o.updated_at >= NOW() - interval '24 hours'
+		ORDER BY o.updated_at DESC
+		LIMIT 1
+	`, brandID, custID).Scan(&svcID, &svcCode, &svcName, &basePrice, &closedAt)
+	if err != nil {
+		return uuid.Nil, "", "", 0, time.Time{}, false
+	}
+	return svcID, svcCode, svcName, basePrice, closedAt, true
+}
+
+func (s *Server) countUnlinkedDocsSince(ctx context.Context, brandID, convID uuid.UUID, since time.Time, att *stageInboundAttachment) int {
+	seen := make(map[uuid.UUID]bool)
+	curBatchDocs := 0
+	if att != nil {
+		for _, ba := range att.BatchAttachments {
+			if ba.InferredRole == "payment_proof" {
+				continue
+			}
+			if ba.MediaType == "document" || ba.DetectedKind == "pdf" || ba.DetectedKind == "docx" || ba.DetectedKind == "text" {
+				if ba.ID != uuid.Nil {
+					seen[ba.ID] = true
+				} else {
+					curBatchDocs++
+				}
+			}
+		}
+	}
+	if s.pool != nil && convID != uuid.Nil {
+		rows, err := s.pool.Query(ctx, `
+			SELECT id FROM chat_attachments
+			WHERE brand_id = $1 AND conversation_id = $2
+			  AND linked_order_id IS NULL
+			  AND (media_type = 'document' OR detected_kind IN ('pdf','docx','text'))
+			  AND COALESCE(inferred_role, '') <> 'payment_proof'
+			  AND received_at > $3
+		`, brandID, convID, since)
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var id uuid.UUID
+				if rows.Scan(&id) == nil && id != uuid.Nil {
+					seen[id] = true
+				}
+			}
+		}
+	}
+	return len(seen) + curBatchDocs
+}
+
 // tryHandleClientSettlementPaymentReport catches payment reports ("sudah tf", "done ya kak", etc.)
 // when a client has an active order with a pending settlement/addon invoice, creates a
 // dp_verification_requests row, and alerts the owner on WA so Reply ACC can verify & auto-deliver locked files.
@@ -3195,6 +3448,73 @@ func (s *Server) runStage1Turn(
 				res.ReplyText = reply
 				return res, nil
 			}
+			// Post-closed quick reorder of an upfront check service (e.g. Cek Turnitin) when client says "Mau yg ini juga ka" / sends a new file.
+			if cSvcID, cSvcCode, cSvcName, cPrice, cClosedAt, okClosed := s.loadRecentClosedCheckService(ctx, brandID, custID); okClosed && isUpfrontFullPaymentService(cSvcCode, cSvcName) {
+				hasDocNow := s.hasRecentDocumentForConv(ctx, brandID, convID, att)
+				if hasDocNow || isAdditionalFileOrReorderCue(trimmed) || parseExplicitFileQuantity(trimmed) >= 2 {
+					qty := parseExplicitFileQuantity(trimmed)
+					if unlinked := s.countUnlinkedDocsSince(ctx, brandID, convID, cClosedAt, att); unlinked > qty {
+						qty = unlinked
+					}
+					if qty < 1 {
+						qty = 1
+					}
+					newOrderID := uuid.New()
+					newCode := stagingOrderCode(newOrderID)
+					if qty >= 2 {
+						totalAmt := int64(qty) * cPrice
+						title := fmt.Sprintf("%s (%d file)", cSvcName, qty)
+						_, insErr := s.pool.Exec(ctx, `
+							INSERT INTO orders (
+								id, brand_id, conversation_id, order_code, customer_id, service_id, title, status, payment_status,
+								total_amount, discount_amount, net_amount, dp_percent, dp_amount, paid_amount, remaining_amount,
+								latest_source, agent_stage, last_question_type, last_question_key, client_order_number, is_recorded
+							) VALUES (
+								$1,$2,$3,$4,$5,$6,$7,'draft','unpaid',
+								$8,0,$8,0,0,0,$8,
+								'whatsapp',$9,'confirm_multi_qty',$10,NULL,FALSE
+							)
+						`, newOrderID, brandID, convID, newCode, custID, cSvcID, title, totalAmt, StageSapaanAwal, strconv.Itoa(qty))
+						if insErr != nil {
+							return res, insErr
+						}
+						_, _ = s.pool.Exec(ctx, `UPDATE conversations SET active_order_id = $2, updated_at = NOW() WHERE id = $1`, convID, newOrderID)
+						confirmMsg := fmt.Sprintf("Berarti Kakak pesan %d %s ya (total %s)?", qty, cSvcName, formatRupiahID(totalAmt))
+						if autoSend {
+							_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, confirmMsg, "ai")
+						}
+						markEvent(newOrderID, "stage1_reorder_confirm_multi_qty")
+						res.Handled = true
+						res.OrderID = newOrderID
+						res.OrderCode = newCode
+						res.Stage = StageSapaanAwal
+						res.ReplyText = confirmMsg
+						res.Intent = "confirm_multi_qty"
+						return res, nil
+					}
+					// Single-file post-closed reorder: create new draft order and send 1-bubble Dynamic QRIS right away!
+					_, insErr := s.pool.Exec(ctx, `
+						INSERT INTO orders (
+							id, brand_id, conversation_id, order_code, customer_id, service_id, title, status, payment_status,
+							total_amount, discount_amount, net_amount, dp_percent, dp_amount, paid_amount, remaining_amount,
+							latest_source, agent_stage, last_question_type, client_order_number, is_recorded
+						) VALUES (
+							$1,$2,$3,$4,$5,$6,$7,'draft','unpaid',
+							$8,0,$8,0,0,0,$8,
+							'whatsapp',$9,'offer_form',NULL,FALSE
+						)
+					`, newOrderID, brandID, convID, newCode, custID, cSvcID, cSvcName, cPrice, StageSapaanAwal)
+					if insErr != nil {
+						return res, insErr
+					}
+					_, _ = s.pool.Exec(ctx, `UPDATE conversations SET active_order_id = $2, updated_at = NOW() WHERE id = $1`, convID, newOrderID)
+					sID := cSvcID
+					if qRes, qErr := s.issueUpfrontFullCheckQRISWithDoc(ctx, brandID, convID, newOrderID, newCode, cSvcName, deviceID, waJID, cPrice, hasDocNow, &sID); qErr == nil {
+						markEvent(newOrderID, "stage1_reorder_single_qris")
+						return qRes, nil
+					}
+				}
+			}
 			if strings.TrimSpace(inboundMsgID) != "" {
 				_, _ = s.pool.Exec(ctx, `DELETE FROM agent_inbound_events WHERE gateway_account=$1 AND gateway_message_id=$2`, deviceID, inboundMsgID)
 			}
@@ -3420,6 +3740,90 @@ func (s *Server) runStage1Turn(
 				res.Stage = StageSapaanAwal
 				res.ReplyText = reply
 				res.Intent = "stage1_service_switched"
+				return res, nil
+			}
+		}
+	}
+
+	// Multi-file / double-order confirmation for unpaid upfront-check drafts (e.g. "Sama ini" / "2 file ka" -> "Iya"):
+	if (orderStage == StageSapaanAwal || orderStage == StageMenungguBayarDP) && isUpfrontFullPaymentService(svcCode, svcNameLookup) {
+		unitPrice := int64(0)
+		if resolvedSvcID != uuid.Nil {
+			_ = s.pool.QueryRow(ctx, `SELECT base_price FROM services WHERE id = $1`, resolvedSvcID).Scan(&unitPrice)
+		}
+		if unitPrice <= 0 {
+			unitPrice = netAmt
+		}
+		baseSvcName := strings.TrimSpace(svcNameLookup)
+		if baseSvcName == "" {
+			baseSvcName = strings.TrimSpace(orderTitle)
+		}
+
+		// Case 1: Client confirmed the pending multi-file count -> emit 1 single Dynamic QRIS bubble with total!
+		if lastQType == "confirm_multi_qty" && (isShortAffirmative(trimmed) || isDPApprovalAnswer(trimmed)) && !strings.Contains(trimmed, "?") {
+			qty := 2
+			if parsedQ, perr := strconv.Atoi(strings.TrimSpace(lastQKey)); perr == nil && parsedQ >= 2 && parsedQ <= 10 {
+				qty = parsedQ
+			}
+			totalAmt := unitPrice * int64(qty)
+			newTitle := fmt.Sprintf("%s (%d file)", baseSvcName, qty)
+			_, _ = s.pool.Exec(ctx, `
+				UPDATE orders
+				SET title = $2, total_amount = $3, net_amount = $3, remaining_amount = GREATEST($3 - paid_amount, 0),
+				    last_question_type = 'await_payment', last_question_key = '', updated_at = NOW()
+				WHERE id = $1
+			`, orderID, newTitle, totalAmt)
+			caption := fmt.Sprintf("Siap Kak, total %d file %s jadi %s ya 😊 Untuk pembayarannya di awal, silakan payment lewat QRIS di atas biar langsung masuk antrean.", qty, baseSvcName, formatRupiahID(totalAmt))
+			if qid, _, _, qerr := s.emitDPQRISWithCaptionOnce(ctx, brandID, convID, orderID, orderCode, deviceID, waJID, totalAmt, true, caption, true); qerr == nil {
+				markEvent(orderID, "stage1_multi_qty_qris_sent")
+				res.Stage = StageMenungguBayarDP
+				res.QRISSent = true
+				res.QRISAmount = totalAmt
+				res.QRISMsgID = qid
+				res.ReplyText = caption
+				res.Intent = "stage1_multi_qty_qris_sent"
+				return res, nil
+			}
+		}
+
+		// Case 2: Client adds another file or states >=2 files before paying -> ask confirmation WITHOUT QRIS first!
+		if lastQType != "confirm_multi_qty" && unitPrice > 0 {
+			hasNewDocInBatch := false
+			if att != nil && att.PaymentProof == nil {
+				for _, ba := range att.BatchAttachments {
+					if ba.InferredRole != "payment_proof" && (ba.MediaType == "document" || ba.DetectedKind == "pdf" || ba.DetectedKind == "docx" || ba.DetectedKind == "text") {
+						hasNewDocInBatch = true
+						break
+					}
+				}
+			}
+			explicitQty := parseExplicitFileQuantity(trimmed)
+			if explicitQty >= 2 || isAdditionalFileOrReorderCue(trimmed) || (hasNewDocInBatch && orderStage == StageMenungguBayarDP) {
+				curQty := 1
+				if netAmt >= unitPrice && netAmt%unitPrice == 0 {
+					curQty = int(netAmt / unitPrice)
+				}
+				newQty := explicitQty
+				if newQty < 2 {
+					newQty = curQty + 1
+				}
+				if newQty > 10 {
+					newQty = 10
+				}
+				estTotal := unitPrice * int64(newQty)
+				_, _ = s.pool.Exec(ctx, `
+					UPDATE orders
+					SET agent_stage = $2, last_question_type = 'confirm_multi_qty', last_question_key = $3, updated_at = NOW()
+					WHERE id = $1
+				`, orderID, StageSapaanAwal, strconv.Itoa(newQty))
+				confirmMsg := fmt.Sprintf("Berarti Kakak pesan %d %s ya (total %s)?", newQty, baseSvcName, formatRupiahID(estTotal))
+				if autoSend {
+					_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, confirmMsg, "ai")
+				}
+				markEvent(orderID, "stage1_confirm_multi_qty")
+				res.Stage = StageSapaanAwal
+				res.ReplyText = confirmMsg
+				res.Intent = "confirm_multi_qty"
 				return res, nil
 			}
 		}
@@ -4028,8 +4432,10 @@ func (s *Server) runStage1Turn(
 		}
 
 		var proof *paymentProofAlertPayload
+		hasProofImg := false
 		if att != nil {
 			proof = att.PaymentProof
+			hasProofImg = hasValidPaymentProofPayload(proof)
 			for _, ba := range att.BatchAttachments {
 				_, _ = s.pool.Exec(ctx, `UPDATE chat_attachments SET linked_order_id = $2, updated_at = NOW() WHERE id = $1 AND linked_order_id IS NULL`, ba.ID, orderID)
 			}
@@ -4048,13 +4454,18 @@ func (s *Server) runStage1Turn(
 			UPDATE orders SET agent_stage=$2, payment_reported_at=NOW(), updated_at=NOW() WHERE id=$1
 		`, orderID, StageMenungguVerifikasiOwner)
 
-		reply := s1Reply(map[string]any{
-			"stage":  StageMenungguVerifikasiOwner,
-			"action": "payment_reported_waiting_owner_acc",
-			"instruction": "Balas singkat dan sopan bahwa pembayaran sedang dicek tim. DILARANG mengonfirmasi pembayaran berhasil.",
-		}, "Terima kasih, Kak. Kami cek dulu pembayarannya, ya.")
-		if autoSend {
-			_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+		// When a payment-proof screenshot arrives, keep the client chat 100% SILENT and forward directly to Owner WA.
+		// Only send a short waiting text if the client merely typed "sudah bayar" with NO proof image.
+		reply := ""
+		if !hasProofImg {
+			reply = s1Reply(map[string]any{
+				"stage":       StageMenungguVerifikasiOwner,
+				"action":      "payment_reported_waiting_owner_acc",
+				"instruction": "Balas singkat dan sopan bahwa pembayaran sedang dicek tim. DILARANG mengonfirmasi pembayaran berhasil.",
+			}, "Terima kasih, Kak. Kami cek dulu pembayarannya, ya.")
+			if autoSend {
+				_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
+			}
 		}
 		notifyDev, notifyMsgID, nerr := s.sendOwnerPaymentVerificationAlert(ctx, ownerPaymentAlertParams{
 			BrandID: brandID, OrderID: orderID, ConvID: convID, InvID: invID,
@@ -4164,6 +4575,12 @@ func (s *Server) runStage1Turn(
 					res.OwnerMsgID = notifyMsgID
 				}
 			}
+		}
+		if att != nil && hasValidPaymentProofPayload(att.PaymentProof) {
+			markEvent(orderID, "stage1_payment_proof_silent_owner_notified")
+			res.Stage = StageMenungguVerifikasiOwner
+			res.ReplyText = ""
+			return res, nil
 		}
 		reply := s1Reply(map[string]any{
 			"stage":       StageMenungguVerifikasiOwner,

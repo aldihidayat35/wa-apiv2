@@ -383,7 +383,7 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 			} else if pHandled {
 				runID := uuid.New()
 				pOut := ai.StructuredResponse{
-					Intent:     "proactive_payment_proof_verification",
+					Intent:     "payment_proof_owner_handoff",
 					DraftReply: pReply,
 					ModelID:    "proactive-payment-proof",
 				}
@@ -393,9 +393,12 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 					st = "drafted"
 				}
 				_, _ = s.pool.Exec(ctx, `
-					INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status)
-					VALUES ($1,$2,$3,$4,'proactive-payment-proof','v1','proactive_payment_proof_verification',$5,$6,$7)
+					INSERT INTO ai_runs (id, brand_id, conversation_id, chat_version, model_id, prompt_version, intent, draft_reply, structured_out, status, usage_purpose, usage_detail)
+					VALUES ($1,$2,$3,$4,'proactive-payment-proof','v2','payment_proof_owner_handoff',$5,$6,$7,'payment_proof_owner_handoff','Bukti pembayaran diteruskan senyap ke Owner WA')
 				`, runID, convBrandID, convID, chatVersion, pReply, pb, st)
+				s.hub.BroadcastToRoles(ws.Event{Type: "gowa.event", Payload: map[string]any{
+					"event": "order.updated", "device_id": deviceID, "chat_jid": waJID,
+				}}, "owner")
 				return nil
 			}
 			if handled, lateReply, _ := s.tryHandleLatePaymentProofAfterACC(ctx, convBrandID, convID, deviceID, waJID, preloadedProof, aiMode == "auto"); handled {
@@ -593,17 +596,39 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 			}
 		}
 	}
-	// Never skip Stage 1 when this conversation already has an active payment-stage order awaiting DP approval / payment / verification.
+	// Never skip Stage 1 when this conversation already has an active payment-stage order,
+	// a pending multi-file quantity confirmation, an unpaid upfront-check draft receiving a document,
+	// or a clear reorder / multi-file cue.
 	var hasActivePaymentStage bool
 	_ = s.pool.QueryRow(ctx, `
 		SELECT EXISTS(
 			SELECT 1 FROM orders
 			WHERE brand_id = $1 AND conversation_id = $2
 			  AND status NOT IN ('cancelled', 'closed')
-			  AND agent_stage IN ('MENUNGGU_SETUJU_DP', 'MENUNGGU_BAYAR_DP', 'MENUNGGU_VERIFIKASI_OWNER')
+			  AND (
+			      agent_stage IN ('MENUNGGU_SETUJU_DP', 'MENUNGGU_BAYAR_DP', 'MENUNGGU_VERIFIKASI_OWNER')
+			      OR COALESCE(last_question_type, '') = 'confirm_multi_qty'
+			  )
 		)
 	`, convBrandID, convID).Scan(&hasActivePaymentStage)
-	if hasActivePaymentStage || hasValidProof {
+	hasReorderCue := isAdditionalFileOrReorderCue(combinedInbound) || parseExplicitFileQuantity(combinedInbound) >= 2
+	if !hasReorderCue && len(fileAnalysis.Attachments) > 0 {
+		var hasOpenCheckDraft bool
+		_ = s.pool.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM orders o
+				LEFT JOIN services sv ON sv.id = o.service_id
+				WHERE o.brand_id = $1 AND o.conversation_id = $2
+				  AND o.status IN ('draft','awaiting_initial_payment')
+				  AND COALESCE(o.payment_status,'unpaid') = 'unpaid'
+				  AND (UPPER(COALESCE(sv.code,'')) LIKE 'CEK-%' OR LOWER(COALESCE(sv.name, o.title, '')) LIKE '%turnitin%' OR LOWER(COALESCE(sv.name, o.title, '')) LIKE '%ithenticate%')
+			)
+		`, convBrandID, convID).Scan(&hasOpenCheckDraft)
+		if hasOpenCheckDraft {
+			hasReorderCue = true
+		}
+	}
+	if hasActivePaymentStage || hasValidProof || hasReorderCue {
 		skipOrderEngines = false
 	}
 	// Reply cleanly (or close with 🙏 / silence) to brief acks & thanks messages
@@ -1159,7 +1184,7 @@ var (
 	aiPayDirectiveActionRe          = regexp.MustCompile(`(?i)\b(?:tinggal|silakan|silahkan|boleh\s+langsung|bisa\s+langsung|yuk\s+langsung|lanjut)\s+(?:bayar|pembayaran|payment|transfer|tf|dp|scan)\b`)
 	aiPayViaQRISRe                  = regexp.MustCompile(`(?i)\b(?:bayar|pembayaran|payment|transfer|tf|dp)\b[^.\n]{0,50}?\b(?:lewat|via|pakai|pake|ke)\s+qris\b`)
 	aiQRISSentHereRe                = regexp.MustCompile(`(?i)\b(?:lewat|via)\s+qris\b[^.\n]{0,35}?\b(?:yang\s+dikirim|di\s+sini|ini|sekarang)\b`)
-	aiPayDirectiveMoneyAfterRe      = regexp.MustCompile(`(?i)\b(?:bayar|dp(?:-nya|nya)?|payment|transfer|tf|sebesar|nominal|pelunasan|total)\b[^.\n]{0,30}?(` + moneyTokenPattern + `)`)
+	aiPayDirectiveMoneyAfterRe      = regexp.MustCompile(`(?i)\b(?:bayar|dp(?:-nya|nya)?|payment|transfer|tf|sebesar|nominal|pelunasan|total|cek(?:-nya|nya)?|biaya(?:-nya|nya)?|harga(?:-nya|nya)?)\b[^.\n]{0,30}?(` + moneyTokenPattern + `)`)
 	aiPayDirectiveMoneyBeforeQRISRe = regexp.MustCompile(`(?i)(` + moneyTokenPattern + `)(?:-nya|nya)?\s*(?:lewat|via|ke|pakai|pake)\s+qris\b`)
 	aiMoneyRangeRe                  = regexp.MustCompile(`(?i)(?:rp\.?\s*)?\d[\d.,]*\s*(?:k|rb|ribu)?\s*(?:-|–|—|s/?d|sampai)\s*(?:rp\.?\s*)?\d[\d.,]*\s*(?:k|rb|ribu)?`)
 	aiPostPaymentRe                 = regexp.MustCompile(`(?i)(?:kami\s+cek\s+dulu\s+pembayaran|sudah\s+terkonfirmasi|pembayaran[^\n.]{0,30}diterima|bukti\s+pembayaran[^\n.]{0,30}diterima|sudah\s+kami\s+terima\s+pembayaran|langsung\s+kami\s+proses|\bsudah\s+bayar\b|\bsudah\s+lunas\b)`)
@@ -1173,7 +1198,8 @@ func looksLikeQRISPromiseText(body string) bool {
 	if aiPostPaymentRe.MatchString(low) {
 		return false
 	}
-	for _, kw := range []string{
+
+	directClaims := []string{
 		"qris-nya langsung kami kirim",
 		"qrisnya langsung kami kirim",
 		"langsung kami kirim qris",
@@ -1187,16 +1213,18 @@ func looksLikeQRISPromiseText(body string) bool {
 		"qris yang dikirim",
 		"scan qris",
 		"silakan payment di sini",
+		"silahkan payment di sini",
 		"payment di sini",
-	} {
+	}
+	for _, kw := range directClaims {
 		if strings.Contains(low, kw) {
 			return true
 		}
 	}
-	if strings.Contains(low, "?") {
-		return false
-	}
-	for _, cond := range []string{
+
+	// Evaluate sentence-by-sentence so a short confirmation question in sentence 1
+	// (e.g. "Dapusnya di-exclude juga kan?") never suppresses a pay-now directive in sentence 2!
+	conditionalPhrases := []string{
 		"nanti setelah",
 		"setelah file",
 		"kalau cocok",
@@ -1205,12 +1233,34 @@ func looksLikeQRISPromiseText(body string) bool {
 		"kalau jadi",
 		"mau lanjut dp",
 		"mau langsung cek",
-	} {
-		if strings.Contains(low, cond) {
+	}
+	var seg strings.Builder
+	checkSeg := func(s string, endedWithQ bool) bool {
+		s = strings.TrimSpace(s)
+		if s == "" || endedWithQ {
 			return false
 		}
+		for _, cond := range conditionalPhrases {
+			if strings.Contains(s, cond) {
+				return false
+			}
+		}
+		return aiPayDirectiveActionRe.MatchString(s) || aiPayViaQRISRe.MatchString(s) || aiQRISSentHereRe.MatchString(s)
 	}
-	return aiPayDirectiveActionRe.MatchString(low) || aiPayViaQRISRe.MatchString(low) || aiQRISSentHereRe.MatchString(low)
+	for _, r := range low {
+		if r == '\n' || r == '.' || r == '!' || r == '?' {
+			if checkSeg(seg.String(), r == '?') {
+				return true
+			}
+			seg.Reset()
+			continue
+		}
+		seg.WriteRune(r)
+	}
+	if checkSeg(seg.String(), false) {
+		return true
+	}
+	return false
 }
 
 func extractPaymentDirectiveAmount(body string) int64 {
@@ -1289,23 +1339,49 @@ func (s *Server) emitQRISIfPaymentDirective(ctx context.Context, brandID, convID
 			}
 		}
 	} else if explicitAmt >= 1000 && custID != uuid.Nil {
-		var recentSent bool
+		// Only block duplicates against UNPAID non-closed orders (a finished/paid order must NEVER block a quick reorder QRIS!).
+		var recentUnpaidSent bool
 		_ = s.pool.QueryRow(ctx, `
 			SELECT EXISTS(
 				SELECT 1 FROM orders
 				WHERE brand_id = $1 AND conversation_id = $2
+				  AND status NOT IN ('closed', 'cancelled')
+				  AND COALESCE(payment_status, 'unpaid') = 'unpaid'
 				  AND dp_qris_sent_at IS NOT NULL
 				  AND dp_qris_sent_at >= NOW() - interval '30 minutes'
 			)
-		`, brandID, convID).Scan(&recentSent)
-		if recentSent {
+		`, brandID, convID).Scan(&recentUnpaidSent)
+		if recentUnpaidSent {
 			return "", false
 		}
-		if newOID, newCode, _, uerr := s.upsertCustomOrderForDPOffer(ctx, brandID, convID, custID, deriveCustomOrderTitle(reply), explicitAmt, explicitAmt, reply); uerr == nil {
+
+		// Try to attribute reorder to the client's most recent closed order's active service when price matches or cleanly divides explicitAmt.
+		orderTitle := deriveCustomOrderTitle(reply)
+		var matchedSvcPtr *uuid.UUID
+		upfrontReorder := strings.Contains(lowReply, "lunas") || strings.Contains(lowReply, "turnitin") || strings.Contains(lowReply, "cek ")
+		if cSvcID, cSvcCode, cSvcName, cPrice, _, okClosed := s.loadRecentClosedCheckService(ctx, brandID, custID); okClosed && cPrice > 0 {
+			if explicitAmt == cPrice {
+				sid := cSvcID
+				matchedSvcPtr = &sid
+				orderTitle = cSvcName
+				upfrontReorder = isUpfrontFullPaymentService(cSvcCode, cSvcName) || upfrontReorder
+			} else if explicitAmt > cPrice && explicitAmt%cPrice == 0 && explicitAmt/cPrice <= 10 {
+				sid := cSvcID
+				matchedSvcPtr = &sid
+				qty := explicitAmt / cPrice
+				orderTitle = fmt.Sprintf("%s (%d file)", cSvcName, qty)
+				upfrontReorder = isUpfrontFullPaymentService(cSvcCode, cSvcName) || upfrontReorder
+			}
+		}
+
+		if newOID, newCode, _, uerr := s.upsertCustomOrderForDPOffer(ctx, brandID, convID, custID, orderTitle, explicitAmt, explicitAmt, reply); uerr == nil {
+			if matchedSvcPtr != nil {
+				_, _ = s.pool.Exec(ctx, `UPDATE orders SET service_id = $2, title = $3, updated_at = NOW() WHERE id = $1`, newOID, *matchedSvcPtr, orderTitle)
+			}
 			pOrdID = newOID
 			pOrdCode = newCode
 			emitAmt = explicitAmt
-			isFull = strings.Contains(lowReply, "lunas") || strings.Contains(lowReply, "turnitin") || strings.Contains(lowReply, "cek ")
+			isFull = upfrontReorder
 		}
 	}
 

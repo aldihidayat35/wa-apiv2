@@ -855,7 +855,9 @@ func (s *Server) tryHandleProactivePaymentProof(
 		proofAmt = proof.Analysis.Amount
 	}
 
-	// Resolve intended service & amount (avoid locking onto a wrong draft price like Parafrase Rp65k when proof is Rp10k).
+	// Resolve intended service & amount strictly from chat context, active draft, or recent closed order
+	// (including clean multiples like Rp20.000 = 2 × Rp10.000 Cek Turnitin).
+	// NEVER blindly guess an unrelated catalog service purely by exact price!
 	var resolvedSvcID *uuid.UUID
 	var resolvedSvcCode, resolvedTitle string
 	resolvedAmt := proofAmt
@@ -865,56 +867,106 @@ func (s *Server) tryHandleProactivePaymentProof(
 		resolvedSvcCode = mCode
 		resolvedTitle = mName
 		resolvedAmt = mPrice
+		if proofAmt > mPrice && proofAmt%mPrice == 0 && proofAmt/mPrice <= 10 {
+			resolvedAmt = proofAmt
+			resolvedTitle = fmt.Sprintf("%s (%d file)", mName, proofAmt/mPrice)
+		}
 	} else {
-		// 1) Check client's most recent closed order service (ideal for reorders like Nita Dewi Cek Turnitin Rp10.000).
-		var pID uuid.UUID
-		var pCode, pName string
-		var pPrice int64
-		if s.pool.QueryRow(ctx, `
-			SELECT s.id, s.code, s.name, s.base_price
-			FROM orders o
-			JOIN services s ON s.id = o.service_id
-			WHERE o.brand_id = $1 AND o.customer_id = $2
-			  AND o.status = 'closed' AND s.is_active = TRUE
-			ORDER BY o.updated_at DESC
-			LIMIT 1
-		`, brandID, custID).Scan(&pID, &pCode, &pName, &pPrice) == nil && (proofAmt == 0 || pPrice == proofAmt) {
-			sid := pID
-			resolvedSvcID = &sid
-			resolvedSvcCode = pCode
-			resolvedTitle = pName
-			resolvedAmt = pPrice
-		}
-		// 2) Match active fixed-price service by exact proof amount (preferring CEK-* checking services).
-		if resolvedSvcID == nil && proofAmt > 0 {
-			if s.pool.QueryRow(ctx, `
-				SELECT id, code, name, base_price FROM services
-				WHERE brand_id = $1 AND is_active = TRUE AND is_fixed_price = TRUE AND base_price = $2
-				ORDER BY CASE WHEN UPPER(code) LIKE 'CEK-%' THEN 0 ELSE 1 END, name ASC
-				LIMIT 1
-			`, brandID, proofAmt).Scan(&pID, &pCode, &pName, &pPrice) == nil {
-				sid := pID
-				resolvedSvcID = &sid
-				resolvedSvcCode = pCode
-				resolvedTitle = pName
-				resolvedAmt = pPrice
-			}
-		}
-		// 3) Fall back to existing draft or generic order using proofAmt.
-		if resolvedSvcID == nil {
-			if hasDraft && (proofAmt == 0 || draftNet == proofAmt) {
+		// 1) Match existing unpaid draft order (exact or clean multiple up to 10x).
+		if hasDraft && draftNet > 0 {
+			if proofAmt == 0 || draftNet == proofAmt {
 				resolvedSvcID = draftSvcID
 				resolvedTitle = draftTitle
 				resolvedAmt = draftNet
-				if resolvedAmt <= 0 {
+			} else if proofAmt > draftNet && proofAmt%draftNet == 0 && proofAmt/draftNet <= 10 {
+				qty := proofAmt / draftNet
+				resolvedSvcID = draftSvcID
+				resolvedTitle = fmt.Sprintf("%s (%d file)", draftTitle, qty)
+				resolvedAmt = proofAmt
+			}
+		}
+		// 2) Match client's most recent closed order's active service (exact or clean multiple up to 10x, e.g. 2× Cek Turnitin = Rp20.000).
+		if resolvedSvcID == nil && (resolvedTitle == "" || !hasDraft) {
+			var pID uuid.UUID
+			var pCode, pName string
+			var pPrice int64
+			if s.pool.QueryRow(ctx, `
+				SELECT s.id, s.code, s.name, s.base_price
+				FROM orders o
+				JOIN services s ON s.id = o.service_id
+				WHERE o.brand_id = $1 AND o.customer_id = $2
+				  AND o.status = 'closed' AND s.is_active = TRUE
+				ORDER BY o.updated_at DESC
+				LIMIT 1
+			`, brandID, custID).Scan(&pID, &pCode, &pName, &pPrice) == nil && pPrice > 0 {
+				if proofAmt == 0 || pPrice == proofAmt {
+					sid := pID
+					resolvedSvcID = &sid
+					resolvedSvcCode = pCode
+					resolvedTitle = pName
+					resolvedAmt = pPrice
+				} else if proofAmt > pPrice && proofAmt%pPrice == 0 && proofAmt/pPrice <= 10 {
+					sid := pID
+					qty := proofAmt / pPrice
+					resolvedSvcID = &sid
+					resolvedSvcCode = pCode
+					resolvedTitle = fmt.Sprintf("%s (%d file)", pName, qty)
 					resolvedAmt = proofAmt
 				}
-			} else if proofAmt > 0 {
-				resolvedTitle = "Pesanan Baru"
-				resolvedAmt = proofAmt
-			} else {
-				return false, "", nil
 			}
+		}
+		// 3) Check recent conversation messages (last 60 min, respecting memory_reset_at) for an explicitly named service matching proofAmt or clean multiple.
+		if resolvedSvcID == nil && proofAmt > 0 {
+			resetAt := s.loadConversationMemoryResetAt(ctx, convID)
+			if mRows, merr := s.pool.Query(ctx, `
+				SELECT COALESCE(body, '') FROM messages
+				WHERE conversation_id = $1 AND direction = 'inbound'
+				  AND sent_at >= NOW() - interval '60 minutes'
+				  AND ($2::timestamptz IS NULL OR sent_at >= $2)
+				ORDER BY sent_at DESC LIMIT 10
+			`, convID, resetAt); merr == nil {
+				var recentTexts []string
+				for mRows.Next() {
+					var rb string
+					if mRows.Scan(&rb) == nil && strings.TrimSpace(rb) != "" {
+						recentTexts = append(recentTexts, rb)
+					}
+				}
+				mRows.Close()
+				for _, rb := range recentTexts {
+					if mID, mCode, mName, mPrice, _, matched := s.matchBrandServiceForMessage(ctx, brandID, rb); matched && mPrice > 0 {
+						if proofAmt == mPrice {
+							sid := mID
+							resolvedSvcID = &sid
+							resolvedSvcCode = mCode
+							resolvedTitle = mName
+							resolvedAmt = mPrice
+							break
+						}
+						if proofAmt > mPrice && proofAmt%mPrice == 0 && proofAmt/mPrice <= 10 {
+							sid := mID
+							qty := proofAmt / mPrice
+							resolvedSvcID = &sid
+							resolvedSvcCode = mCode
+							resolvedTitle = fmt.Sprintf("%s (%d file)", mName, qty)
+							resolvedAmt = proofAmt
+							break
+						}
+					}
+				}
+			}
+		}
+		// 4) No confident match -> DO NOT create a bogus draft order! Forward proof + Vision data silently to Owner WA.
+		if resolvedTitle == "" {
+			if _, _, uerr := s.sendOwnerUnmatchedPaymentProofAlert(ctx, brandID, convID, deviceID, custName, waJID, proof); uerr != nil {
+				slog.Warn("proactive_payment_proof.unmatched_alert_failed", "conv_id", convID, "err", uerr)
+			}
+			slog.Info("proactive_payment_proof.unmatched_forwarded_silent",
+				"conv_id", convID,
+				"amount", proofAmt,
+				"has_doc", hasNonProofDoc,
+			)
+			return true, "", nil
 		}
 	}
 	if resolvedAmt <= 0 {
@@ -1023,16 +1075,8 @@ func (s *Server) tryHandleProactivePaymentProof(
 		_, _ = s.pool.Exec(ctx, `UPDATE chat_attachments SET linked_order_id = $2, updated_at = NOW() WHERE id = $1`, a.ID, orderID)
 	}
 
-	if hasNonProofDoc {
-		reply = "Terima kasih Kak, bukti pembayaran dan filenya sudah kami terima. Pembayarannya lagi dicek tim dulu ya, nanti langsung kami kabari 🙏"
-	} else {
-		reply = "Terima kasih Kak, bukti pembayarannya sudah kami terima. Lagi dicek tim dulu ya, nanti langsung kami kabari 🙏"
-	}
-	if autoSend {
-		if _, serr := s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai"); serr != nil {
-			slog.Warn("proactive_payment_proof.reply_failed", "order_id", orderID, "err", serr)
-		}
-	}
+	// Silent handoff to Owner WA — NEVER send a reply to the client when a payment proof screenshot arrives.
+	reply = ""
 
 	notifyDev, notifyMsgID, nerr := s.sendOwnerPaymentVerificationAlert(ctx, ownerPaymentAlertParams{
 		BrandID: brandID, OrderID: orderID, ConvID: convID, InvID: invID,

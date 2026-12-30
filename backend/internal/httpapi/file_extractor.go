@@ -37,6 +37,7 @@ const (
 	docxCharsPerLogicalPage   = 2500
 	maxOCRPagesPerPDF         = 3
 	fileReadingAckMessage     = "Kami cek dulu file nya ya Kak"
+	fileReadingAckPrefix      = "Kami cek dulu "
 )
 
 type AttachmentSection struct {
@@ -1000,11 +1001,35 @@ func isPaymentProofCaption(caption string) bool {
 	return false
 }
 
-// sendFileReadingAckIfEligible sends a single short quoted reply ("Kami cek dulu file nya ya Kak")
+// formatFileReadingAckMessage adapts the short quoted ack message to the uploaded file type.
+func formatFileReadingAckMessage(mediaType, filename, mimeType string) string {
+	mt := strings.ToLower(strings.TrimSpace(mediaType))
+	mm := strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0]))
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(filename)))
+
+	if mt == "image" || strings.HasPrefix(mm, "image/") {
+		return "Kami cek dulu gambarnya ya, Kak"
+	}
+	if ext == ".pdf" || mm == "application/pdf" {
+		return "Kami cek dulu PDF-nya ya, Kak"
+	}
+	switch ext {
+	case ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".odp", ".rtf", ".txt", ".csv":
+		return "Kami cek dulu dokumennya ya, Kak"
+	}
+	if strings.Contains(mm, "word") || strings.Contains(mm, "sheet") || strings.Contains(mm, "excel") ||
+		strings.Contains(mm, "presentation") || strings.Contains(mm, "powerpoint") ||
+		strings.HasPrefix(mm, "text/") || mm == "application/rtf" {
+		return "Kami cek dulu dokumennya ya, Kak"
+	}
+	return "Kami cek dulu filenya ya, Kak"
+}
+
+// sendFileReadingAckIfEligible sends a single short quoted reply matching the file type
 // directly replying to the client's file message when AI begins reading it in auto mode.
 // Skips groups, manual/copilot conversations, payment-proof images (caption or active payment wait),
 // and deduplicates concurrent/burst uploads within 30 seconds per conversation.
-func (s *Server) sendFileReadingAckIfEligible(ctx context.Context, brandID, convID uuid.UUID, deviceID, chatJID, gwMsgID, mediaType, caption string) {
+func (s *Server) sendFileReadingAckIfEligible(ctx context.Context, brandID, convID uuid.UUID, deviceID, chatJID, gwMsgID, mediaType, filename, mimeType, caption string) {
 	if s.pool == nil || convID == uuid.Nil || strings.TrimSpace(gwMsgID) == "" {
 		return
 	}
@@ -1050,6 +1075,8 @@ func (s *Server) sendFileReadingAckIfEligible(ctx context.Context, brandID, conv
 		}
 	}
 
+	ackMsg := formatFileReadingAckMessage(mediaType, filename, mimeType)
+
 	s.fileAckMu.Lock()
 	if s.fileAckLastSent == nil {
 		s.fileAckLastSent = make(map[uuid.UUID]time.Time)
@@ -1062,7 +1089,9 @@ func (s *Server) sendFileReadingAckIfEligible(ctx context.Context, brandID, conv
 	_ = s.pool.QueryRow(ctx, `
 		SELECT EXISTS(
 			SELECT 1 FROM messages
-			WHERE conversation_id=$1 AND origin='ai' AND body=$2 AND sent_at >= NOW() - interval '30 seconds'
+			WHERE conversation_id=$1 AND origin='ai'
+			  AND (body LIKE 'Kami cek dulu % ya, Kak' OR body = $2)
+			  AND sent_at >= NOW() - interval '30 seconds'
 		)
 	`, convID, fileReadingAckMessage).Scan(&recentDB)
 	if recentDB {
@@ -1074,7 +1103,7 @@ func (s *Server) sendFileReadingAckIfEligible(ctx context.Context, brandID, conv
 	s.fileAckLastSent[convID] = time.Now()
 	s.fileAckMu.Unlock()
 
-	outGWID, err := s.sendOutboundStageText(ctx, brandID, convID, deviceID, chatJID, fileReadingAckMessage, "ai", gwMsgID)
+	outGWID, err := s.sendOutboundStageText(ctx, brandID, convID, deviceID, chatJID, ackMsg, "ai", gwMsgID)
 	if err != nil {
 		slog.Warn("stage4.file_reading_ack_failed", "device_id", deviceID, "conversation_id", convID, "err", err)
 		return
@@ -1101,7 +1130,11 @@ func (s *Server) processInboundChatAttachment(
 	_, _ = s.pool.Exec(ctx, `UPDATE chat_attachments SET processing_status='reading', updated_at=NOW() WHERE id=$1`, attID)
 	var attCaption string
 	_ = s.pool.QueryRow(ctx, `SELECT COALESCE(caption, '') FROM chat_attachments WHERE id=$1`, attID).Scan(&attCaption)
-	s.sendFileReadingAckIfEligible(ctx, brandID, convID, deviceID, chatJID, gwMsgID, mediaType, attCaption)
+	// For documents, send type-aware quoted ack immediately ("Kami cek dulu PDF-nya/dokumennya ya, Kak").
+	// For images, DEFER ack until after Vision confirms it is NOT a payment-proof screenshot (payment proofs stay 100% silent!).
+	if mediaType == "document" {
+		s.sendFileReadingAckIfEligible(ctx, brandID, convID, deviceID, chatJID, gwMsgID, mediaType, filename, mimeType, attCaption)
+	}
 
 	// Skip downloading large video/audio/voice note bytes during extraction; mark unreadable immediately
 	// so Smart Debounce can silently forward the media directly to Owner WA once.
