@@ -131,6 +131,8 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 
 	// Customer-scoped active order codes strictly within this brand (never leak across customers/brands).
 	convBrandID, _ := s.resolveBrandForDevice(ctx, deviceID)
+	// Silently expire any stale (>24h inactive) unrecorded drafts and soft-reset AI context BEFORE reading state/history.
+	_ = s.expireStaleOrderDrafts(ctx, &convID)
 	codes := make([]string, 0)
 	if orows, oerr := s.pool.Query(ctx, `
 		SELECT order_code FROM orders

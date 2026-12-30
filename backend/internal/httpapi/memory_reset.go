@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/projekgowa/app/internal/auth"
+	"github.com/projekgowa/app/internal/ws"
 )
 
 // stagingOrderCode returns a temporary code for unrecorded pre-DP drafts so
@@ -104,10 +105,134 @@ type pendingDraftDTO struct {
 	UpdatedAt              time.Time  `json:"updated_at"`
 }
 
+// expireStaleOrderDrafts silently cancels unrecorded unpaid drafts inactive longer than
+// ai_draft_auto_expire_hours (default 24h), excluding any draft awaiting Owner payment ACC.
+// Also soft-resets conversations.memory_reset_at so AI doesn't collide with abandoned draft context,
+// while preserving full chat messages, active recorded orders, and on-demand chat recall.
+func (s *Server) expireStaleOrderDrafts(ctx context.Context, convIDFilter *uuid.UUID) int {
+	if s.pool == nil {
+		return 0
+	}
+	eff := s.loadEffectiveAIConfig(ctx)
+	if !eff.DraftAutoExpireEnabled || eff.DraftAutoExpireHours <= 0 {
+		return 0
+	}
+	now := s.dndNow()
+	cutoff := now.Add(-time.Duration(eff.DraftAutoExpireHours) * time.Hour)
+
+	rows, err := s.pool.Query(ctx, `
+		SELECT o.id, o.brand_id, o.conversation_id, COALESCE(c.wa_jid, '')
+		FROM orders o
+		LEFT JOIN customers c ON c.id = o.customer_id
+		WHERE COALESCE(o.is_recorded, FALSE) = FALSE
+		  AND COALESCE(o.payment_status, 'unpaid') = 'unpaid'
+		  AND o.status IN ('draft', 'awaiting_initial_payment')
+		  AND COALESCE(o.agent_stage, '') <> 'MENUNGGU_VERIFIKASI_OWNER'
+		  AND NOT EXISTS (
+		      SELECT 1 FROM dp_verification_requests dv
+		      WHERE dv.order_id = o.id AND dv.status = 'pending'
+		  )
+		  AND o.updated_at <= $1
+		  AND ($2::uuid IS NULL OR o.conversation_id = $2)
+		ORDER BY o.updated_at ASC
+		LIMIT 50
+	`, cutoff, convIDFilter)
+	if err != nil {
+		slog.Warn("draft_auto_expire.query_failed", "err", err)
+		return 0
+	}
+	type staleDraftRow struct {
+		id      uuid.UUID
+		brandID uuid.UUID
+		convID  *uuid.UUID
+		waJID   string
+	}
+	candidates := make([]staleDraftRow, 0)
+	for rows.Next() {
+		var r staleDraftRow
+		if rows.Scan(&r.id, &r.brandID, &r.convID, &r.waJID) == nil {
+			candidates = append(candidates, r)
+		}
+	}
+	rows.Close()
+	if len(candidates) == 0 {
+		return 0
+	}
+
+	expired := 0
+	for _, cand := range candidates {
+		tx, terr := s.pool.Begin(ctx)
+		if terr != nil {
+			continue
+		}
+		_, _ = tx.Exec(ctx, `
+			UPDATE invoices SET status = 'cancelled', updated_at = NOW()
+			WHERE order_id = $1 AND status IN ('created', 'pending')
+		`, cand.id)
+		tag, uerr := tx.Exec(ctx, `
+			UPDATE orders
+			SET status = 'cancelled', agent_stage = NULL, updated_at = NOW()
+			WHERE id = $1
+			  AND COALESCE(is_recorded, FALSE) = FALSE
+			  AND COALESCE(payment_status, 'unpaid') = 'unpaid'
+			  AND status IN ('draft', 'awaiting_initial_payment')
+			  AND COALESCE(agent_stage, '') <> 'MENUNGGU_VERIFIKASI_OWNER'
+		`, cand.id)
+		if uerr != nil || tag.RowsAffected() == 0 {
+			_ = tx.Rollback(ctx)
+			continue
+		}
+		if cand.convID != nil && *cand.convID != uuid.Nil {
+			_, _ = tx.Exec(ctx, `
+				UPDATE conversations
+				SET memory_reset_at = GREATEST(COALESCE(memory_reset_at, '-infinity'::timestamptz), $2),
+				    active_order_id = CASE WHEN active_order_id = $3 THEN NULL ELSE active_order_id END,
+				    updated_at = NOW()
+				WHERE id = $1
+			`, *cand.convID, now, cand.id)
+			if _, err := tx.Exec(ctx, `
+				UPDATE conversation_pending_clarifications
+				SET status = 'cancelled', updated_at = NOW()
+				WHERE conversation_id = $1 AND status = 'pending'
+			`, *cand.convID); err != nil {
+				slog.Warn("draft_auto_expire.clear_clarification_failed", "order_id", cand.id, "err", err)
+			}
+			if strings.TrimSpace(cand.waJID) != "" {
+				_, _ = tx.Exec(ctx, `
+					UPDATE ai_agent_memories
+					SET archived_at = NOW(), updated_at = NOW()
+					WHERE customer_wa_jid = $1
+					  AND archived_at IS NULL
+					  AND agent_id IN (SELECT id FROM ai_agents WHERE brand_id = $2)
+				`, strings.TrimSpace(cand.waJID), cand.brandID)
+			}
+		}
+		if cerr := tx.Commit(ctx); cerr != nil {
+			slog.Warn("draft_auto_expire.commit_failed", "order_id", cand.id, "err", cerr)
+			continue
+		}
+		expired++
+		slog.Info("draft_auto_expire.expired", "order_id", cand.id, "conversation_id", cand.convID, "max_hours", eff.DraftAutoExpireHours)
+		if s.hub != nil {
+			s.hub.BroadcastToRoles(ws.Event{
+				Type: "order.updated",
+				Payload: map[string]any{
+					"order_id": cand.id,
+					"brand_id": cand.brandID,
+					"status":   "cancelled",
+					"reason":   "draft_auto_expired",
+				},
+			}, "owner")
+		}
+	}
+	return expired
+}
+
 func (s *Server) loadConversationPendingDraft(ctx context.Context, convID uuid.UUID) *pendingDraftDTO {
 	if s.pool == nil || convID == uuid.Nil {
 		return nil
 	}
+	_ = s.expireStaleOrderDrafts(ctx, &convID)
 	var d pendingDraftDTO
 	err := s.pool.QueryRow(ctx, `
 		SELECT o.id, o.title, COALESCE(sv.name, o.title), COALESCE(o.agent_stage, ''),

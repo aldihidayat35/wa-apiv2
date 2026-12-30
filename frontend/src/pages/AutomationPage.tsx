@@ -36,6 +36,8 @@ interface AISettings {
   debounce_seconds: number;
   incomplete_detect_enabled: boolean;
   incomplete_extra_seconds: number;
+  draft_auto_expire_enabled: boolean;
+  draft_auto_expire_hours: number;
   ai_api_key_set: boolean;
   ai_api_key_masked: string;
 }
@@ -92,6 +94,8 @@ export function AutomationPage() {
     debounce_seconds: 10,
     incomplete_detect_enabled: true,
     incomplete_extra_seconds: 5,
+    draft_auto_expire_enabled: true,
+    draft_auto_expire_hours: 24,
     ai_api_key_set: false,
     ai_api_key_masked: '',
   });
@@ -204,6 +208,8 @@ export function AutomationPage() {
           debounce_seconds: Number(settings.debounce_seconds) || 10,
           incomplete_detect_enabled: settings.incomplete_detect_enabled,
           incomplete_extra_seconds: Number(settings.incomplete_extra_seconds) || 5,
+          draft_auto_expire_enabled: settings.draft_auto_expire_enabled,
+          draft_auto_expire_hours: Number(settings.draft_auto_expire_hours) || 24,
           ai_api_key: apiKeyInput.trim() || undefined,
         }),
       });
@@ -434,6 +440,71 @@ export function AutomationPage() {
                 className="pop-focus mt-0.5 h-9 w-full rounded-[8px] border-2 border-ink bg-paper px-2.5 text-xs font-bold disabled:opacity-50"
               />
             </label>
+          </div>
+        </div>
+
+        {/* Penghapusan Draf Otomatis */}
+        <div className="rounded-[12px] border-2 border-ink bg-lemon-soft/45 p-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-black uppercase tracking-wide text-ink">Penghapusan Draf Otomatis</div>
+              <p className="text-[11px] font-semibold text-ink/70">
+                Draf belum DP yang diam melewati batas waktu otomatis dihapus senyap &amp; konteks AI di-soft-reset agar tidak bentrok. Draf menunggu ACC bayar &amp; pesanan resmi tetap aman, serta chat lama otomatis dibaca ulang jika disinggung klien.
+              </p>
+            </div>
+            <span className={cn('rounded-full border border-ink px-2.5 py-0.5 text-[10px] font-black', settings.draft_auto_expire_enabled ? 'bg-lemon text-ink' : 'bg-paper text-ink/70')}>
+              {settings.draft_auto_expire_enabled
+                ? `AKTIF · Hapus setelah ${settings.draft_auto_expire_hours} jam diam`
+                : 'Nonaktif'}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+            <div className="text-[11px] font-black uppercase">
+              Auto-Hapus Draf
+              <button
+                type="button"
+                aria-pressed={settings.draft_auto_expire_enabled}
+                onClick={() => setSettings({ ...settings, draft_auto_expire_enabled: !settings.draft_auto_expire_enabled })}
+                className={cn(
+                  'mt-0.5 flex h-9 w-full items-center justify-between rounded-[8px] border-2 border-ink px-3 text-xs font-black transition-colors',
+                  settings.draft_auto_expire_enabled ? 'bg-lemon text-ink shadow-pop-sm' : 'bg-paper text-ink/65'
+                )}
+              >
+                <span>{settings.draft_auto_expire_enabled ? 'AKTIF' : 'NONAKTIF'}</span>
+                <span className={cn('h-3.5 w-3.5 rounded-full border-2 border-ink', settings.draft_auto_expire_enabled ? 'bg-ink' : 'bg-paper')} />
+              </button>
+            </div>
+            <label className="text-[11px] font-black uppercase">
+              Batas Waktu Draf (jam)
+              <input
+                type="number"
+                min={1}
+                max={168}
+                disabled={!settings.draft_auto_expire_enabled}
+                value={settings.draft_auto_expire_hours}
+                onChange={(e) => setSettings({ ...settings, draft_auto_expire_hours: Number(e.target.value) })}
+                className="pop-focus mt-0.5 h-9 w-full rounded-[8px] border-2 border-ink bg-paper px-2.5 text-xs font-bold disabled:opacity-50"
+              />
+            </label>
+            <div className="text-[11px] font-black uppercase">
+              Preset Cepat
+              <div className="mt-0.5 flex flex-wrap gap-1.5">
+                {[6, 12, 24, 48].map((h) => (
+                  <button
+                    key={h}
+                    type="button"
+                    disabled={!settings.draft_auto_expire_enabled}
+                    onClick={() => setSettings({ ...settings, draft_auto_expire_hours: h })}
+                    className={cn(
+                      'flex-auto h-9 rounded-[8px] border-2 border-ink px-2 text-xs font-black transition-colors disabled:opacity-50',
+                      Number(settings.draft_auto_expire_hours) === h ? 'bg-mint text-ink shadow-pop-sm' : 'bg-paper hover:bg-mint-soft'
+                    )}
+                  >
+                    {h} jam
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">

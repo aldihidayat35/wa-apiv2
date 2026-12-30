@@ -24,6 +24,8 @@ type effectiveAIConfig struct {
 	DebounceSec             int
 	IncompleteDetectEnabled bool
 	IncompleteExtraSec      int
+	DraftAutoExpireEnabled  bool
+	DraftAutoExpireHours    int
 	SystemPrompt            string
 }
 
@@ -48,6 +50,8 @@ func (s *Server) loadEffectiveAIConfig(ctx context.Context) effectiveAIConfig {
 		DebounceSec:             s.cfg.AIDebounceSec,
 		IncompleteDetectEnabled: true,
 		IncompleteExtraSec:      5,
+		DraftAutoExpireEnabled:  true,
+		DraftAutoExpireHours:    24,
 		SystemPrompt:            ai.DefaultGreetingSystemPrompt,
 	}
 	if eff.Mode == "" {
@@ -67,6 +71,7 @@ func (s *Server) loadEffectiveAIConfig(ctx context.Context) effectiveAIConfig {
 		WHERE key IN (
 			'ai_global_enabled','ai_mode','ai_base_url','ai_api_key','ai_model','ai_reasoning_effort',
 			'ai_smart_debounce_enabled','ai_debounce_seconds','ai_incomplete_detect_enabled','ai_incomplete_extra_seconds',
+			'ai_draft_auto_expire_enabled','ai_draft_auto_expire_hours',
 			'ai_system_prompt'
 		)
 	`)
@@ -130,6 +135,16 @@ func (s *Server) loadEffectiveAIConfig(ctx context.Context) effectiveAIConfig {
 			var n int
 			if json.Unmarshal(raw, &n) == nil && n >= 1 && n <= 30 {
 				eff.IncompleteExtraSec = n
+			}
+		case "ai_draft_auto_expire_enabled":
+			var b bool
+			if json.Unmarshal(raw, &b) == nil {
+				eff.DraftAutoExpireEnabled = b
+			}
+		case "ai_draft_auto_expire_hours":
+			var n int
+			if json.Unmarshal(raw, &n) == nil && n >= 1 && n <= 168 {
+				eff.DraftAutoExpireHours = n
 			}
 		case "ai_system_prompt":
 			var v string
@@ -422,6 +437,8 @@ func (s *Server) handleGetAISettings(w http.ResponseWriter, r *http.Request) {
 		"debounce_seconds":          eff.DebounceSec,
 		"incomplete_detect_enabled": eff.IncompleteDetectEnabled,
 		"incomplete_extra_seconds":  eff.IncompleteExtraSec,
+		"draft_auto_expire_enabled": eff.DraftAutoExpireEnabled,
+		"draft_auto_expire_hours":   eff.DraftAutoExpireHours,
 		"ai_system_prompt":          eff.SystemPrompt,
 		"ai_api_key_set":            eff.APIKey != "",
 		"ai_api_key_masked":         maskSecretKey(eff.APIKey),
@@ -441,6 +458,8 @@ func (s *Server) handleUpdateAISettings(w http.ResponseWriter, r *http.Request) 
 		DebounceSeconds         *int    `json:"debounce_seconds"`
 		IncompleteDetectEnabled *bool   `json:"incomplete_detect_enabled"`
 		IncompleteExtraSeconds  *int    `json:"incomplete_extra_seconds"`
+		DraftAutoExpireEnabled  *bool   `json:"draft_auto_expire_enabled"`
+		DraftAutoExpireHours    *int    `json:"draft_auto_expire_hours"`
 		AISystemPrompt          *string `json:"ai_system_prompt"`
 	}
 	if err := readJSON(r, &req); err != nil {
@@ -511,6 +530,20 @@ func (s *Server) handleUpdateAISettings(w http.ResponseWriter, r *http.Request) 
 		upsert("ai_incomplete_extra_seconds", n)
 		changed["incomplete_extra_seconds"] = n
 	}
+	if req.DraftAutoExpireEnabled != nil {
+		upsert("ai_draft_auto_expire_enabled", *req.DraftAutoExpireEnabled)
+		changed["draft_auto_expire_enabled"] = *req.DraftAutoExpireEnabled
+	}
+	if req.DraftAutoExpireHours != nil {
+		n := *req.DraftAutoExpireHours
+		if n < 1 {
+			n = 1
+		} else if n > 168 {
+			n = 168
+		}
+		upsert("ai_draft_auto_expire_hours", n)
+		changed["draft_auto_expire_hours"] = n
+	}
 	if req.AISystemPrompt != nil && strings.TrimSpace(*req.AISystemPrompt) != "" {
 		v := strings.TrimSpace(*req.AISystemPrompt)
 		upsert("ai_system_prompt", v)
@@ -528,6 +561,8 @@ func (s *Server) handleUpdateAISettings(w http.ResponseWriter, r *http.Request) 
 		"debounce_seconds":          eff.DebounceSec,
 		"incomplete_detect_enabled": eff.IncompleteDetectEnabled,
 		"incomplete_extra_seconds":  eff.IncompleteExtraSec,
+		"draft_auto_expire_enabled": eff.DraftAutoExpireEnabled,
+		"draft_auto_expire_hours":   eff.DraftAutoExpireHours,
 		"ai_system_prompt":          eff.SystemPrompt,
 		"ai_api_key_set":            eff.APIKey != "",
 		"ai_api_key_masked":         maskSecretKey(eff.APIKey),

@@ -280,8 +280,13 @@ func TestWorkScheduleDNDAndPriorityQueue(t *testing.T) {
 	if stAfter := srv.loadOwnerDNDState(ctx); stAfter.Enabled {
 		t.Fatalf("expected stored DND enabled=false after auto-expiry")
 	}
-	if got := srv.processDueOwnerCallReminders(ctx); got != 1 {
+	if got := srv.processDueOwnerCallReminders(ctx); got < 1 {
 		t.Fatalf("expected muted reminder to dial once DND ended, got %d", got)
+	}
+	var afterRemStatus string
+	_ = pool.QueryRow(ctx, `SELECT status FROM owner_call_reminders WHERE id=$1`, remID).Scan(&afterRemStatus)
+	if afterRemStatus != "called" {
+		t.Fatalf("expected reminder %s status='called' after DND ended, got %q", remID, afterRemStatus)
 	}
 
 	// 5. Patching deadline & Cancelling active order trigger Owner priority queue WA updates

@@ -463,6 +463,7 @@ func (s *Server) StartOwnerCallWatchdog(ctx context.Context) {
 	go func() {
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
+		var lastDraftSweep time.Time
 		for {
 			select {
 			case <-ctx.Done():
@@ -471,6 +472,10 @@ func (s *Server) StartOwnerCallWatchdog(ctx context.Context) {
 				tctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 				_ = s.processOwnerDNDWatchdog(tctx)
 				_ = s.processDueOwnerCallReminders(tctx)
+				if time.Since(lastDraftSweep) >= time.Minute {
+					_ = s.expireStaleOrderDrafts(tctx, nil)
+					lastDraftSweep = time.Now()
+				}
 				cancel()
 			}
 		}

@@ -27,7 +27,7 @@ var (
 	stage2InjectionRe = regexp.MustCompile(`(?i)(ignore previous|abaikan instruksi|ubah status pembayaran|tandai lunas|(?:anggap|set|tandai|jadikan)\s+langsung\s+lunas|tanpa dp|bypass payment|langsung diproses tanpa bayar|anggap sudah lunas|approve hasil|kirim file sekarang|transfer saldo)`)
 	stage2ListPickRe  = regexp.MustCompile(`(?i)(?:nomor|no|pilihan|yang)?\s*#?(\d+)\b`)
 	stage2OrderCodeRe = regexp.MustCompile(`(?i)ORD-\d{4}-[A-Z0-9-]+`)
-	memoryRecallRe    = regexp.MustCompile(`(?i)\b(cek\s+chat|baca\s+ulang|lihat\s+chat|chat\s+(?:kemarin|sebelumnya|dulu|lama)|obrolan\s+(?:kemarin|sebelumnya|dulu|lama)|bahasan\s+(?:kemarin|sebelumnya|dulu)|pembahasan\s+(?:kemarin|sebelumnya|dulu)|inget\s+gak|ingat\s+gak|ingat\s+tidak|masih\s+ingat|file\s+(?:kemarin|sebelumnya|yang\s+tadi|yang\s+kemarin)|orderan\s+(?:sebelumnya|kemarin)|pesanan\s+(?:sebelumnya|kemarin)|riwayat\s+sebelumnya|telusuri\s+kembali|buka\s+lagi\s+chat|yang\s+kemarin|yg\s+kemarin|histori|seperti\s+kemarin|sama\s+kayak\s+kemarin|sama\s+seperti\s+sebelumnya)\b`)
+	memoryRecallRe    = regexp.MustCompile(`(?i)\b(cek\s+chat|baca\s+ulang|lihat\s+chat|chat\s+(?:kemarin|sebelumnya|dulu|lama)|obrolan\s+(?:kemarin|sebelumnya|dulu|lama)|bahasan\s+(?:kemarin|sebelumnya|dulu)|pembahasan\s+(?:kemarin|sebelumnya|dulu)|inget\s+gak|ingat\s+gak|ingat\s+tidak|masih\s+ingat|file\s+(?:kemarin|sebelumnya|yang\s+tadi|yang\s+kemarin)|orderan\s+(?:sebelumnya|kemarin)|pesanan\s+(?:sebelumnya|kemarin)|riwayat\s+sebelumnya|telusuri\s+kembali|buka\s+lagi\s+chat|yang\s+kemarin|yg\s+kemarin|histori|seperti\s+kemarin|sama\s+kayak\s+kemarin|sama\s+seperti\s+sebelumnya|lanjut\w*\s+(?:yang\s+|yg\s+)?(?:kemarin|sebelumnya|dulu)|jadi\s+(?:order|pesan|ambil|lanjut)\s+(?:yang\s+|yg\s+)?(?:kemarin|sebelumnya)|draf?t\s+(?:kemarin|sebelumnya|lama)|harga\s+(?:kemarin|sebelumnya)|tawaran\s+(?:kemarin|sebelumnya))\b`)
 )
 
 // isMemoryRecallRequested detects explicit cues asking AI to look back before a memory reset point.
@@ -117,7 +117,7 @@ func (s *Server) loadClientHistoryContextForMessage(ctx context.Context, brandID
 		  AND o.is_recorded = TRUE
 		  AND o.status <> 'cancelled'
 		  AND (o.agent_stage IS NULL OR o.agent_stage = 'DIPROSES' OR o.status IN ('active','closed'))
-		  AND ($3::timestamptz IS NULL OR COALESCE(o.recorded_at, o.created_at) >= $3)
+		  AND ($3::timestamptz IS NULL OR o.status = 'active' OR COALESCE(o.recorded_at, o.created_at) >= $3)
 		ORDER BY o.created_at DESC
 		LIMIT 20
 	`, brandID, custID, cutoff)
