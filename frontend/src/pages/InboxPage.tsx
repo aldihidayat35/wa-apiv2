@@ -87,6 +87,16 @@ interface MessageReaction {
   reacted_at?: string;
 }
 
+interface QuotedMessagePreview {
+  id: string;
+  sender_name: string;
+  is_from_me: boolean;
+  content?: string;
+  media_type?: string;
+  filename?: string;
+  found: boolean;
+}
+
 interface LiveMessage {
   id: string;
   chat_jid: string;
@@ -97,7 +107,33 @@ interface LiveMessage {
   is_from_me?: boolean;
   media_type?: string;
   filename?: string;
+  quoted_message?: QuotedMessagePreview | null;
   reactions?: MessageReaction[];
+}
+
+function formatQuotedPreviewText(q: QuotedMessagePreview): string {
+  if (!q.found) return q.content || 'Pesan sebelumnya (tidak ada di halaman ini)';
+  const caption = (q.content || '').trim();
+  const fname = (q.filename || '').trim();
+  switch ((q.media_type || '').toLowerCase()) {
+    case 'image':
+      return caption ? `📷 Foto: ${caption}` : '📷 Foto';
+    case 'document':
+    case 'file': {
+      const label = fname ? `📄 ${fname}` : '📄 Dokumen';
+      return caption ? `${label} — ${caption}` : label;
+    }
+    case 'video':
+      return caption ? `🎥 Video: ${caption}` : '🎥 Video';
+    case 'audio':
+    case 'voice':
+    case 'ptt':
+      return caption ? `🎵 Audio: ${caption}` : '🎵 Pesan suara';
+    case 'sticker':
+      return '🏷️ Stiker';
+    default:
+      return caption || '(pesan kosong)';
+  }
 }
 
 const QUICK_REACTIONS = ['⏳', '✅', '👍', '❤️', '😂', '🙏', '✈️'];
@@ -399,6 +435,9 @@ export function InboxPage() {
   const [composer, setComposer] = useState('');
   const [replyTo, setReplyTo] = useState<LiveMessage | null>(null);
   const [editTarget, setEditTarget] = useState<LiveMessage | null>(null);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+  const msgNodeRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [reactTargetId, setReactTargetId] = useState<string | null>(null);
   const [customEmojiOpenId, setCustomEmojiOpenId] = useState<string | null>(null);
   const [customEmojiInput, setCustomEmojiInput] = useState('');
@@ -408,6 +447,33 @@ export function InboxPage() {
   const floatingDateTimerRef = useRef<number | null>(null);
   const threadScrollRef = useRef<HTMLDivElement | null>(null);
   const autoScrollRef = useRef(true);
+
+  const jumpToMessage = useCallback(
+    (targetId: string) => {
+      if (!targetId) return;
+      const el = msgNodeRefs.current[targetId];
+      if (!el) {
+        toast.info('Pesan yang dibalas berada di riwayat lebih lama.');
+        return;
+      }
+      autoScrollRef.current = false;
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setHighlightedMsgId(targetId);
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+      highlightTimerRef.current = window.setTimeout(() => {
+        setHighlightedMsgId((cur) => (cur === targetId ? null : cur));
+      }, 1600);
+    },
+    [toast]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+    };
+  }, []);
   const [mediaOpen, setMediaOpen] = useState(false);
   const [mediaType, setMediaType] = useState<'image' | 'file' | 'video' | 'audio' | 'sticker'>('image');
   const [mediaCaption, setMediaCaption] = useState('');
@@ -2258,11 +2324,50 @@ export function InboxPage() {
                           </span>
                         </div>
                       )}
-                      <div data-msg-date={dateLabel} className={cn('group flex flex-col', m.is_from_me ? 'items-end' : 'items-start')}>
+                      <div
+                        ref={(el) => {
+                          msgNodeRefs.current[m.id] = el;
+                        }}
+                        data-msg-date={dateLabel}
+                        className={cn(
+                          'group flex flex-col rounded-[14px] transition-colors',
+                          m.is_from_me ? 'items-end' : 'items-start'
+                        )}
+                      >
                       {isStickerOnly ? (
-                        <div className="relative flex flex-col items-end">
+                        <div
+                          className={cn(
+                            'relative flex flex-col items-end rounded-[14px] p-1 transition-all',
+                            highlightedMsgId === m.id && 'bg-lemon-soft ring-2 ring-ink'
+                          )}
+                        >
                           {!m.is_from_me && m.sender_display_name && (
                             <div className="mb-0.5 self-start text-[10px] font-black text-ink/70">{m.sender_display_name}</div>
+                          )}
+                          {m.quoted_message && (
+                            <button
+                              type="button"
+                              onClick={() => jumpToMessage(m.quoted_message!.id)}
+                              className="mb-1 flex w-full max-w-[240px] items-center gap-2 rounded-[9px] border border-ink/40 border-l-4 border-l-ink bg-paper px-2 py-1.5 text-left transition-colors hover:bg-lemon-soft"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1 text-[10px] font-black text-ink">
+                                  <Reply className="h-2.5 w-2.5 shrink-0" strokeWidth={2.6} />
+                                  <span className="truncate">{m.quoted_message.sender_name || 'Pesan'}</span>
+                                </div>
+                                <div className="line-clamp-2 text-[11px] font-semibold leading-snug text-ink/75">
+                                  {formatQuotedPreviewText(m.quoted_message)}
+                                </div>
+                              </div>
+                              {m.quoted_message.found && m.quoted_message.media_type === 'image' && (
+                                <img
+                                  src={inlineMediaUrl(m.quoted_message.id, 'image')}
+                                  alt=""
+                                  loading="lazy"
+                                  className="h-[34px] w-[34px] shrink-0 rounded-[6px] border border-ink/50 object-cover"
+                                />
+                              )}
+                            </button>
                           )}
                           <img
                             src={inlineMediaUrl(m.id, 'sticker')}
@@ -2281,13 +2386,43 @@ export function InboxPage() {
                       ) : (
                         <div
                           className={cn(
-                            'rounded-[14px] border-2 border-ink px-3 py-2 shadow-pop-sm',
+                            'rounded-[14px] border-2 border-ink px-3 py-2 shadow-pop-sm transition-all',
                             isInlineImage ? 'w-[272px] max-w-[84%]' : 'max-w-[84%]',
-                            m.is_from_me ? 'bg-mint-soft' : 'bg-paper-muted'
+                            m.is_from_me ? 'bg-mint-soft' : 'bg-paper-muted',
+                            highlightedMsgId === m.id && '!bg-lemon-soft ring-2 ring-ink'
                           )}
                         >
                           {!m.is_from_me && m.sender_display_name && (
                             <div className="mb-1 text-[10px] font-black text-ink/70">{m.sender_display_name}</div>
+                          )}
+
+                          {m.quoted_message && (
+                            <button
+                              type="button"
+                              onClick={() => jumpToMessage(m.quoted_message!.id)}
+                              className={cn(
+                                'mb-1.5 flex w-full items-center gap-2 rounded-[9px] border border-ink/35 border-l-4 border-l-ink px-2 py-1.5 text-left transition-colors hover:bg-lemon-soft',
+                                m.is_from_me ? 'bg-paper/85' : 'bg-paper'
+                              )}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1 text-[10px] font-black text-ink">
+                                  <Reply className="h-2.5 w-2.5 shrink-0" strokeWidth={2.6} />
+                                  <span className="truncate">{m.quoted_message.sender_name || 'Pesan'}</span>
+                                </div>
+                                <div className="line-clamp-2 text-[11px] font-semibold leading-snug text-ink/75">
+                                  {formatQuotedPreviewText(m.quoted_message)}
+                                </div>
+                              </div>
+                              {m.quoted_message.found && m.quoted_message.media_type === 'image' && (
+                                <img
+                                  src={inlineMediaUrl(m.quoted_message.id, 'image')}
+                                  alt=""
+                                  loading="lazy"
+                                  className="h-[34px] w-[34px] shrink-0 rounded-[6px] border border-ink/50 object-cover"
+                                />
+                              )}
+                            </button>
                           )}
 
                           {m.media_type && m.media_type !== 'call' && (
@@ -2553,9 +2688,21 @@ export function InboxPage() {
           {/* Composer */}
           <div className="shrink-0 border-t-2 border-ink bg-paper-muted p-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom))] lg:p-3 lg:pb-3">
             {(replyTo || editTarget) && (
-              <div className="mb-2 flex items-center justify-between rounded-[8px] border border-ink bg-lemon-soft px-2.5 py-1 text-[11px] font-bold">
-                <span className="truncate">{editTarget ? 'Mengedit pesan: ' : 'Membalas: '}{editTarget?.content || replyTo?.content}</span>
-                <button type="button" onClick={() => { setReplyTo(null); setEditTarget(null); }}><X className="h-3.5 w-3.5" /></button>
+              <div className="mb-2 flex items-center justify-between gap-2 rounded-[8px] border border-ink bg-lemon-soft px-2.5 py-1 text-[11px] font-bold">
+                <span className="truncate">
+                  {editTarget
+                    ? `Mengedit pesan: ${editTarget.content || '(kosong)'}`
+                    : `Membalas: ${formatQuotedPreviewText({
+                        id: replyTo!.id,
+                        sender_name: replyTo!.is_from_me ? 'Anda' : replyTo!.sender_display_name || 'Klien',
+                        is_from_me: Boolean(replyTo!.is_from_me),
+                        content: replyTo!.content,
+                        media_type: replyTo!.media_type,
+                        filename: replyTo!.filename,
+                        found: true,
+                      })}`}
+                </span>
+                <button type="button" onClick={() => { setReplyTo(null); setEditTarget(null); }}><X className="h-3.5 w-3.5 shrink-0" /></button>
               </div>
             )}
 

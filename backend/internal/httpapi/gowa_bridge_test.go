@@ -214,3 +214,74 @@ func TestGowaLiveBridgeMocked(t *testing.T) {
 		t.Fatalf("AI draft on group chat MUST return 409, got %d", grpAI.StatusCode)
 	}
 }
+
+func TestAttachQuotedMessagesFromGowaContextMetadata(t *testing.T) {
+	var srv *Server
+	msgs := []map[string]any{
+		{
+			"id":                  "M1",
+			"sender_display_name": "Mutiara",
+			"is_from_me":          false,
+			"content":             "Ini tanpa dapus dan kutipan ya ka",
+			"media_type":          "",
+		},
+		{
+			"id":                  "M2",
+			"sender_display_name": "Mutiara",
+			"is_from_me":          false,
+			"content":             "On dapus",
+			"media_type":          "document",
+			"filename":            "SKRIPSI.pdf",
+		},
+		{
+			"id":                  "M3",
+			"sender_display_name": "Jokiin35",
+			"is_from_me":          true,
+			"content":             "berarti 2 lagi ya kak?",
+			"media_type":          "",
+		},
+		{
+			"id":               "R1",
+			"is_from_me":       true,
+			"content":          "siap kak",
+			"context_metadata": `{"replied_to_id":"M1","replied_to_sender":"201701009158342@lid"}`,
+		},
+		{
+			"id":               "R2",
+			"is_from_me":       true,
+			"content":          "Kami cek dulu file nya ya Kak",
+			"context_metadata": `{"replied_to_id":"M2","replied_to_sender":"6283190767928@s.whatsapp.net"}`,
+		},
+		{
+			"id":               "R3",
+			"is_from_me":       false,
+			"content":          "Iya",
+			"context_metadata": `{"replied_to_id":"M3","replied_to_sender":"229055219634198@lid"}`,
+		},
+		{
+			"id":               "R4",
+			"is_from_me":       false,
+			"content":          "lama",
+			"context_metadata": `{"replied_to_id":"OLD999","replied_to_sender":"201701009158342@lid"}`,
+		},
+	}
+
+	srv.attachQuotedMessages(context.Background(), "dev-test", msgs, "Mutiara")
+
+	q1, ok := msgs[3]["quoted_message"].(map[string]any)
+	if !ok || q1["found"] != true || q1["id"] != "M1" || q1["sender_name"] != "Mutiara" || q1["content"] != "Ini tanpa dapus dan kutipan ya ka" {
+		t.Fatalf("unexpected q1: %+v", msgs[3]["quoted_message"])
+	}
+	q2, ok := msgs[4]["quoted_message"].(map[string]any)
+	if !ok || q2["found"] != true || q2["media_type"] != "document" || q2["filename"] != "SKRIPSI.pdf" {
+		t.Fatalf("unexpected q2: %+v", msgs[4]["quoted_message"])
+	}
+	q3, ok := msgs[5]["quoted_message"].(map[string]any)
+	if !ok || q3["found"] != true || q3["is_from_me"] != true || q3["sender_name"] != "Anda" {
+		t.Fatalf("unexpected q3: %+v", msgs[5]["quoted_message"])
+	}
+	q4, ok := msgs[6]["quoted_message"].(map[string]any)
+	if !ok || q4["found"] != false || q4["id"] != "OLD999" {
+		t.Fatalf("unexpected q4: %+v", msgs[6]["quoted_message"])
+	}
+}

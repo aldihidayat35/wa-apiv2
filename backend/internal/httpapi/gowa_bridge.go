@@ -698,6 +698,15 @@ func (s *Server) handleGowaGetChatMessages(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
+	// Resolve quoted/replied messages from GOWA context_metadata + PostgreSQL fallback
+	contactName := ""
+	if parsed.Results.ChatInfo != nil {
+		if nm, ok := parsed.Results.ChatInfo["name"].(string); ok {
+			contactName = strings.TrimSpace(nm)
+		}
+	}
+	s.attachQuotedMessages(r.Context(), deviceID, msgs, contactName)
+
 	// Attach persistent reactions from PostgreSQL
 	if len(msgIDs) > 0 {
 		rxMap := make(map[string][]chatReactionRow, len(msgIDs))
@@ -1406,6 +1415,231 @@ func (s *Server) handleGowaUserProfileUpdate(endpoint string) http.HandlerFunc {
 			return
 		}
 		proxyWrite(w, code, raw)
+	}
+}
+
+// --- Quoted / Replied Message Resolution (GOWA context_metadata + DB fallback) ---
+
+func parseGowaQuotedRef(m map[string]any) (repliedID, repliedSender string) {
+	firstNonEmpty := func(src map[string]any, keys ...string) string {
+		for _, k := range keys {
+			if v, ok := src[k].(string); ok {
+				if s := strings.TrimSpace(v); s != "" {
+					return s
+				}
+			}
+		}
+		return ""
+	}
+	if cm := m["context_metadata"]; cm != nil {
+		var meta map[string]any
+		switch v := cm.(type) {
+		case string:
+			raw := strings.TrimSpace(v)
+			if raw != "" {
+				_ = json.Unmarshal([]byte(raw), &meta)
+			}
+		case map[string]any:
+			meta = v
+		}
+		if len(meta) > 0 {
+			repliedID = firstNonEmpty(meta, "replied_to_id", "quoted_message_id", "stanza_id")
+			repliedSender = firstNonEmpty(meta, "replied_to_sender", "quoted_sender", "participant")
+		}
+	}
+	if repliedID == "" {
+		repliedID = firstNonEmpty(m, "replied_to_id", "quoted_message_id")
+	}
+	if repliedSender == "" {
+		repliedSender = firstNonEmpty(m, "replied_to_sender", "quoted_sender")
+	}
+	return repliedID, repliedSender
+}
+
+func (s *Server) attachQuotedMessages(ctx context.Context, deviceID string, msgs []map[string]any, fallbackContactName string) {
+	if len(msgs) == 0 {
+		return
+	}
+	type quoteRef struct {
+		targetID string
+		sender   string
+	}
+	byID := make(map[string]map[string]any, len(msgs))
+	refs := make([]quoteRef, len(msgs))
+	needSelfDB := make([]string, 0)
+
+	for i, m := range msgs {
+		idStr, _ := m["id"].(string)
+		idStr = strings.TrimSpace(idStr)
+		if idStr != "" {
+			byID[idStr] = m
+		}
+		rid, rsender := parseGowaQuotedRef(m)
+		refs[i] = quoteRef{targetID: rid, sender: rsender}
+		if rid == "" && idStr != "" {
+			needSelfDB = append(needSelfDB, idStr)
+		}
+	}
+
+	// Fallback 1: if GOWA omitted context_metadata on any message, check PostgreSQL messages.quoted_message_id.
+	if s != nil && s.pool != nil && len(needSelfDB) > 0 {
+		qrows, qerr := s.pool.Query(ctx, `
+			SELECT m.gateway_message_id, q.gateway_message_id
+			FROM messages m
+			JOIN messages q ON q.id = m.quoted_message_id
+			WHERE m.gateway_account = $1 AND m.gateway_message_id = ANY($2::text[])
+			  AND COALESCE(q.gateway_message_id, '') <> ''
+		`, deviceID, needSelfDB)
+		if qerr == nil {
+			dbSelfMap := make(map[string]string, len(needSelfDB))
+			for qrows.Next() {
+				var selfID, qGwID string
+				if qrows.Scan(&selfID, &qGwID) == nil {
+					dbSelfMap[selfID] = qGwID
+				}
+			}
+			qrows.Close()
+			for i, m := range msgs {
+				if refs[i].targetID != "" {
+					continue
+				}
+				if idStr, _ := m["id"].(string); idStr != "" {
+					if qid, ok := dbSelfMap[strings.TrimSpace(idStr)]; ok {
+						refs[i].targetID = qid
+					}
+				}
+			}
+		}
+	}
+
+	// Collect quoted message IDs not present in the current 50-message GOWA page.
+	missingSet := make(map[string]struct{})
+	for _, rf := range refs {
+		if rf.targetID != "" {
+			if _, ok := byID[rf.targetID]; !ok {
+				missingSet[rf.targetID] = struct{}{}
+			}
+		}
+	}
+
+	type dbQuotedTarget struct {
+		ID         string
+		SenderName string
+		IsFromMe   bool
+		Content    string
+		MediaType  string
+		Filename   string
+	}
+	dbTargets := make(map[string]dbQuotedTarget, len(missingSet))
+	if s != nil && s.pool != nil && len(missingSet) > 0 {
+		missingIDs := make([]string, 0, len(missingSet))
+		for id := range missingSet {
+			missingIDs = append(missingIDs, id)
+		}
+		trows, terr := s.pool.Query(ctx, `
+			SELECT m.gateway_message_id, m.direction, COALESCE(m.content_type, 'text'), COALESCE(m.body, ''),
+			       COALESCE(c.name, ''), COALESCE(ca.filename, '')
+			FROM messages m
+			JOIN conversations cv ON cv.id = m.conversation_id
+			JOIN customers c ON c.id = cv.customer_id
+			LEFT JOIN chat_attachments ca ON ca.device_id = m.gateway_account AND ca.gateway_message_id = m.gateway_message_id
+			WHERE m.gateway_account = $1 AND m.gateway_message_id = ANY($2::text[])
+		`, deviceID, missingIDs)
+		if terr == nil {
+			for trows.Next() {
+				var gwID, dir, ctype, body, cname, fname string
+				if trows.Scan(&gwID, &dir, &ctype, &body, &cname, &fname) == nil {
+					isMe := strings.EqualFold(dir, "outbound")
+					sender := "Anda"
+					if !isMe {
+						sender = strings.TrimSpace(cname)
+						if sender == "" {
+							sender = strings.TrimSpace(fallbackContactName)
+						}
+						if sender == "" {
+							sender = "Klien"
+						}
+					}
+					mt := strings.ToLower(strings.TrimSpace(ctype))
+					if mt == "text" {
+						mt = ""
+					}
+					dbTargets[gwID] = dbQuotedTarget{
+						ID:         gwID,
+						SenderName: sender,
+						IsFromMe:   isMe,
+						Content:    body,
+						MediaType:  mt,
+						Filename:   fname,
+					}
+				}
+			}
+			trows.Close()
+		}
+	}
+
+	cleanSenderPhone := func(jid string) string {
+		j := strings.TrimSpace(jid)
+		if j == "" || strings.HasSuffix(strings.ToLower(j), "@lid") {
+			return ""
+		}
+		return strings.Split(strings.Split(j, "@")[0], ":")[0]
+	}
+
+	for i, m := range msgs {
+		rf := refs[i]
+		if rf.targetID == "" {
+			continue
+		}
+		if target, ok := byID[rf.targetID]; ok {
+			isMe, _ := target["is_from_me"].(bool)
+			sender := "Anda"
+			if !isMe {
+				if dn, _ := target["sender_display_name"].(string); strings.TrimSpace(dn) != "" {
+					sender = strings.TrimSpace(dn)
+				} else if strings.TrimSpace(fallbackContactName) != "" {
+					sender = strings.TrimSpace(fallbackContactName)
+				} else if ph := cleanSenderPhone(rf.sender); ph != "" {
+					sender = ph
+				} else {
+					sender = "Klien"
+				}
+			}
+			content, _ := target["content"].(string)
+			mediaType, _ := target["media_type"].(string)
+			filename, _ := target["filename"].(string)
+			m["quoted_message"] = map[string]any{
+				"id":          rf.targetID,
+				"sender_name": sender,
+				"is_from_me":  isMe,
+				"content":     content,
+				"media_type":  strings.ToLower(strings.TrimSpace(mediaType)),
+				"filename":    strings.TrimSpace(filename),
+				"found":       true,
+			}
+			continue
+		}
+		if dt, ok := dbTargets[rf.targetID]; ok {
+			m["quoted_message"] = map[string]any{
+				"id":          dt.ID,
+				"sender_name": dt.SenderName,
+				"is_from_me":  dt.IsFromMe,
+				"content":     dt.Content,
+				"media_type":  dt.MediaType,
+				"filename":    dt.Filename,
+				"found":       true,
+			}
+			continue
+		}
+		m["quoted_message"] = map[string]any{
+			"id":          rf.targetID,
+			"sender_name": "Pesan sebelumnya",
+			"is_from_me":  false,
+			"content":     "Pesan sebelumnya (tidak ada di halaman ini)",
+			"media_type":  "",
+			"filename":    "",
+			"found":       false,
+		}
 	}
 }
 
