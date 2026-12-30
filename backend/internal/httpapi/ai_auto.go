@@ -660,7 +660,11 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 				WHERE o.brand_id = $1 AND o.conversation_id = $2
 				  AND o.status IN ('draft','awaiting_initial_payment')
 				  AND COALESCE(o.payment_status,'unpaid') = 'unpaid'
-				  AND (UPPER(COALESCE(sv.code,'')) LIKE 'CEK-%' OR LOWER(COALESCE(sv.name, o.title, '')) LIKE '%turnitin%' OR LOWER(COALESCE(sv.name, o.title, '')) LIKE '%ithenticate%')
+				  AND (UPPER(COALESCE(sv.code,'')) LIKE 'CEK-%'
+				       OR LOWER(COALESCE(sv.name, o.title, '')) LIKE '%turnitin%'
+				       OR LOWER(COALESCE(sv.name, o.title, '')) LIKE '%ithenticate%'
+				       OR LOWER(COALESCE(sv.name, o.title, '')) LIKE '%cek ai%'
+				       OR LOWER(COALESCE(sv.name, o.title, '')) LIKE '%gptzero%')
 			)
 		`, convBrandID, convID).Scan(&hasOpenCheckDraft)
 		if hasOpenCheckDraft {
@@ -1431,7 +1435,7 @@ func (s *Server) emitQRISIfPaymentDirective(ctx context.Context, brandID, convID
 		// Try to attribute reorder to the client's most recent closed order's active service when price matches or cleanly divides explicitAmt.
 		orderTitle := deriveCustomOrderTitle(reply)
 		var matchedSvcPtr *uuid.UUID
-		upfrontReorder := strings.Contains(lowReply, "lunas") || strings.Contains(lowReply, "turnitin") || strings.Contains(lowReply, "cek ")
+		upfrontReorder := strings.Contains(lowReply, "lunas") || strings.Contains(lowReply, "turnitin") || strings.Contains(lowReply, "gptzero") || strings.Contains(lowReply, "cek ")
 		if cSvcID, cSvcCode, cSvcName, cPrice, _, okClosed := s.loadRecentClosedCheckService(ctx, brandID, custID); okClosed && cPrice > 0 {
 			if explicitAmt == cPrice {
 				sid := cSvcID
