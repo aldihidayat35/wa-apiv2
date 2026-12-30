@@ -128,6 +128,29 @@ function dayDiffFromKeys(fromKey: string, toKey: string): number {
   return Math.round((toUTC - fromUTC) / 86_400_000);
 }
 
+const LAST_INBOX_DEVICE_KEY = 'ping_inbox_last_device_id';
+
+function readLastInboxDeviceId(): string {
+  try {
+    return (localStorage.getItem(LAST_INBOX_DEVICE_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function saveLastInboxDeviceId(id: string): void {
+  const clean = (id || '').trim();
+  if (!clean) return;
+  try {
+    localStorage.setItem(LAST_INBOX_DEVICE_KEY, clean);
+  } catch {}
+}
+
+function formatChatListPhone(jid: string, isGroup: boolean): string {
+  if (isGroup || !jid) return '';
+  return jid.split('@')[0].split(':')[0].trim();
+}
+
 function formatChatDateDivider(iso?: string | null, tz = 'Asia/Jakarta'): string {
   const msgKey = getDateKeyInTZ(iso, tz);
   if (!msgKey) return '';
@@ -322,7 +345,13 @@ export function InboxPage() {
 
   // --- LIVE GOWA STATE ---
   const [devices, setDevices] = useState<GowaDevice[]>([]);
-  const [deviceId, setDeviceId] = useState(gateway?.device_id || 'ad');
+  const [deviceId, setDeviceId] = useState<string>(() => {
+    const urlDevice = (params.get('device') || params.get('device_id') || '').trim();
+    if (urlDevice) return urlDevice;
+    const saved = readLastInboxDeviceId();
+    if (saved) return saved;
+    return gateway?.device_id || 'ad';
+  });
   const [sessionDropdownOpen, setSessionDropdownOpen] = useState(false);
   const [togglingSessionAutoAI, setTogglingSessionAutoAI] = useState(false);
   const sessionDropdownRef = useRef<HTMLDivElement | null>(null);
@@ -682,16 +711,27 @@ export function InboxPage() {
       }
     }).catch(() => {});
     apiFetch<{ items: GowaDevice[] }>(`/api/v1/gowa/devices${bq}`).then((r) => {
-      setDevices(r.items || []);
-      if (r.items?.length && !r.items.some((d) => d.id === deviceId)) {
-        const logged = r.items.find((d) => d.state === 'logged_in') || r.items[0];
-        setDeviceId(logged.id);
-      }
+      const items = r.items || [];
+      setDevices(items);
+      if (!items.length) return;
+      const saved = readLastInboxDeviceId();
+      setDeviceId((prev) => {
+        if (items.some((d) => d.id === prev)) return prev;
+        if (saved && items.some((d) => d.id === saved)) return saved;
+        const logged = items.find((d) => d.state === 'logged_in') || items[0];
+        return logged.id;
+      });
     }).catch(() => {});
     apiFetch<{ configured: boolean; enabled: boolean; merchant_name?: string; nmid?: string; default_caption?: string }>(`/api/v1/settings/qris${bq}`)
       .then((cfg) => setQrisCfg(cfg))
       .catch(() => setQrisCfg(null));
   }, [activeBrandId]);
+
+  useEffect(() => {
+    if (deviceId && devices.some((d) => d.id === deviceId)) {
+      saveLastInboxDeviceId(deviceId);
+    }
+  }, [deviceId, devices]);
 
   useEffect(() => {
     const num = Math.max(0, Number(qrisAmt) || 0);
@@ -1556,6 +1596,7 @@ export function InboxPage() {
                         aria-selected={selected}
                         onClick={() => {
                           setDeviceId(d.id);
+                          saveLastInboxDeviceId(d.id);
                           setActiveJID('');
                           setActiveArchived(false);
                           setSessionDropdownOpen(false);
@@ -1726,57 +1767,77 @@ export function InboxPage() {
           <div className="no-scrollbar flex-1 divide-y divide-warm-line overflow-y-auto p-2">
             {sourceMode === 'live' ? (
               <>
-                {liveChats.map((c) => (
-                  <button
-                    key={c.jid}
-                    type="button"
-                    onClick={() => {
-                      setActiveJID(c.jid);
-                      setActiveChatName(c.name);
-                      setActiveArchived(Boolean(c.archived));
-                      setReplyTo(null);
-                      setEditTarget(null);
-                      if (isMobile) openMobileLayer(1);
-                    }}
-                    className={cn(
-                      'flex w-full items-center gap-2.5 rounded-[12px] p-2.5 text-left transition-colors',
-                      activeJID === c.jid ? 'border-2 border-ink bg-mint-soft' : 'border-2 border-transparent hover:bg-paper-muted'
-                    )}
-                  >
-                    <CartoonAvatar seed={c.name} name={c.name} size={38} />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="truncate text-sm font-black">{c.name}</span>
-                        <span className="shrink-0 text-[10px] font-bold text-ink/60">{formatTimeID(c.last_message_time, timezone)}</span>
+                {liveChats.map((c) => {
+                  const phoneStr = formatChatListPhone(c.jid, c.is_group);
+                  const modeBadgeClass = c.is_group
+                    ? 'bg-lilac-soft text-ink'
+                    : c.ai_mode === 'auto'
+                      ? 'bg-mint text-ink'
+                      : c.ai_mode === 'copilot'
+                        ? 'bg-lemon text-ink'
+                        : 'bg-paper text-ink';
+                  return (
+                    <button
+                      key={c.jid}
+                      type="button"
+                      onClick={() => {
+                        setActiveJID(c.jid);
+                        setActiveChatName(c.name);
+                        setActiveArchived(Boolean(c.archived));
+                        setReplyTo(null);
+                        setEditTarget(null);
+                        if (isMobile) openMobileLayer(1);
+                      }}
+                      className={cn(
+                        'flex w-full items-center gap-2.5 rounded-[12px] p-2.5 text-left transition-colors',
+                        activeJID === c.jid ? 'border-2 border-ink bg-mint-soft' : 'border-2 border-transparent hover:bg-paper-muted'
+                      )}
+                    >
+                      <div className="relative shrink-0 pb-1.5">
+                        <CartoonAvatar seed={c.name} name={c.name} size={40} />
+                        <span
+                          className={cn(
+                            'absolute bottom-0 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full border-[1.5px] border-ink px-1.5 py-[1px] text-[8px] font-black uppercase leading-none shadow-[0_1px_0_#141414]',
+                            modeBadgeClass
+                          )}
+                        >
+                          {c.is_group ? 'GRUP' : c.ai_mode}
+                        </span>
                       </div>
-                      <div
-                        className={cn(
-                          'truncate text-[11px] font-semibold',
-                          c.last_preview_is_reaction ? 'italic text-ink/85' : 'text-ink/70'
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="truncate text-sm font-black">{c.name}</span>
+                          <span className="shrink-0 text-[10px] font-bold text-ink/60">{formatTimeID(c.last_message_time, timezone)}</span>
+                        </div>
+                        {!c.is_group && phoneStr && phoneStr !== c.name.trim() && (
+                          <div className="truncate text-[10px] font-bold leading-tight text-ink/55">{phoneStr}</div>
                         )}
-                        title={c.last_message_preview || c.jid.split('@')[0]}
-                      >
-                        {c.last_message_preview || c.jid.split('@')[0]}
+                        <div
+                          className={cn(
+                            'truncate text-[11px] font-semibold',
+                            c.last_preview_is_reaction ? 'italic text-ink/85' : 'text-ink/70'
+                          )}
+                          title={c.last_message_preview || c.jid.split('@')[0]}
+                        >
+                          {c.last_message_preview || c.jid.split('@')[0]}
+                        </div>
+                        {(c.archived || c.active_orders_count > 0 || c.has_approved_revision) && (
+                          <div className="mt-1 flex flex-wrap items-center gap-1">
+                            {c.archived && (
+                              <span className="rounded border border-ink bg-lemon-soft px-1 text-[9px] font-black">ARSIP</span>
+                            )}
+                            {c.active_orders_count > 0 && (
+                              <span className="rounded border border-ink bg-lemon px-1 text-[9px] font-black">{c.active_orders_count} order</span>
+                            )}
+                            {c.has_approved_revision && (
+                              <span className="rounded border border-ink bg-purple-600 px-1.5 text-[9px] font-black text-white">Revisi</span>
+                            )}
+                          </div>
+                        )}
                       </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-1">
-                        {c.is_group ? (
-                          <span className="rounded border border-ink/50 bg-lilac-soft px-1 text-[9px] font-black">GRUP</span>
-                        ) : (
-                          <span className="rounded border border-ink/40 bg-paper px-1 text-[9px] font-black uppercase">{c.ai_mode}</span>
-                        )}
-                        {c.archived && (
-                          <span className="rounded border border-ink bg-lemon-soft px-1 text-[9px] font-black">ARSIP</span>
-                        )}
-                        {c.active_orders_count > 0 && (
-                          <span className="rounded border border-ink bg-lemon px-1 text-[9px] font-black">{c.active_orders_count} order</span>
-                        )}
-                        {c.has_approved_revision && (
-                          <span className="rounded border border-ink bg-purple-600 px-1.5 text-[9px] font-black text-white">Revisi</span>
-                        )}
-                      </div>
-                    </div>
-                  </button>
-                ))}
+                    </button>
+                  );
+                })}
                 {hasMore && (
                   <button
                     type="button"
@@ -1789,31 +1850,52 @@ export function InboxPage() {
                 )}
               </>
             ) : (
-              simConvs.map((c) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  onClick={() => {
-                    setSimConvId(c.id);
-                    if (isMobile) openMobileLayer(1);
-                  }}
-                  className={cn(
-                    'flex w-full items-center gap-2.5 rounded-[12px] p-2.5 text-left',
-                    simConvId === c.id ? 'border-2 border-ink bg-mint-soft' : 'border-2 border-transparent hover:bg-paper-muted'
-                  )}
-                >
-                  <CartoonAvatar seed={c.avatar_seed} name={c.customer_name} size={38} />
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-sm font-black">{c.customer_name}</div>
-                    <div className="truncate text-xs text-ink/70">{c.last_message_preview}</div>
-                    {c.has_approved_revision && (
-                      <div className="mt-1">
-                        <span className="rounded border border-ink bg-purple-600 px-1.5 text-[9px] font-black text-white">Revisi</span>
-                      </div>
+              simConvs.map((c) => {
+                const modeBadgeClass =
+                  c.ai_mode === 'auto'
+                    ? 'bg-mint text-ink'
+                    : c.ai_mode === 'copilot'
+                      ? 'bg-lemon text-ink'
+                      : 'bg-paper text-ink';
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => {
+                      setSimConvId(c.id);
+                      if (isMobile) openMobileLayer(1);
+                    }}
+                    className={cn(
+                      'flex w-full items-center gap-2.5 rounded-[12px] p-2.5 text-left',
+                      simConvId === c.id ? 'border-2 border-ink bg-mint-soft' : 'border-2 border-transparent hover:bg-paper-muted'
                     )}
-                  </div>
-                </button>
-              ))
+                  >
+                    <div className="relative shrink-0 pb-1.5">
+                      <CartoonAvatar seed={c.avatar_seed} name={c.customer_name} size={40} />
+                      <span
+                        className={cn(
+                          'absolute bottom-0 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full border-[1.5px] border-ink px-1.5 py-[1px] text-[8px] font-black uppercase leading-none shadow-[0_1px_0_#141414]',
+                          modeBadgeClass
+                        )}
+                      >
+                        {c.ai_mode}
+                      </span>
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-sm font-black">{c.customer_name}</div>
+                      {c.customer_phone && c.customer_phone.trim() !== c.customer_name.trim() && (
+                        <div className="truncate text-[10px] font-bold leading-tight text-ink/55">{c.customer_phone}</div>
+                      )}
+                      <div className="truncate text-xs text-ink/70">{c.last_message_preview}</div>
+                      {c.has_approved_revision && (
+                        <div className="mt-1">
+                          <span className="rounded border border-ink bg-purple-600 px-1.5 text-[9px] font-black text-white">Revisi</span>
+                        </div>
+                      )}
+                    </div>
+                  </button>
+                );
+              })
             )}
           </div>
         </section>
