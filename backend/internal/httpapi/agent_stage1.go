@@ -3555,6 +3555,14 @@ func (s *Server) runStage1Turn(
 		}, fallback)
 		_ = saveState(StageSapaanAwal, "offer_form", "", summaryText, summaryVer, nil, false)
 		if autoSend {
+			if qid, qsent := s.emitQRISIfPaymentDirective(ctx, brandID, convID, custID, deviceID, waJID, reply); qsent {
+				markEvent(orderID, "stage1_info_qris_sent")
+				res.Stage = StageMenungguBayarDP
+				res.QRISSent = true
+				res.QRISMsgID = qid
+				res.ReplyText = reply
+				return res, nil
+			}
 			_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
 		}
 		markEvent(orderID, "stage1_info_reply")
@@ -4443,6 +4451,14 @@ galiKebutuhan:
 			"instruction":       "Ajukan SATU pertanyaan relevan sesuai open_question untuk menggali kebutuhan/mengklarifikasi konflik. Jangan tawarkan DP.",
 		}, nextQ.Question)
 		if autoSend {
+			if qid, qsent := s.emitQRISIfPaymentDirective(ctx, brandID, convID, custID, deviceID, waJID, reply); qsent {
+				markEvent(orderID, "stage1_gali_qris_sent")
+				res.Stage = StageMenungguBayarDP
+				res.QRISSent = true
+				res.QRISMsgID = qid
+				res.ReplyText = reply
+				return res, nil
+			}
 			_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
 		}
 		markEvent(orderID, "stage1_ask_"+nextQ.Key)
@@ -4474,6 +4490,14 @@ galiKebutuhan:
 		"instruction":       "Rangkum kebutuhan sesuai summary_text (hanya fakta yang ada) dan tanyakan apakah masih ada tambahan. Jangan tawarkan DP dulu.",
 	}, fallback)
 	if autoSend {
+		if qid, qsent := s.emitQRISIfPaymentDirective(ctx, brandID, convID, custID, deviceID, waJID, reply); qsent {
+			markEvent(orderID, "stage1_summary_qris_sent")
+			res.Stage = StageMenungguBayarDP
+			res.QRISSent = true
+			res.QRISMsgID = qid
+			res.ReplyText = reply
+			return res, nil
+		}
 		_, _ = s.sendOutboundStageText(ctx, brandID, convID, deviceID, waJID, reply, "ai")
 	}
 	markEvent(orderID, "stage1_summary_sent")

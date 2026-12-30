@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"time"
 
@@ -1130,41 +1131,11 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 		gwMsgID string
 		sendErr error
 	)
-	// Anti-fake-QRIS guard: if the LLM reply promises/directs QRIS payment AND there is an unpaid
-	// order with dp_qris_sent_at IS NULL and valid DP/full amount, emit 1 single Dynamic QRIS image bubble
-	// using the reply as its caption instead of sending an empty text promise!
-	if looksLikeQRISPromiseText(out.DraftReply) {
-		var pOrdID uuid.UUID
-		var pOrdCode string
-		var pNet, pDP int64
-		var pSentAt *time.Time
-		if qerr := s.pool.QueryRow(ctx, `
-			SELECT id, order_code, COALESCE(net_amount,0), COALESCE(dp_offered_amount, dp_amount, 0), dp_qris_sent_at
-			FROM orders
-			WHERE brand_id = $1 AND conversation_id = $2
-			  AND status IN ('draft','awaiting_initial_payment') AND COALESCE(payment_status,'unpaid') = 'unpaid'
-			ORDER BY updated_at DESC LIMIT 1
-		`, convBrandID, convID).Scan(&pOrdID, &pOrdCode, &pNet, &pDP, &pSentAt); qerr == nil && pSentAt == nil {
-			emitAmt := pDP
-			if emitAmt <= 0 {
-				emitAmt = pNet
-			}
-			if emitAmt >= 1000 {
-				isFull := pNet > 0 && emitAmt >= pNet
-				if qid, _, alreadySent, qsendErr := s.emitDPQRISWithCaptionOnce(ctx, convBrandID, convID, pOrdID, pOrdCode, dev, waJID, emitAmt, isFull, out.DraftReply, false); qsendErr == nil && !alreadySent {
-					gwMsgID = qid
-				} else if alreadySent {
-					gwMsgID, sendErr = s.sendOutboundStageText(ctx, convBrandID, convID, dev, waJID, out.DraftReply, "ai")
-				} else {
-					slog.Warn("ai_auto.qris_promise_guard_failed", "order_id", pOrdID, "err", qsendErr)
-					gwMsgID, sendErr = s.sendOutboundStageText(ctx, convBrandID, convID, dev, waJID, out.DraftReply, "ai")
-				}
-			} else {
-				gwMsgID, sendErr = s.sendOutboundStageText(ctx, convBrandID, convID, dev, waJID, out.DraftReply, "ai")
-			}
-		} else {
-			gwMsgID, sendErr = s.sendOutboundStageText(ctx, convBrandID, convID, dev, waJID, out.DraftReply, "ai")
-		}
+	// Anti-fake-QRIS guard: if the LLM reply directs/promises QRIS payment (e.g.
+	// "tinggal bayar Rp10.000-nya lewat QRIS yang dikirim ke sini"), emit 1 single Dynamic QRIS
+	// image bubble using the reply as its caption instead of sending an empty text promise!
+	if qid, qsent := s.emitQRISIfPaymentDirective(ctx, convBrandID, convID, custID, dev, waJID, out.DraftReply); qsent {
+		gwMsgID = qid
 	} else {
 		gwMsgID, sendErr = s.sendOutboundStageText(ctx, convBrandID, convID, dev, waJID, out.DraftReply, "ai")
 	}
@@ -1184,9 +1155,22 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 	return nil
 }
 
+var (
+	aiPayDirectiveActionRe          = regexp.MustCompile(`(?i)\b(?:tinggal|silakan|silahkan|boleh\s+langsung|bisa\s+langsung|yuk\s+langsung|lanjut)\s+(?:bayar|pembayaran|payment|transfer|tf|dp|scan)\b`)
+	aiPayViaQRISRe                  = regexp.MustCompile(`(?i)\b(?:bayar|pembayaran|payment|transfer|tf|dp)\b[^.\n]{0,50}?\b(?:lewat|via|pakai|pake|ke)\s+qris\b`)
+	aiQRISSentHereRe                = regexp.MustCompile(`(?i)\b(?:lewat|via)\s+qris\b[^.\n]{0,35}?\b(?:yang\s+dikirim|di\s+sini|ini|sekarang)\b`)
+	aiPayDirectiveMoneyAfterRe      = regexp.MustCompile(`(?i)\b(?:bayar|dp(?:-nya|nya)?|payment|transfer|tf|sebesar|nominal|pelunasan|total)\b[^.\n]{0,30}?(` + moneyTokenPattern + `)`)
+	aiPayDirectiveMoneyBeforeQRISRe = regexp.MustCompile(`(?i)(` + moneyTokenPattern + `)(?:-nya|nya)?\s*(?:lewat|via|ke|pakai|pake)\s+qris\b`)
+	aiMoneyRangeRe                  = regexp.MustCompile(`(?i)(?:rp\.?\s*)?\d[\d.,]*\s*(?:k|rb|ribu)?\s*(?:-|–|—|s/?d|sampai)\s*(?:rp\.?\s*)?\d[\d.,]*\s*(?:k|rb|ribu)?`)
+	aiPostPaymentRe                 = regexp.MustCompile(`(?i)(?:kami\s+cek\s+dulu\s+pembayaran|sudah\s+terkonfirmasi|pembayaran[^\n.]{0,30}diterima|bukti\s+pembayaran[^\n.]{0,30}diterima|sudah\s+kami\s+terima\s+pembayaran|langsung\s+kami\s+proses|\bsudah\s+bayar\b|\bsudah\s+lunas\b)`)
+)
+
 func looksLikeQRISPromiseText(body string) bool {
 	low := normalizeQRISSpelling(strings.ToLower(strings.TrimSpace(body)))
 	if low == "" {
+		return false
+	}
+	if aiPostPaymentRe.MatchString(low) {
 		return false
 	}
 	for _, kw := range []string{
@@ -1197,12 +1181,145 @@ func looksLikeQRISPromiseText(body string) bool {
 		"ini qris",
 		"berikut qris",
 		"kirim qris sekarang",
+		"lewat qris yang dikirim",
+		"via qris yang dikirim",
+		"qris yang dikirim ke sini",
+		"qris yang dikirim",
+		"scan qris",
+		"silakan payment di sini",
+		"payment di sini",
 	} {
 		if strings.Contains(low, kw) {
 			return true
 		}
 	}
-	return false
+	if strings.Contains(low, "?") {
+		return false
+	}
+	for _, cond := range []string{
+		"nanti setelah",
+		"setelah file",
+		"kalau cocok",
+		"jika cocok",
+		"kalau setuju",
+		"kalau jadi",
+		"mau lanjut dp",
+		"mau langsung cek",
+	} {
+		if strings.Contains(low, cond) {
+			return false
+		}
+	}
+	return aiPayDirectiveActionRe.MatchString(low) || aiPayViaQRISRe.MatchString(low) || aiQRISSentHereRe.MatchString(low)
+}
+
+func extractPaymentDirectiveAmount(body string) int64 {
+	cleaned := aiMoneyRangeRe.ReplaceAllString(strings.TrimSpace(body), " ")
+	if m := aiPayDirectiveMoneyAfterRe.FindStringSubmatch(cleaned); len(m) == 2 {
+		if val := parseIndonesianMoneyToken(m[1]); val >= 1000 {
+			return val
+		}
+	}
+	if m := aiPayDirectiveMoneyBeforeQRISRe.FindStringSubmatch(cleaned); len(m) == 2 {
+		if val := parseIndonesianMoneyToken(m[1]); val >= 1000 {
+			return val
+		}
+	}
+	return 0
+}
+
+func (s *Server) emitQRISIfPaymentDirective(ctx context.Context, brandID, convID, custID uuid.UUID, deviceID, waJID, reply string) (string, bool) {
+	if s.pool == nil || !looksLikeQRISPromiseText(reply) {
+		return "", false
+	}
+
+	var (
+		pOrdID           uuid.UUID
+		pOrdCode         string
+		pNet             int64
+		pDP              int64
+		pSentAt          *time.Time
+		pSvcCode         string
+		pSvcName         string
+		brandPaySettings json.RawMessage
+	)
+	qerr := s.pool.QueryRow(ctx, `
+		SELECT o.id, o.order_code, COALESCE(o.net_amount,0), COALESCE(o.dp_offered_amount, o.dp_amount, 0),
+		       o.dp_qris_sent_at, COALESCE(sv.code,''), COALESCE(sv.name, o.title, ''), b.payment_settings
+		FROM orders o
+		LEFT JOIN services sv ON sv.id = o.service_id
+		JOIN brands b ON b.id = o.brand_id
+		WHERE o.brand_id = $1 AND o.conversation_id = $2
+		  AND o.status IN ('draft','awaiting_initial_payment') AND COALESCE(o.payment_status,'unpaid') = 'unpaid'
+		ORDER BY o.updated_at DESC LIMIT 1
+	`, brandID, convID).Scan(&pOrdID, &pOrdCode, &pNet, &pDP, &pSentAt, &pSvcCode, &pSvcName, &brandPaySettings)
+	found := qerr == nil && pOrdID != uuid.Nil
+	if found && pSentAt != nil {
+		return "", false
+	}
+
+	explicitAmt := extractPaymentDirectiveAmount(reply)
+	lowReply := strings.ToLower(reply)
+	var emitAmt int64
+	var isFull bool
+
+	if found {
+		upfront := isUpfrontFullPaymentService(pSvcCode, pSvcName)
+		if explicitAmt >= 1000 {
+			emitAmt = explicitAmt
+			if upfront && pNet > 0 && emitAmt > pNet {
+				_, _ = s.pool.Exec(ctx, `
+					UPDATE orders
+					SET total_amount=$2, net_amount=$2, remaining_amount=GREATEST($2-paid_amount,0), updated_at=NOW()
+					WHERE id=$1 AND payment_status='unpaid'
+				`, pOrdID, emitAmt)
+			}
+			isFull = upfront || (pNet > 0 && emitAmt >= pNet) || strings.Contains(lowReply, "lunas")
+		} else if pDP >= 1000 {
+			emitAmt = pDP
+			isFull = upfront || (pNet > 0 && emitAmt >= pNet)
+		} else if pNet >= 1000 {
+			dpAmt, _, _, needsOwner, _ := resolveDPForService(pSvcCode, pSvcName, pNet, brandPaySettings)
+			if !needsOwner && dpAmt >= 1000 {
+				emitAmt = dpAmt
+				isFull = upfront || dpAmt >= pNet
+			} else if upfront {
+				emitAmt = pNet
+				isFull = true
+			}
+		}
+	} else if explicitAmt >= 1000 && custID != uuid.Nil {
+		var recentSent bool
+		_ = s.pool.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM orders
+				WHERE brand_id = $1 AND conversation_id = $2
+				  AND dp_qris_sent_at IS NOT NULL
+				  AND dp_qris_sent_at >= NOW() - interval '30 minutes'
+			)
+		`, brandID, convID).Scan(&recentSent)
+		if recentSent {
+			return "", false
+		}
+		if newOID, newCode, _, uerr := s.upsertCustomOrderForDPOffer(ctx, brandID, convID, custID, deriveCustomOrderTitle(reply), explicitAmt, explicitAmt, reply); uerr == nil {
+			pOrdID = newOID
+			pOrdCode = newCode
+			emitAmt = explicitAmt
+			isFull = strings.Contains(lowReply, "lunas") || strings.Contains(lowReply, "turnitin") || strings.Contains(lowReply, "cek ")
+		}
+	}
+
+	if pOrdID == uuid.Nil || emitAmt < 1000 {
+		return "", false
+	}
+	qid, _, alreadySent, qsendErr := s.emitDPQRISWithCaptionOnce(ctx, brandID, convID, pOrdID, pOrdCode, deviceID, waJID, emitAmt, isFull, reply, false)
+	if qsendErr == nil && !alreadySent {
+		return qid, true
+	}
+	if qsendErr != nil {
+		slog.Warn("ai_auto.qris_promise_guard_failed", "order_id", pOrdID, "err", qsendErr)
+	}
+	return "", false
 }
 
 type errString string
