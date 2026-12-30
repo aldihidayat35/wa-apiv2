@@ -146,6 +146,14 @@ func (s *Server) buildRouter() chi.Router {
 				ow.Get("/settings/dnd", s.handleGetOwnerDND)
 				ow.Put("/settings/dnd", s.handleUpdateOwnerDND)
 
+				// Manajemen Storage (per-session media & document inventory, bulk delete by cutoff, retention)
+				ow.Get("/storage/overview", s.handleGetStorageOverview)
+				ow.Get("/storage/file", s.handleServeStorageFile)
+				ow.Post("/storage/delete", s.handleDeleteStorageItems)
+				ow.Post("/storage/bulk-delete", s.handleBulkDeleteStorage)
+				ow.Get("/storage/retention", s.handleGetStorageRetention)
+				ow.Put("/storage/retention", s.handleUpdateStorageRetention)
+
 				// Modul 10: Broadcasts
 				ow.Get("/broadcasts", s.handleListBroadcasts)
 				ow.Post("/broadcasts", s.handleCreateBroadcast)

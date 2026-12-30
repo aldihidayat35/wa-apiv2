@@ -8,6 +8,7 @@ import {
   ChevronDown,
   CircleAlert,
   GraduationCap,
+  HardDrive,
   Workflow,
   HelpCircle,
   LayoutDashboard,
@@ -93,6 +94,7 @@ const OWNER_NAV_GROUPS: NavGroup[] = [
     label: 'Konfigurasi',
     items: [
       { to: '/brands', label: 'Manajemen Brand', icon: <Store className="h-5 w-5 shrink-0" strokeWidth={2.3} /> },
+      { to: '/storage', label: 'Manajemen Storage', icon: <HardDrive className="h-5 w-5 shrink-0" strokeWidth={2.3} /> },
       { to: '/integrations', label: 'Integrasi API', icon: <Plug className="h-5 w-5 shrink-0" strokeWidth={2.3} /> },
       { to: '/settings', label: 'Pengaturan', icon: <Settings className="h-5 w-5 shrink-0" strokeWidth={2.3} /> },
     ],

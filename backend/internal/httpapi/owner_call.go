@@ -464,6 +464,7 @@ func (s *Server) StartOwnerCallWatchdog(ctx context.Context) {
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
 		var lastDraftSweep time.Time
+		var lastStorageSweep time.Time
 		for {
 			select {
 			case <-ctx.Done():
@@ -475,6 +476,10 @@ func (s *Server) StartOwnerCallWatchdog(ctx context.Context) {
 				if time.Since(lastDraftSweep) >= time.Minute {
 					_ = s.expireStaleOrderDrafts(tctx, nil)
 					lastDraftSweep = time.Now()
+				}
+				if time.Since(lastStorageSweep) >= time.Hour {
+					_ = s.processStorageRetentionSweep(tctx)
+					lastStorageSweep = time.Now()
 				}
 				cancel()
 			}

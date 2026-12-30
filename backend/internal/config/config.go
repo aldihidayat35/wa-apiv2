@@ -21,6 +21,7 @@ type Config struct {
 	Location         *time.Location
 	StaticDir        string
 	UploadDir        string
+	GowaStaticsDir   string
 	MaxUploadMB      int
 	SessionSecret    string
 	SessionTTL       time.Duration
@@ -65,6 +66,7 @@ func Load(envFiles ...string) (*Config, error) {
 		Timezone:          getEnv("APP_TIMEZONE", "Asia/Jakarta"),
 		StaticDir:         getEnv("APP_STATIC_DIR", "frontend/dist"),
 		UploadDir:         getEnv("UPLOAD_DIR", ".local/uploads"),
+		GowaStaticsDir:    strings.TrimSpace(getEnv("GOWA_STATICS_DIR", "")),
 		MaxUploadMB:       getEnvInt("MAX_UPLOAD_MB", 25),
 		SessionSecret:     getEnv("SESSION_SECRET", ""),
 		SessionTTL:        time.Duration(getEnvInt("SESSION_TTL_HOURS", 168)) * time.Hour,

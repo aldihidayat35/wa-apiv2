@@ -28,6 +28,7 @@ import { TemplatesPage } from './pages/TemplatesPage';
 import { WorkerJobDetailPage } from './pages/WorkerJobDetailPage';
 import { BrandsPage } from './pages/BrandsPage';
 import { BroadcastPage } from './pages/BroadcastPage';
+import { StoragePage } from './pages/StoragePage';
 
 function Protected({
   roles,
@@ -88,6 +89,7 @@ export function App() {
               <Route path="/templates" element={<Protected roles={['owner']}><TemplatesPage /></Protected>} />
               <Route path="/reports" element={<Protected roles={['owner']}><ReportsPage /></Protected>} />
               <Route path="/brands" element={<Protected roles={['owner']}><BrandsPage /></Protected>} />
+              <Route path="/storage" element={<Protected roles={['owner']}><StoragePage /></Protected>} />
               <Route path="/integrations" element={<Protected roles={['owner']}><IntegrationsPage /></Protected>} />
               <Route path="/settings" element={<Protected roles={['owner']}><SettingsPage /></Protected>} />
 
