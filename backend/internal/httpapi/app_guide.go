@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -14,6 +16,53 @@ import (
 	"github.com/projekgowa/app/internal/ai"
 	"github.com/projekgowa/app/internal/auth"
 )
+
+var (
+	appGuideTableOnce sync.Once
+	appGuideMDLinkRe  = regexp.MustCompile(`\[([^\]]+)\]\(([^)]+)\)`)
+)
+
+func (s *Server) ensureAppGuideMessagesTable(ctx context.Context) {
+	if s.pool == nil {
+		return
+	}
+	appGuideTableOnce.Do(func() {
+		_, _ = s.pool.Exec(ctx, `
+			CREATE TABLE IF NOT EXISTS app_guide_messages (
+				id UUID PRIMARY KEY,
+				user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+				content TEXT NOT NULL,
+				source TEXT NOT NULL DEFAULT 'ai_live',
+				suggested_routes JSONB NOT NULL DEFAULT '[]'::jsonb,
+				follow_up_questions JSONB NOT NULL DEFAULT '[]'::jsonb,
+				model_id TEXT NOT NULL DEFAULT '',
+				tokens_in INT NOT NULL DEFAULT 0,
+				tokens_out INT NOT NULL DEFAULT 0,
+				cost_idr BIGINT NOT NULL DEFAULT 0,
+				current_path TEXT NOT NULL DEFAULT '',
+				created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+			);
+			CREATE INDEX IF NOT EXISTS idx_app_guide_messages_user_created
+				ON app_guide_messages (user_id, created_at ASC);
+		`)
+	})
+}
+
+type appGuideMessageDTO struct {
+	ID                uuid.UUID                    `json:"id"`
+	Role              string                       `json:"role"`
+	Content           string                       `json:"content"`
+	Source            string                       `json:"source,omitempty"`
+	SuggestedRoutes   []ai.AppGuideRouteSuggestion `json:"suggested_routes,omitempty"`
+	FollowUpQuestions []string                     `json:"follow_up_questions,omitempty"`
+	ModelID           string                       `json:"model_id,omitempty"`
+	TokensIn          int                          `json:"tokens_in,omitempty"`
+	TokensOut         int                          `json:"tokens_out,omitempty"`
+	CostIDR           int64                        `json:"cost_idr,omitempty"`
+	CurrentPath       string                       `json:"current_path,omitempty"`
+	CreatedAt         time.Time                    `json:"created_at"`
+}
 
 var appGuideAllTopics = []ai.AppGuideManualTopic{
 	{
@@ -25,9 +74,13 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		Keywords: []string{"dashboard", "beranda", "statistik", "grafik", "omzet", "pesan dibalas ai", "1 tahun"},
 		Summary:  "Ringkasan performa bisnis 1 tahun penuh (progres bulanan), jumlah pesan dibalas AI, pesanan, omzet, dan perbandingan antar-brand.",
 		Steps: []string{
-			"Buka menu Dashboard dari sidebar kiri.",
-			"Gunakan dropdown Pilih Brand di navbar atas (atau menu profil di mobile) untuk memfilter Semua Brand atau brand tertentu.",
-			"Pantau grafik aktivitas pesan 1 tahun serta kartu statistik pesanan & pendapatan.",
+			"Silakan buka [Halaman Dashboard](/dashboard) dari sidebar kiri.",
+			"Gunakan dropdown **Pilih Brand** di navbar atas (atau di dalam menu Profil pada mobile) untuk memfilter Semua Brand atau brand tertentu.",
+			"Pantau grafik aktivitas pesan 1 tahun serta kartu statistik pesanan, omzet, dan pesan dibalas AI.",
+		},
+		Effects: []string{
+			"Pergantian filter Brand akan langsung memperbarui grafik, metrik kartu, dan daftar chat terbaru sesuai brand yang dipilih.",
+			"Data dashboard hanya bersifat baca (tidak mengubah chat atau pesanan).",
 		},
 	},
 	{
@@ -39,17 +92,22 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		Keywords: []string{"chat", "inbox", "wa", "whatsapp", "sesi", "auto", "manual", "copilot", "pin", "reset memori", "koreksi ai", "quote", "reply", "swipe", "mobile", "draft", "asisten ai admin"},
 		Summary:  "Kelola seluruh percakapan WhatsApp dalam satu layar. Sesi WA terakhir otomatis tersimpan saat dibuka kembali, lengkap dengan kontrol Auto/Manual/Copilot, Quote/Reply, Pin, Reset Memori, Koreksi AI, dan Panel Kanan Manajemen Pesanan.",
 		Steps: []string{
-			"Di atas daftar chat, pilih sesi WA di sebelah kiri dan atur tombol Auto AI Sesi di sebelah kanan.",
-			"Klik ikon kaca pembesar sejajar dengan header chat untuk memunculkan search bar & filter.",
-			"Di header ruang chat: gunakan tombol Pin, Reset Memori (ikon otak), mute, serta dropdown mode Auto/Manual/Copilot per kontak.",
-			"Di HP/mobile, tampilan berlapis: ketuk kontak untuk membuka chat, ketuk ikon tanda seru (!) untuk membuka Manajemen Pesanan, lalu geser ke kanan untuk kembali.",
-			"Klik tombol 'Koreksi AI' di bawah balasan AI untuk mengajarkan jawaban yang lebih tepat langsung ke Pelatihan AI.",
-			"Di bagian bawah Panel Kanan terdapat Asisten AI Admin untuk menanyakan ringkasan chat, analisis poin revisi, atau mencatat order/revisi dengan satu klik.",
+			"Silakan buka [Halaman Chat / Inbox](/inbox) dari sidebar.",
+			"Di atas daftar chat, pilih **sesi WA** di sebelah kiri dan atur tombol **Auto AI Sesi** di sebelah kanan.",
+			"Klik ikon kaca pembesar sejajar header chat untuk memunculkan search bar & filter.",
+			"Di header ruang chat, gunakan tombol **Pin**, **Reset Memori** (ikon otak), mute, serta dropdown mode **Auto / Manual / Copilot** per kontak.",
+			"Di HP/mobile, tampilan berlapis: ketuk kontak untuk membuka chat, ketuk ikon tanda seru (`!`) untuk membuka **Manajemen Pesanan**, lalu geser ke kanan untuk kembali.",
+			"Gunakan tombol **Koreksi AI** di bawah balasan AI atau **Asisten AI Admin** di bawah Panel Kanan untuk menganalisis chat, merangkum revisi, atau mencatat order/revisi.",
+		},
+		Effects: []string{
+			"Mengubah mode chat ke **Manual** langsung menghentikan balasan otomatis AI pada kontak tersebut sehingga admin dapat membalas penuh tanpa bentrok.",
+			"Menekan **Reset Memori** membuat AI melupakan konteks obrolan sebelumnya (mencegah bentrok topik), namun AI tetap dapat membaca ulang riwayat bila diminta secara eksplisit.",
+			"Mengirim **Koreksi AI** langsung menyimpan contoh Q&A perbaikan ke [Halaman Pelatihan AI](/ai-training) untuk ditiru AI di chat berikutnya.",
+			"Draft pesanan yang belum dibayar otomatis dihapus setelah 24 jam tidak aktif agar tidak mengganggu pemahaman AI pada pesanan baru.",
 		},
 		Tips: []string{
-			"Reset Memori membuat AI melupakan konteks obrolan lama agar tidak bentrok, tetapi AI tetap bisa menelusuri ulang riwayat bila diminta secara eksplisit.",
-			"Draft pesanan yang belum dibayar otomatis dihapus/kedaluwarsa setelah 24 jam tidak aktif agar memori AI tetap bersih.",
 			"Badge AUTO / MANUAL / COPILOT / GRUP tampil di bawah foto profil kontak, dan nomor HP tampil kecil di bawah nama klien.",
+			"Pesan stiker tetap tampil di Inbox tetapi diabaikan sepenuhnya oleh AI.",
 		},
 	},
 	{
@@ -61,12 +119,17 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		Keywords: []string{"qris", "dinamis", "manual", "pay", "#pay", "hp", "mobile", "barcode", "kirim qris", "nominal", "bayar"},
 		Summary:  "Kirim gambar QRIS dinamis sesuai nominal khusus kapan saja, baik lewat tombol QRIS di web/mobile maupun langsung dari WhatsApp di HP menggunakan perintah #pay.",
 		Steps: []string{
-			"Lewat Web/Mobile CatChat: buka chat klien di /inbox, ketuk ikon QRIS di samping kolom ketik pesan, isi nominal & label opsional, lalu kirim.",
-			"Lewat WhatsApp di HP sendiri: ketik #pay-10000 (atau #pay-25000 dp makalah) langsung ke chat klien. Sistem akan otomatis membaca perintah dan mengirimkan gambar QRIS dinamis dengan nominal tersebut.",
-			"Pastikan QRIS statis sudah diisi dan aktif di menu Pengaturan (/settings) agar generate QRIS dinamis berhasil.",
+			"Pastikan QRIS statis sudah aktif di [Halaman Pengaturan](/settings).",
+			"Lewat Web/Mobile: buka [Halaman Chat / Inbox](/inbox), pilih kontak klien, ketuk ikon **QRIS** di samping kolom ketik pesan, isi nominal & label opsional, lalu klik kirim.",
+			"Lewat WhatsApp di HP sendiri: ketik `#pay-10000` (atau `#pay-25000 dp makalah`) langsung di chat klien.",
+		},
+		Effects: []string{
+			"Sistem otomatis mengonversi QRIS statis menjadi gambar QRIS dinamis berisi nominal yang persis diminta.",
+			"Gambar QRIS langsung terkirim ke WhatsApp klien dan tercatat di riwayat [Halaman Chat / Inbox](/inbox).",
+			"Saat klien mengirim screenshot bukti bayar, Vision membaca nominal & statusnya lalu mengirim notifikasi verifikasi ke WA Owner.",
 		},
 		Tips: []string{
-			"Jika AI sudah mengarahkan klien untuk membayar/DP di balasan teks, sistem otomatis menempelkan gambar QRIS dinamis dalam 1 bubble bersama teksnya.",
+			"Saat AI otomatis mengarahkan klien untuk membayar/DP, sistem otomatis menempelkan gambar QRIS dinamis dalam 1 bubble bersama teksnya.",
 		},
 	},
 	{
@@ -76,16 +139,19 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		Route:    "/actions",
 		Roles:    []string{"owner"},
 		Keywords: []string{"acc", "tolak", "verifikasi", "bukti bayar", "pelunasan", "dp", "revisi", "harga fleksibel", "telepon", "call", "10 menit", "prioritas", "deadline", "owner"},
-		Summary:  "Owner dapat memverifikasi pembayaran, menyetujui/menolak revisi, dan menentukan harga fleksibel cukup dengan membalas (reply) pesan notifikasi dari sistem di WhatsApp pribadi Owner.",
+		Summary:  "Owner dapat memverifikasi pembayaran, menyetujui/menolak revisi, dan menentukan harga fleksibel cukup dengan membalas (reply) pesan notifikasi sistem di WhatsApp pribadi Owner.",
 		Steps: []string{
-			"Verifikasi DP / Lunas / Pelunasan: reply pesan notifikasi bukti pembayaran (yang sudah disertai screenshot & hasil analisis Vision) dengan kata ACC.",
-			"ACC Revisi: reply pesan draft revisi dengan ACC (label ungu 'Revisi' & catatan revisi otomatis aktif). Untuk menolak, reply dengan TOLAK <alasan> agar draft terhapus dan alasan dikirim sopan ke klien.",
-			"Harga Fleksibel (Video Editing / Desain Grafis / 3D Modeling): reply pesan permintaan harga dengan contoh '150k dp 50k', '150k lunas', atau cukup '150k' (DP otomatis 20–30%).",
-			"Telepon Pengingat Otomatis: bila pesan notifikasi Owner belum dibalas dalam 10 menit, aplikasi otomatis mencoba menelepon nomor WA Owner.",
+			"Pastikan Nomor WhatsApp Owner sudah terisi di [Halaman Pengaturan](/settings).",
+			"Untuk verifikasi DP / Lunas / Pelunasan: **reply** pesan notifikasi bukti pembayaran (yang sudah disertai screenshot & hasil analisis Vision) dengan kata `ACC`.",
+			"Untuk draft revisi: **reply** dengan `ACC` untuk menyetujui, atau `TOLAK <alasan>` untuk menolak beserta alasannya.",
+			"Untuk harga fleksibel (Video Editing / Desain Grafis / 3D Modeling): **reply** dengan contoh `150k dp 50k`, `150k lunas`, atau cukup `150k` (DP otomatis 20–30%).",
+			"Pantau daftar eskalasi dan tindakan tertunda kapan saja di [Halaman Perlu Tindakan](/actions).",
 		},
-		Tips: []string{
-			"Setelah DP/Pelunasan di-ACC, sistem otomatis mengirim rekap antrean pesanan berdasarkan prioritas deadline ke WA Owner.",
-			"Pastikan Nomor WhatsApp Owner sudah benar di menu Pengaturan (/settings).",
+		Effects: []string{
+			"Balasan `ACC` pada pembayaran DP/Lunas langsung mencatat pesanan secara resmi ke [Halaman Pesanan](/orders), mengonfirmasi ke klien, dan mengirim daftar prioritas deadline ke WA Owner.",
+			"Balasan `ACC` pada pelunasan langsung mengubah status lunas dan mengirim otomatis file hasil terkunci ke klien.",
+			"Balasan `ACC` revisi memberi label ungu **Revisi** di [Halaman Chat / Inbox](/inbox); balasan `TOLAK <alasan>` menghapus draft revisi dan mengirim penolakan sopan ke klien.",
+			"Jika notifikasi Owner belum dibalas dalam 10 menit, aplikasi otomatis mencoba menelepon nomor WA Owner.",
 		},
 	},
 	{
@@ -97,30 +163,42 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		Keywords: []string{"dnd", "masa kerja", "istirahat", "tidur", "jam kerja", "bangun", "telepon", "30 menit", "deadline"},
 		Summary:  "Atur jadwal istirahat (mis. 01:00–06:00) agar AI tidak menyanggupi deadline di jam tersebut dan WA otomatis menelepon Owner 30 menit sebelum mode DND berakhir.",
 		Steps: []string{
-			"Klik foto profil Anda di kanan atas navbar.",
-			"Pada bagian 'Masa Kerja / DND', pilih preset cepat (2 Jam, 4 Jam, 6 Jam, atau 01:00–06:00) atau atur jam Mulai & Sampai lalu klik 'Aktifkan DND'.",
-			"Untuk mengakhiri lebih cepat, buka kembali dropdown profil lalu klik 'Matikan DND'.",
+			"Klik foto **Profil** Anda di kanan atas navbar (bisa diakses dari [Halaman Dashboard](/dashboard) atau halaman mana pun).",
+			"Pada bagian **Masa Kerja / DND**, pilih preset cepat (`2 Jam`, `4 Jam`, `6 Jam`, atau `01:00–06:00`), atau isi jam **Mulai** dan **Sampai**.",
+			"Klik **Aktifkan DND**. Untuk mengakhiri lebih cepat, buka kembali dropdown Profil lalu klik **Matikan DND**.",
 		},
-		Tips: []string{
-			"Jika klien tidak meminta deadline di rentang jam DND, AI tidak akan menyebutkan jam istirahat dan tetap mengikuti deadline klien.",
+		Effects: []string{
+			"Jika klien meminta deadline di dalam rentang jam DND, AI otomatis menolak sopan dan menawarkan waktu paling cepat setelah jam DND selesai.",
+			"Jika klien tidak meminta deadline di rentang jam DND, AI tetap mengikuti deadline klien tanpa menyebutkan jam istirahat.",
+			"30 menit sebelum mode DND berakhir, sistem otomatis menelepon nomor WA Owner (yang diatur di [Halaman Pengaturan](/settings)).",
 		},
 	},
 	{
 		ID:       "catalog",
 		Category: "Bisnis",
-		Title:    "Katalog Layanan (Stok Kosong, Harga Fleksibel & SOP Cek)",
+		Title:    "Katalog Layanan (Tambah, Edit, Stok Kosong & Harga Fleksibel)",
 		Route:    "/catalog",
 		Roles:    []string{"owner"},
-		Keywords: []string{"katalog", "layanan", "produk", "harga", "stok", "kosong", "nonaktif", "aktif", "fleksibel", "turnitin", "cek ai", "gptzero", "ithenticate", "sinta", "ojs", "referensi", "filter"},
-		Summary:  "Daftar resmi layanan & harga per brand yang langsung dipakai AI saat melayani klien, lengkap dengan toggle stok kosong/nonaktif dan penanda harga fleksibel.",
+		Keywords: []string{"katalog", "tambah katalog", "menambahkan katalog", "layanan", "produk", "tambah layanan", "harga", "stok", "kosong", "nonaktif", "aktif", "fleksibel", "turnitin", "cek ai", "gptzero", "ithenticate", "sinta", "ojs", "referensi", "filter"},
+		Summary:  "Daftar resmi layanan & harga per brand yang langsung dipakai oleh AI Agent, form pemesanan, dan pencatatan order, lengkap dengan toggle stok kosong/nonaktif dan penanda harga fleksibel.",
 		Steps: []string{
-			"Buka menu Katalog untuk menambah, mengedit harga, mengubah form, atau menghapus layanan.",
-			"Untuk layanan yang sedang habis/tidak tersedia (mis. Cek iThenticate), nonaktifkan toggle status aktif dan isi alasannya. AI akan otomatis menjawab bahwa layanan tersebut sedang kosong sementara.",
-			"Untuk layanan yang harganya tidak pasti (Video Editing, Desain Grafis, 3D Modeling), matikan opsi Harga Tetap agar AI wajib menanyakan harga fix & DP ke Owner sebelum deal.",
+			"Silakan buka [Halaman Katalog](/catalog) dari sidebar kiri kelompok **Bisnis**.",
+			"Pilih brand aktif di dropdown **Pilih Brand** navbar atas agar layanan masuk ke brand yang tepat.",
+			"Klik tombol **+ Tambah Layanan** di bagian atas halaman.",
+			"Isi detail layanan: **Kode Layanan** (unik), **Nama Layanan**, **Kategori**, **Satuan**, **Harga Dasar**, **Estimasi Durasi**, **Batas Revisi Gratis**, dan **Deskripsi**.",
+			"Atur jenis harga: biarkan **Harga Tetap** aktif untuk harga pasti, atau matikan agar menjadi **Harga Fleksibel** (mulai dari) bila harga harus dicek ke Owner dulu.",
+			"Pastikan status **Aktif** menyala jika layanan tersedia (atau matikan & isi **Alasan Kosong** jika stok sedang habis), lalu klik **Simpan**.",
+		},
+		Effects: []string{
+			"Layanan baru langsung tampil di [Halaman Katalog](/catalog) dan **otomatis terbaca real-time oleh AI Agent** saat melayani klien di [Halaman Chat / Inbox](/inbox) (termasuk pencocokan harga dan typo).",
+			"Menonaktifkan toggle **Aktif** (stok kosong) membuat AI otomatis menjawab bahwa layanan tersebut sedang kosong sementara beserta alasannya dan tidak menerima order baru untuk layanan itu.",
+			"Mengaktifkan mode **Harga Fleksibel** membuat AI tidak langsung menentukan DP/deal dari harga dasar, melainkan menanyakan harga fix & DP ke WA Owner dulu sebelum tercatat di [Halaman Pesanan](/orders).",
+			"Perubahan harga pada katalog berlaku untuk order baru berikutnya tanpa mengubah nominal order yang sudah tercatat sebelumnya.",
+			"Anda juga bisa memantau seluruh konfigurasi AI terkait di [Halaman AI & Otomasi](/automation) dan menguji respons AI untuk layanan baru di [Halaman AI Lab & Tracker](/ai-lab).",
 		},
 		Tips: []string{
-			"SOP Cek Turnitin & Cek AI (GPTZero): keduanya tanpa form pemesanan, langsung kirim QRIS + minta file secara fleksibel, serta mendukung reorder dan double order.",
-			"Khusus Cek AI (GPTZero) TIDAK memiliki pengaturan filter (berbeda dengan Cek Turnitin yang bisa exclude daftar pustaka/kutipan).",
+			"SOP Cek Turnitin & Cek AI (GPTZero): keduanya tanpa form pemesanan, langsung kirim QRIS + minta file secara fleksibel, dan mendukung reorder/double order.",
+			"Khusus Cek AI (GPTZero) TIDAK memiliki filter (berbeda dengan Cek Turnitin yang bisa exclude daftar pustaka/kutipan).",
 		},
 	},
 	{
@@ -130,12 +208,17 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		Route:    "/orders",
 		Roles:    []string{"owner"},
 		Keywords: []string{"pesanan", "order", "detail", "pelunasan", "qc", "selesai", "upload", "file hasil", "paste", "screenshot", "ctrl+v", "batalkan draft", "batal"},
-		Summary:  "Kelola semua pesanan tercatat (pesanan baru masuk setelah DP/pembayaran di-ACC), lakukan QC, upload file hasil terkunci, dan kirim tagihan pelunasan disertai lampiran/paste gambar screenshot.",
+		Summary:  "Kelola semua pesanan resmi (masuk setelah DP/pembayaran di-ACC), lakukan QC, upload file hasil terkunci, dan kirim tagihan pelunasan disertai lampiran/paste gambar screenshot.",
 		Steps: []string{
-			"Buka menu Pesanan dan filter berdasarkan status (Semua, Butuh Harga, Aktif, Menunggu QC, Selesai).",
-			"Klik 'Kelola Detail' pada pesanan untuk melihat brief, invoice, riwayat pembayaran, dan pengiriman file.",
-			"Saat meminta pelunasan, Anda bisa melampirkan atau langsung menempel (paste / Ctrl+V) gambar screenshot bukti progres agar klien makin yakin.",
-			"Begitu pelunasan di-ACC Owner lewat WA, file hasil terkunci otomatis terkirim ke klien.",
+			"Silakan buka [Halaman Pesanan](/orders) dari sidebar kelompok **Bisnis**.",
+			"Filter pesanan berdasarkan status (`Semua`, `Butuh Harga`, `Aktif`, `Menunggu QC`, `Selesai`) atau cari kode/nama pelanggan.",
+			"Klik **Kelola Detail** pada pesanan untuk membuka brief, invoice, riwayat pembayaran, dan upload file hasil terkunci.",
+			"Saat meminta pelunasan, lampirkan atau **paste (Ctrl+V)** gambar screenshot bukti progres di kolom pelunasan sebelum mengirim ke WA klien.",
+		},
+		Effects: []string{
+			"File hasil yang diunggah sebagai file terkunci tidak akan dikirim ke klien sampai tagihan pelunasan berstatus lunas (`ACC` Owner di WA atau konfirmasi manual).",
+			"Begitu pelunasan di-ACC Owner lewat WA, sistem otomatis mengirim file hasil terkunci ke chat klien di [Halaman Chat / Inbox](/inbox) dan memperbarui status pesanan & laporan di [Halaman Keuangan](/finance).",
+			"Menekan **Batalkan Draft** di panel kanan Inbox membatalkan verifikasi pending dan menghapus draft tanpa memengaruhi pesanan lain.",
 		},
 	},
 	{
@@ -147,9 +230,15 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		Keywords: []string{"pelatihan ai", "training", "agent", "skill", "knowledge", "kb", "memori", "qna", "q&a", "prompt", "export", "import", "simulasi"},
 		Summary:  "Pusat pelatihan AI per brand untuk mengatur karakter/prompt, menambah Skill khusus, mengunggah dokumen Knowledge Base (PDF/DOCX/teks), mengelola memori klien, dan mengkurasi contoh Q&A.",
 		Steps: []string{
-			"Buka menu Pelatihan AI lalu pilih agent brand yang ingin dilatih.",
-			"Atur tab Skill untuk instruksi kondisional berbasis kata kunci, Knowledge Base untuk SOP/FAQ/dokumen, dan Contoh Q&A untuk melatih gaya bahasa alami.",
-			"Gunakan fitur Export/Import untuk membackup atau menyalin konfigurasi agent antar brand.",
+			"Silakan buka [Halaman Pelatihan AI](/ai-training) dari sidebar kelompok **CRM**.",
+			"Pilih **Agent** brand yang ingin dilatih.",
+			"Gunakan tab **Skill** untuk aturan berbasis kata kunci, **Knowledge Base** untuk SOP/FAQ/upload dokumen, **Memori** untuk fakta klien, dan **Contoh Q&A** untuk gaya bahasa.",
+			"Klik **Simpan** pada setiap item yang ditambahkan/diubah, atau gunakan **Export/Import** untuk menyalin konfigurasi antar brand.",
+		},
+		Effects: []string{
+			"Perubahan pada Skill, Knowledge Base, dan Contoh Q&A langsung aktif digunakan AI pada balasan berikutnya di [Halaman Chat / Inbox](/inbox) untuk sesi WA yang memakai agent tersebut.",
+			"Menambah SOP/FAQ di Knowledge Base membantu mencegah AI melakukan eskalasi `unknown_info` ke WA Owner untuk pertanyaan berulang.",
+			"Anda bisa menguji efek perubahan pelatihan dengan aman di [Halaman AI Lab & Tracker](/ai-lab) tanpa mengirim WA ke klien asli.",
 		},
 	},
 	{
@@ -161,9 +250,13 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		Keywords: []string{"ai lab", "lab", "simulator", "zona", "flowchart", "tracker", "testing", "lampiran", "uji coba"},
 		Summary:  "Sandbox terisolasi untuk mengetes perilaku AI (bisa lampirkan file/gambar dan ketik multi-baris) sambil melihat posisi AI di flowchart zona (Sapaan, Brainstorming, DP, Diproses).",
 		Steps: []string{
-			"Buka menu AI Lab & Tracker.",
-			"Gunakan mode Simulator untuk menguji skenario chat tanpa mengirim pesan WhatsApp sungguhan ke klien.",
-			"Perhatikan visual bulatan zona yang menyala agar jelas AI sedang berada di tahap mana.",
+			"Silakan buka [Halaman AI Lab & Tracker](/ai-lab) dari sidebar kelompok **CRM**.",
+			"Pilih tab **Simulator** untuk menguji percakapan baru (boleh melampirkan file/gambar contoh).",
+			"Amati bulatan zona di flowchart untuk melihat di tahap mana AI sedang berada.",
+		},
+		Effects: []string{
+			"Seluruh simulasi berjalan di sandbox terisolasi — **tidak mengirim pesan WhatsApp asli** dan **tidak membuat pesanan nyata** di [Halaman Pesanan](/orders).",
+			"Membantu memastikan hasil pelatihan di [Halaman Pelatihan AI](/ai-training) dan layanan di [Halaman Katalog](/catalog) sudah sesuai sebelum dipakai ke klien asli.",
 		},
 	},
 	{
@@ -175,9 +268,15 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		Keywords: []string{"otomasi", "automation", "konfigurasi ai", "model", "glm", "sumopod", "reasoning", "debounce", "global ai", "live", "simulator", "nonaktif"},
 		Summary:  "Pengaturan inti mesin AI global: aktif/nonaktifkan AI, pilih mode Live atau Simulator, model AI, tingkat Reasoning Effort, Smart Debounce, serta tombol pintas ke Laporan Usage & Tracking AI.",
 		Steps: []string{
-			"Buka menu AI & Otomasi.",
-			"Pastikan toggle AI Global aktif dan mode berada di 'Live' agar AI benar-benar membalas chat klien.",
-			"Gunakan tombol 'Laporan Usage' dan 'Tracking AI' di area konfigurasi AI untuk memantau biaya token dan alur berpikir AI secara real-time.",
+			"Silakan buka [Halaman AI & Otomasi](/automation) dari sidebar kelompok **CRM**.",
+			"Pastikan toggle **AI Global** dalam keadaan **Aktif** dan mode berada di **Live** agar AI membalas chat klien asli.",
+			"Sesuaikan **Model AI**, **Reasoning Effort**, dan waktu **Smart Debounce** sesuai kebutuhan, lalu klik **Simpan**.",
+			"Gunakan tombol **Laporan Usage** menuju [Halaman Laporan Usage](/ai-usage) atau **Tracking AI** menuju [Halaman Tracking AI](/ai-tracking).",
+		},
+		Effects: []string{
+			"Mematikan **AI Global** menghentikan seluruh balasan otomatis AI di semua sesi WA (tanpa menghapus data chat atau katalog).",
+			"Mengubah **Model AI** atau **Reasoning Effort** langsung memengaruhi kualitas analisis, kecepatan respon, dan estimasi biaya token yang tercatat di [Halaman Laporan Usage](/ai-usage).",
+			"Smart Debounce menggabungkan pesan beruntun klien menjadi satu konteks agar AI tidak membalas terpotong-potong.",
 		},
 	},
 	{
@@ -189,8 +288,12 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		Keywords: []string{"tracking ai", "trace", "real-time", "realtime", "thinking", "reasoning", "log", "gagal", "error", "cli", "kenapa tidak membalas"},
 		Summary:  "Pantau setiap langkah kerja AI secara langsung ala CLI: Debounce, Ekstrak File, Vision, Thinking & Reasoning, pengiriman WA/QRIS, eskalasi, hingga alasan jika terjadi kegagalan.",
 		Steps: []string{
-			"Buka /ai-tracking (atau klik tombol Tracking AI di halaman AI & Otomasi).",
-			"Klik salah satu baris trace untuk melihat langkah detail, hasil thinking/reasoning model, output akhir, atau pesan error bila gagal.",
+			"Silakan buka [Halaman Tracking AI](/ai-tracking) (atau klik tombol **Tracking AI** di [Halaman AI & Otomasi](/automation)).",
+			"Pilih salah satu baris trace percakapan untuk membuka detail langkah, hasil thinking/reasoning model, output akhir, atau alasan error bila gagal.",
+		},
+		Effects: []string{
+			"Murni bersifat baca/pantau secara real-time (tidak memengaruhi proses pengiriman balasan WA).",
+			"Sangat membantu mendiagnosis kenapa AI menahan balasan, mengeskalasi ke Owner, atau gagal mengirim QRIS.",
 		},
 	},
 	{
@@ -202,9 +305,12 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		Keywords: []string{"usage", "token", "biaya", "rupiah", "penggunaan", "csv", "export", "vision", "harga token", "kuota"},
 		Summary:  "Rincian lengkap pemakaian token, estimasi biaya dalam Rupiah, dan kategori penggunaan (Balas Chat, Stage 1, Vision Bukti Bayar, Asisten AI Admin, AI Guide) dengan export CSV.",
 		Steps: []string{
-			"Buka /ai-usage (atau klik tombol Laporan Usage di halaman AI & Otomasi).",
-			"Pilih rentang waktu (Hari Ini, 7 Hari, 30 Hari, Semua) dan filter berdasarkan kategori atau brand.",
-			"Klik Export CSV untuk mengunduh laporan biaya.",
+			"Silakan buka [Halaman Laporan Usage](/ai-usage) (atau klik tombol **Laporan Usage** di [Halaman AI & Otomasi](/automation)).",
+			"Pilih rentang waktu (`Hari Ini`, `7 Hari`, `30 Hari`, `Semua`) dan filter berdasarkan kegunaan atau brand.",
+			"Klik **Export CSV** bila ingin menyimpan rincian biaya.",
+		},
+		Effects: []string{
+			"Hanya membaca data catatan `ai_runs` untuk pelaporan biaya token (termasuk pemakaian **AI Guide Aplikasi**).",
 		},
 	},
 	{
@@ -216,9 +322,13 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		Keywords: []string{"storage", "penyimpanan", "media", "dokumen", "hapus massal", "bersihkan", "tenggat", "disk", "penuh", "retensi"},
 		Summary:  "Lihat seluruh file media & dokumen yang tersimpan dikelompokkan berdasarkan sesi WA, dilengkapi fitur hapus massal dengan filter tanggal/umur (dry-run preview) dan opsi retensi otomatis.",
 		Steps: []string{
-			"Buka menu Manajemen Storage di kelompok Konfigurasi.",
-			"Pilih sesi WA untuk melihat daftar file dan ukuran penyimpanannya.",
-			"Gunakan fitur Hapus Massal dengan batas waktu/umur file; tinjau hasil simulasi (dry-run) sebelum mengonfirmasi penghapusan.",
+			"Silakan buka [Halaman Manajemen Storage](/storage) dari sidebar kelompok **Konfigurasi**.",
+			"Pilih sesi WA untuk meninjau ukuran serta daftar file media dan dokumennya.",
+			"Gunakan panel **Hapus Massal** dengan memilih batas tanggal/umur file, jalankan **Simulasi (Dry-Run)** terlebih dahulu, lalu konfirmasi hapus bila daftar sudah sesuai.",
+		},
+		Effects: []string{
+			"Menghapus file lama membebaskan ruang disk VPS secara permanen untuk file yang dipilih.",
+			"File sistem penting (logo/branding, QRIS, template aktif, serta file yang dilindungi pesanan) aman dan tidak ikut terhapus.",
 		},
 	},
 	{
@@ -230,8 +340,12 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		Keywords: []string{"template", "form", "banner", "paket", "webp", "quick reply", "balas cepat", "import", "export"},
 		Summary:  "Kelola paket template pesan cepat dan template formulir order (termasuk gambar banner) per brand dan per sesi WA.",
 		Steps: []string{
-			"Buka menu Template untuk membuat paket baru atau mengedit teks/media template.",
-			"Hubungkan paket template ke sesi WA melalui halaman Integrasi API.",
+			"Silakan buka [Halaman Template](/templates) dari sidebar kelompok **CRM**.",
+			"Buat paket template atau tambahkan template pesan/form baru beserta gambar banner (otomatis dikonversi aman untuk WA).",
+			"Pasangkan paket template ke sesi WA di [Halaman Integrasi API](/integrations).",
+		},
+		Effects: []string{
+			"Template form yang dipasangkan langsung dikirim otomatis (beserta gambarnya) saat klien meminta form order di [Halaman Chat / Inbox](/inbox).",
 		},
 	},
 	{
@@ -243,8 +357,12 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		Keywords: []string{"broadcast", "massal", "kirim massal", "pengumuman", "jadwal", "promo"},
 		Summary:  "Kirim pesan pengumuman atau promo terjadwal secara massal ke segmen pelanggan pilihan Anda.",
 		Steps: []string{
-			"Buka menu Broadcast dan buat kampanye baru.",
-			"Pilih brand/sesi, target pelanggan, isi pesan, dan jadwal pengiriman.",
+			"Silakan buka [Halaman Broadcast](/broadcast) dari sidebar kelompok **CRM**.",
+			"Buat kampanye baru, pilih brand/sesi, segmen penerima, isi pesan, dan jadwal kirim.",
+			"Klik **Kirim** atau jadwalkan agar sistem mengirim sesuai waktu.",
+		},
+		Effects: []string{
+			"Pesan terkirim secara bertahap ke pelanggan terpilih melalui sesi WA di [Halaman Integrasi API](/integrations) dan tercatat di [Halaman Chat / Inbox](/inbox).",
 		},
 	},
 	{
@@ -255,6 +373,13 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		Roles:    []string{"owner"},
 		Keywords: []string{"pelanggan", "customer", "kontak", "catatan", "riwayat order"},
 		Summary:  "Direktori pelanggan per brand lengkap dengan riwayat pesanan dan catatan internal admin.",
+		Steps: []string{
+			"Silakan buka [Halaman Pelanggan](/customers) dari sidebar kelompok **CRM**.",
+			"Cari kontak pelanggan untuk melihat riwayat pesanan atau menambahkan catatan internal.",
+		},
+		Effects: []string{
+			"Catatan internal hanya terlihat oleh admin/owner dan tidak pernah dikirim ke WhatsApp klien.",
+		},
 	},
 	{
 		ID:       "workers_affiliates",
@@ -263,7 +388,15 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		Route:    "/workers",
 		Roles:    []string{"owner"},
 		Keywords: []string{"worker", "tim", "pekerja", "can_cs", "akses", "afiliasi", "komisi", "withdraw", "pencairan", "referral"},
-		Summary:  "Kelola akun Worker (keahlian, penugasan brand, izin Chat CS) di /workers serta program Afiliasi (link referral, aturan komisi, persetujuan pencairan) di /affiliates.",
+		Summary:  "Kelola akun Worker (keahlian, penugasan brand, izin Chat CS) dan program Afiliasi.",
+		Steps: []string{
+			"Silakan buka [Halaman Worker & Tim](/workers) untuk menambah worker, mengatur keahlian, penugasan brand, atau mengaktifkan izin Chat CS.",
+			"Untuk program referral, aturan komisi, dan pencairan dana, buka [Halaman Afiliasi](/affiliates).",
+		},
+		Effects: []string{
+			"Worker yang diberi penugasan brand & keahlian akan otomatis melihat tugas sesuai spesialisasinya di dashboard Worker.",
+			"Jika izin **Chat CS** diaktifkan, worker dapat membantu membalas chat di [Halaman Chat / Inbox](/inbox) khusus brand yang ditugaskan.",
+		},
 	},
 	{
 		ID:       "affiliates_admin",
@@ -273,6 +406,13 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		Roles:    []string{"owner"},
 		Keywords: []string{"afiliasi", "komisi", "payout", "pencairan", "affiliate"},
 		Summary:  "Atur mitra afiliasi, aturan komisi, dan proses pencairan saldo afiliasi.",
+		Steps: []string{
+			"Silakan buka [Halaman Afiliasi](/affiliates) dari sidebar kelompok **Bisnis**.",
+			"Tambahkan akun afiliasi, atur aturan komisi, dan proses pengajuan penarikan dana.",
+		},
+		Effects: []string{
+			"Perubahan aturan komisi berlaku untuk pesanan referral baru berikutnya, dan status pencairan langsung terlihat di dashboard mitra afiliasi.",
+		},
 	},
 	{
 		ID:       "finance_reports",
@@ -281,7 +421,14 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		Route:    "/finance",
 		Roles:    []string{"owner"},
 		Keywords: []string{"keuangan", "finance", "rekonsiliasi", "refund", "laporan", "report", "omzet", "pembayaran"},
-		Summary:  "Pantau rekonsiliasi pembayaran, proses refund di /finance, serta ringkasan pendapatan dan export laporan di /reports.",
+		Summary:  "Pantau rekonsiliasi pembayaran dan proses refund, serta tinjau ringkasan omzet dan ekspor laporan.",
+		Steps: []string{
+			"Silakan buka [Halaman Keuangan](/finance) untuk mengecek rekonsiliasi pembayaran masuk dan memproses refund.",
+			"Silakan buka [Halaman Laporan](/reports) untuk melihat ringkasan performa dan mengunduh laporan.",
+		},
+		Effects: []string{
+			"Resolusi rekonsiliasi atau refund langsung memperbarui status pembayaran pesanan terkait di [Halaman Pesanan](/orders) serta angka ringkasan di [Halaman Dashboard](/dashboard).",
+		},
 	},
 	{
 		ID:       "reports",
@@ -291,6 +438,12 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		Roles:    []string{"owner"},
 		Keywords: []string{"laporan", "report", "export", "csv", "ringkasan", "pendapatan"},
 		Summary:  "Ringkasan performa pesanan dan omzet per periode atau per brand, siap diekspor.",
+		Steps: []string{
+			"Silakan buka [Halaman Laporan](/reports), pilih rentang periode & brand, lalu klik **Export** bila perlu.",
+		},
+		Effects: []string{
+			"Murni baca/ekspor data transaksi tanpa mengubah pesanan atau saldo.",
+		},
 	},
 	{
 		ID:       "brands",
@@ -300,6 +453,14 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		Roles:    []string{"owner"},
 		Keywords: []string{"brand", "multi-brand", "bisnis", "warna", "logo brand", "payment settings"},
 		Summary:  "Kelola beberapa brand bisnis dalam satu dashboard beserta penugasan worker, device WA, dan pengaturan DP masing-masing brand.",
+		Steps: []string{
+			"Silakan buka [Halaman Manajemen Brand](/brands) dari sidebar kelompok **Konfigurasi**.",
+			"Tambah atau edit brand, lalu atur warna penanda, penugasan user, dan aturan pembayaran brand tersebut.",
+			"Hubungkan sesi WA ke brand melalui [Halaman Integrasi API](/integrations).",
+		},
+		Effects: []string{
+			"Data chat, katalog layanan, pesanan, dan AI Agent terisolasi ketat per brand sehingga tidak saling bercampur.",
+		},
 	},
 	{
 		ID:       "integrations",
@@ -310,9 +471,13 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		Keywords: []string{"integrasi", "gowa", "api", "qr login", "scan qr", "pairing", "device", "sesi", "webhook", "terputus", "reconnect", "sync"},
 		Summary:  "Hubungkan dan pantau sesi WhatsApp (GOWA): buat sesi baru, scan QR / pairing code, reconnect, sinkronisasi webhook, dan pasangkan brand / AI Agent / paket template ke tiap sesi.",
 		Steps: []string{
-			"Buka menu Integrasi API untuk melihat status koneksi tiap sesi WA.",
-			"Jika koneksi terputus, klik Reconnect atau login ulang via QR/pairing code.",
-			"Pastikan Webhook tersinkronisasi dan Brand serta AI Agent sudah dipilih pada masing-masing sesi.",
+			"Silakan buka [Halaman Integrasi API](/integrations) dari sidebar kelompok **Konfigurasi**.",
+			"Klik tambah sesi atau **Reconnect** / login via QR atau pairing code bila sesi terputus.",
+			"Klik **Sync Webhook**, lalu pilih **Brand**, **AI Agent**, dan **Paket Template** untuk masing-masing sesi.",
+		},
+		Effects: []string{
+			"Webhook yang sinkron memastikan pesan masuk, gambar, file, stiker, dan reply dari WA langsung tampil di [Halaman Chat / Inbox](/inbox).",
+			"Memilih AI Agent di sesi langsung menentukan otak/SOP yang dipakai AI saat membalas klien pada nomor WA tersebut.",
 		},
 	},
 	{
@@ -324,9 +489,15 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		Keywords: []string{"pengaturan", "settings", "nama aplikasi", "logo", "favicon", "pwa", "install", "android", "ios", "safari", "pull reload", "qris statis", "nomor owner", "wa owner"},
 		Summary:  "Atur nama & logo aplikasi dinamis (termasuk login, favicon, dan ikon PWA Android/iOS), payload QRIS statis untuk QRIS dinamis, serta nomor WhatsApp Owner.",
 		Steps: []string{
-			"Isi Nomor WhatsApp Owner dengan format 628... agar semua notifikasi verifikasi & telepon pengingat masuk ke HP Anda.",
-			"Unggah/masukkan payload QRIS statis dan aktifkan toggle QRIS agar fitur QRIS dinamis aktif.",
-			"Ubah Nama Aplikasi, Logo, dan Favicon sesuai identitas brand — perubahan langsung ikut di ikon instalasi PWA Android/iOS.",
+			"Silakan buka [Halaman Pengaturan](/settings) dari sidebar kelompok **Konfigurasi**.",
+			"Isi **Nomor WhatsApp Owner** (format `628...`) dan simpan agar notifikasi verifikasi, eskalasi, & telepon pengingat masuk ke HP Anda.",
+			"Masukkan/unggah payload **QRIS Statis** lalu aktifkan toggle QRIS.",
+			"Ubah **Nama Aplikasi**, **Logo**, dan **Favicon** sesuai brand Anda, lalu simpan.",
+		},
+		Effects: []string{
+			"Nama & logo baru langsung berlaku di navbar, halaman login, favicon browser, dan ikon instalasi PWA di Android/iOS.",
+			"Mengaktifkan QRIS statis mengaktifkan fitur QRIS dinamis otomatis maupun manual (`#pay-NOMINAL`) di [Halaman Chat / Inbox](/inbox).",
+			"Nomor WA Owner menjadi tujuan utama seluruh perintah verifikasi (`ACC`/`TOLAK`), penentuan harga fleksibel, dan telepon otomatis.",
 		},
 	},
 	// Worker topics
@@ -337,10 +508,13 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		Route:    "/worker",
 		Roles:    []string{"worker"},
 		Keywords: []string{"bursa tugas", "pekerjaan saya", "upload hasil", "submit", "revisi", "deadline", "worker"},
-		Summary:  "Ambil tugas yang tersedia di Bursa Tugas (/worker), pantau pengerjaan aktif di Pekerjaan Saya (/worker/my-jobs), lihat brief, dan unggah file hasil pengerjaan untuk diperiksa Owner (QC).",
+		Summary:  "Ambil tugas yang tersedia di Bursa Tugas, pantau pengerjaan aktif di Pekerjaan Saya, lihat brief, dan unggah file hasil pengerjaan untuk diperiksa Owner (QC).",
 		Steps: []string{
-			"Buka Bursa Tugas untuk melihat pekerjaan yang sesuai keahlian Anda.",
-			"Klik pekerjaan untuk membaca brief lengkap & catatan revisi, lalu unggah file hasil saat selesai.",
+			"Silakan buka [Halaman Bursa Tugas](/worker) untuk melihat dan mengambil tugas yang tersedia.",
+			"Buka [Halaman Pekerjaan Saya](/worker/my-jobs) untuk membaca brief, catatan revisi, dan mengunggah file hasil pekerjaan.",
+		},
+		Effects: []string{
+			"File hasil yang Anda unggah akan masuk ke tahap pemeriksaan (QC) Owner dan otomatis terkirim ke klien setelah pelunasan terverifikasi.",
 		},
 	},
 	// Affiliate topics
@@ -351,7 +525,14 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		Route:    "/affiliate",
 		Roles:    []string{"affiliate"},
 		Keywords: []string{"afiliasi", "referral", "link", "komisi", "saldo", "rekening", "payout", "pencairan"},
-		Summary:  "Pantau klik, pesanan dari link referral Anda, saldo komisi di /affiliate, serta kelola rekening tujuan dan ajukan pencairan di /affiliate/payout.",
+		Summary:  "Pantau klik, pesanan dari link referral Anda, saldo komisi, serta kelola rekening tujuan dan ajukan pencairan dana.",
+		Steps: []string{
+			"Silakan buka [Dashboard Afiliasi](/affiliate) untuk menyalin link referral dan memantau saldo komisi.",
+			"Buka [Halaman Rekening Tujuan](/affiliate/payout) untuk mengisi rekening bank/e-wallet dan mengajukan pencairan.",
+		},
+		Effects: []string{
+			"Pengajuan pencairan akan masuk ke daftar antrean Owner untuk diproses dan statusnya otomatis terbarui di halaman ini.",
+		},
 	},
 }
 
@@ -400,6 +581,27 @@ func appGuideAllowedRoutesForRole(role string) map[string]string {
 		out["/affiliate/payout"] = "Rekening Tujuan"
 	}
 	return out
+}
+
+// sanitizeInlineMarkdownLinks keeps only valid role-allowed internal markdown links
+// like [Halaman Katalog](/catalog) and strips unauthorized/external URLs down to plain text.
+func sanitizeInlineMarkdownLinks(text, role string) string {
+	allowed := appGuideAllowedRoutesForRole(role)
+	return appGuideMDLinkRe.ReplaceAllStringFunc(text, func(match string) string {
+		parts := appGuideMDLinkRe.FindStringSubmatch(match)
+		if len(parts) != 3 {
+			return match
+		}
+		label := strings.TrimSpace(parts[1])
+		rawURL := strings.TrimSpace(parts[2])
+		cleanPath := strings.TrimSpace(strings.Split(rawURL, "?")[0])
+		if strings.HasPrefix(cleanPath, "/") && !strings.HasPrefix(cleanPath, "//") {
+			if _, ok := allowed[cleanPath]; ok {
+				return "[" + label + "](" + cleanPath + ")"
+			}
+		}
+		return label
+	})
 }
 
 func appGuidePageTitleForPath(path string) string {
@@ -481,16 +683,16 @@ func appGuideQuickQuestionsForPath(role, currentPath string) []string {
 	switch {
 	case strings.HasPrefix(p, "/inbox"):
 		return []string{
-			"Gimana cara kirim QRIS dinamis manual dari HP?",
+			"Gimana cara kirim QRIS dinamis manual dari HP dan efeknya?",
 			"Kenapa AI tidak membalas chat klien tertentu?",
-			"Apa fungsi tombol Reset Memori dan Asisten AI Admin?",
+			"Apa fungsi tombol Reset Memori dan efeknya ke AI?",
 			"Bagaimana cara ACC atau tolak revisi lewat WA?",
 		}
 	case strings.HasPrefix(p, "/catalog"):
 		return []string{
-			"Cara menonaktifkan layanan yang stoknya kosong?",
+			"Bagaimana cara menambahkan katalog layanan dan apa efeknya?",
+			"Cara menonaktifkan layanan yang stoknya kosong dan efeknya?",
 			"Apa bedanya harga tetap dan harga fleksibel?",
-			"Bagaimana SOP Cek AI dibanding Cek Turnitin?",
 		}
 	case strings.HasPrefix(p, "/automation"), strings.HasPrefix(p, "/ai-tracking"), strings.HasPrefix(p, "/ai-usage"):
 		return []string{
@@ -506,7 +708,7 @@ func appGuideQuickQuestionsForPath(role, currentPath string) []string {
 		}
 	case strings.HasPrefix(p, "/storage"):
 		return []string{
-			"Bagaimana cara hapus massal file lama dengan aman?",
+			"Bagaimana cara hapus massal file lama dan apa efeknya?",
 			"Apakah file penting pesanan ikut terhapus?",
 		}
 	case strings.HasPrefix(p, "/settings"), strings.HasPrefix(p, "/integrations"):
@@ -517,9 +719,9 @@ func appGuideQuickQuestionsForPath(role, currentPath string) []string {
 		}
 	default:
 		return []string{
-			"Bagaimana cara kerja AI dan perintah ACC/TOLAK di WA?",
-			"Di mana cara mengaktifkan mode DND (Masa Kerja)?",
+			"Bagaimana cara menambahkan katalog layanan dan apa efeknya?",
 			"Gimana cara kirim QRIS dinamis manual dari HP?",
+			"Di mana cara mengaktifkan mode DND (Masa Kerja) dan efeknya?",
 			"Cara membersihkan file media di Manajemen Storage?",
 		}
 	}
@@ -661,38 +863,46 @@ func fallbackAppGuideAnswer(question string, topics []ai.AppGuideManualTopic, li
 	var b strings.Builder
 	routes := make([]ai.AppGuideRouteSuggestion, 0, 3)
 	if len(scored) == 0 {
-		b.WriteString("Saya belum menemukan topik persis untuk pertanyaan itu di panduan cepat. Coba sebutkan nama fitur atau kendalanya (mis. QRIS, DND, Katalog, Pelatihan AI, Tracking AI, atau Manajemen Storage).")
+		b.WriteString("Saya belum menemukan topik persis untuk pertanyaan itu di panduan cepat. Coba sebutkan nama fitur atau kendalanya (mis. Katalog, QRIS, DND, Pelatihan AI, Tracking AI, atau Manajemen Storage).")
 		if liveState.Role == "owner" {
 			routes = append(routes,
+				ai.AppGuideRouteSuggestion{Path: "/catalog", Label: "Katalog Layanan"},
 				ai.AppGuideRouteSuggestion{Path: "/inbox", Label: "Chat / Inbox"},
-				ai.AppGuideRouteSuggestion{Path: "/automation", Label: "AI & Otomasi"},
 				ai.AppGuideRouteSuggestion{Path: "/settings", Label: "Pengaturan"},
 			)
 		}
 		return ai.AppGuideResponse{
-			Answer:          b.String(),
-			SuggestedRoutes: sanitizeAppGuideRoutes(routes, liveState.Role),
+			Answer:            b.String(),
+			SuggestedRoutes:   sanitizeAppGuideRoutes(routes, liveState.Role),
 			FollowUpQuestions: appGuideQuickQuestionsForPath(liveState.Role, liveState.CurrentPath),
-			ModelID:         "app-guide-fallback",
+			ModelID:           "app-guide-fallback",
 		}
 	}
 
 	top := scored[0].topic
 	b.WriteString(fmt.Sprintf("**%s**\n%s", top.Title, top.Summary))
 	if len(top.Steps) > 0 {
-		b.WriteString("\n\nLangkah-langkah:\n")
+		b.WriteString("\n\n**Langkah-langkah:**\n")
 		for i, st := range top.Steps {
 			b.WriteString(fmt.Sprintf("%d. %s\n", i+1, st))
 		}
+	} else if top.Route != "" {
+		b.WriteString(fmt.Sprintf("\n\n**Langkah-langkah:**\n1. Silakan buka [Halaman %s](%s).\n", top.Title, top.Route))
+	}
+	if len(top.Effects) > 0 {
+		b.WriteString("\n**Efek / Dampak di Aplikasi:**\n")
+		for _, ef := range top.Effects {
+			b.WriteString("• " + ef + "\n")
+		}
 	}
 	if len(top.Tips) > 0 {
-		b.WriteString("\nCatatan:\n")
+		b.WriteString("\n**Catatan:**\n")
 		for _, tp := range top.Tips {
 			b.WriteString("• " + tp + "\n")
 		}
 	}
 	if liveState.Role == "owner" && (strings.Contains(qNorm, "tidak membalas") || strings.Contains(qNorm, "mati") || strings.Contains(qNorm, "qris") || strings.Contains(qNorm, "owner")) {
-		b.WriteString("\nStatus cepat workspace saat ini:\n")
+		b.WriteString("\n**Status cepat workspace saat ini:**\n")
 		b.WriteString(fmt.Sprintf("• AI Global: %s (%s)\n", boolLabelID(liveState.AIGlobalEnabled, "Aktif", "Nonaktif"), nonEmptyStr(liveState.AIMode, "-")))
 		b.WriteString(fmt.Sprintf("• Gateway WA: %s\n", boolLabelID(liveState.GatewayConnected, "Terhubung", "Terputus")))
 		b.WriteString(fmt.Sprintf("• QRIS Statis: %s\n", boolLabelID(liveState.QRISEnabled, "Aktif", "Belum diatur")))
@@ -707,8 +917,9 @@ func fallbackAppGuideAnswer(question string, topics []ai.AppGuideManualTopic, li
 			})
 		}
 	}
+	answer := sanitizeInlineMarkdownLinks(strings.TrimSpace(b.String()), liveState.Role)
 	return ai.AppGuideResponse{
-		Answer:            strings.TrimSpace(b.String()),
+		Answer:            answer,
 		SuggestedRoutes:   sanitizeAppGuideRoutes(routes, liveState.Role),
 		FollowUpQuestions: appGuideQuickQuestionsForPath(liveState.Role, top.Route),
 		ModelID:           "app-guide-fallback",
@@ -720,6 +931,87 @@ func boolLabelID(v bool, yes, no string) string {
 		return yes
 	}
 	return no
+}
+
+func (s *Server) listAppGuideMessagesForUser(ctx context.Context, userID uuid.UUID, limit int) ([]appGuideMessageDTO, error) {
+	if s.pool == nil || userID == uuid.Nil {
+		return []appGuideMessageDTO{}, nil
+	}
+	s.ensureAppGuideMessagesTable(ctx)
+	if limit <= 0 || limit > 200 {
+		limit = 80
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, role, content, source, suggested_routes, follow_up_questions,
+		       model_id, tokens_in, tokens_out, cost_idr, current_path, created_at
+		FROM (
+			SELECT id, role, content, source, suggested_routes, follow_up_questions,
+			       model_id, tokens_in, tokens_out, cost_idr, current_path, created_at
+			FROM app_guide_messages
+			WHERE user_id = $1
+			ORDER BY created_at DESC
+			LIMIT $2
+		) sub
+		ORDER BY created_at ASC
+	`, userID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]appGuideMessageDTO, 0)
+	for rows.Next() {
+		var m appGuideMessageDTO
+		var rawRoutes, rawFollow []byte
+		if err := rows.Scan(
+			&m.ID, &m.Role, &m.Content, &m.Source, &rawRoutes, &rawFollow,
+			&m.ModelID, &m.TokensIn, &m.TokensOut, &m.CostIDR, &m.CurrentPath, &m.CreatedAt,
+		); err != nil {
+			continue
+		}
+		if len(rawRoutes) > 0 {
+			_ = json.Unmarshal(rawRoutes, &m.SuggestedRoutes)
+		}
+		if len(rawFollow) > 0 {
+			_ = json.Unmarshal(rawFollow, &m.FollowUpQuestions)
+		}
+		out = append(out, m)
+	}
+	return out, nil
+}
+
+func (s *Server) insertAppGuideMessage(ctx context.Context, userID uuid.UUID, m appGuideMessageDTO) (uuid.UUID, error) {
+	if s.pool == nil || userID == uuid.Nil {
+		return uuid.Nil, nil
+	}
+	s.ensureAppGuideMessagesTable(ctx)
+	id := m.ID
+	if id == uuid.Nil {
+		id = uuid.New()
+	}
+	rb, _ := json.Marshal(m.SuggestedRoutes)
+	if len(m.SuggestedRoutes) == 0 {
+		rb = []byte("[]")
+	}
+	fb, _ := json.Marshal(m.FollowUpQuestions)
+	if len(m.FollowUpQuestions) == 0 {
+		fb = []byte("[]")
+	}
+	src := strings.TrimSpace(m.Source)
+	if src == "" {
+		src = "ai_live"
+	}
+	ts := m.CreatedAt
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO app_guide_messages (
+			id, user_id, role, content, source, suggested_routes, follow_up_questions,
+			model_id, tokens_in, tokens_out, cost_idr, current_path, created_at
+		) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8,$9,$10,$11,$12,$13)
+	`, id, userID, m.Role, m.Content, src, string(rb), string(fb),
+		m.ModelID, m.TokensIn, m.TokensOut, m.CostIDR, m.CurrentPath, ts)
+	return id, err
 }
 
 func (s *Server) handleGetAppGuideMeta(w http.ResponseWriter, r *http.Request) {
@@ -739,6 +1031,35 @@ func (s *Server) handleGetAppGuideMeta(w http.ResponseWriter, r *http.Request) {
 		"topics":             topics,
 		"live_state":         liveState,
 	})
+}
+
+func (s *Server) handleListAppGuideMessages(w http.ResponseWriter, r *http.Request) {
+	u, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		return
+	}
+	items, err := s.listAppGuideMessagesForUser(r.Context(), u.UserID, 100)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []appGuideMessageDTO{}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleClearAppGuideMessages(w http.ResponseWriter, r *http.Request) {
+	u, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		return
+	}
+	s.ensureAppGuideMessagesTable(r.Context())
+	_, err := s.pool.Exec(r.Context(), `DELETE FROM app_guide_messages WHERE user_id = $1`, u.UserID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "db_error"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "cleared"})
 }
 
 func (s *Server) handleAskAppGuide(w http.ResponseWriter, r *http.Request) {
@@ -766,39 +1087,76 @@ func (s *Server) handleAskAppGuide(w http.ResponseWriter, r *http.Request) {
 		question = string([]rune(question)[:1500])
 	}
 
+	// Build conversation history from persistent DB messages first (fallback to client payload).
 	hist := make([]ai.AppGuideHistoryTurn, 0, 8)
-	start := len(body.History) - 8
-	if start < 0 {
-		start = 0
-	}
-	for _, h := range body.History[start:] {
-		role := strings.ToLower(strings.TrimSpace(h.Role))
-		if role != "user" && role != "assistant" {
-			continue
+	if stored, err := s.listAppGuideMessagesForUser(r.Context(), u.UserID, 8); err == nil && len(stored) > 0 {
+		for _, m := range stored {
+			hist = append(hist, ai.AppGuideHistoryTurn{Role: m.Role, Content: trimRunesMax(m.Content, 700)})
 		}
-		cnt := strings.TrimSpace(h.Content)
-		if cnt == "" {
-			continue
+	} else {
+		start := len(body.History) - 8
+		if start < 0 {
+			start = 0
 		}
-		hist = append(hist, ai.AppGuideHistoryTurn{Role: role, Content: trimRunesMax(cnt, 700)})
+		for _, h := range body.History[start:] {
+			role := strings.ToLower(strings.TrimSpace(h.Role))
+			if role != "user" && role != "assistant" {
+				continue
+			}
+			cnt := strings.TrimSpace(h.Content)
+			if cnt == "" {
+				continue
+			}
+			hist = append(hist, ai.AppGuideHistoryTurn{Role: role, Content: trimRunesMax(cnt, 700)})
+		}
 	}
 
 	topics := appGuideTopicsForRole(u.Role)
 	liveState := s.buildAppGuideLiveState(r.Context(), u, body.CurrentPath, body.BrandID)
 
+	now := time.Now().UTC()
+	userMsgID, _ := s.insertAppGuideMessage(r.Context(), u.UserID, appGuideMessageDTO{
+		Role:        "user",
+		Content:     question,
+		Source:      "user",
+		CurrentPath: liveState.CurrentPath,
+		CreatedAt:   now,
+	})
+
+	replyAndPersist := func(ans, src, modelID string, routes []ai.AppGuideRouteSuggestion, followUps []string, tokIn, tokOut int, cost int64) {
+		safeAns := sanitizeInlineMarkdownLinks(ans, u.Role)
+		safeRoutes := sanitizeAppGuideRoutes(routes, u.Role)
+		asstMsgID, _ := s.insertAppGuideMessage(r.Context(), u.UserID, appGuideMessageDTO{
+			Role:              "assistant",
+			Content:           safeAns,
+			Source:            src,
+			SuggestedRoutes:   safeRoutes,
+			FollowUpQuestions: followUps,
+			ModelID:           modelID,
+			TokensIn:          tokIn,
+			TokensOut:         tokOut,
+			CostIDR:           cost,
+			CurrentPath:       liveState.CurrentPath,
+			CreatedAt:         now.Add(1 * time.Millisecond),
+		})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"user_message_id":      userMsgID,
+			"assistant_message_id": asstMsgID,
+			"answer":               safeAns,
+			"suggested_routes":     safeRoutes,
+			"follow_up_questions":  followUps,
+			"source":               src,
+			"model_id":             modelID,
+			"tokens_in":            tokIn,
+			"tokens_out":           tokOut,
+			"cost_idr":             cost,
+		})
+	}
+
 	eff := s.loadEffectiveAIConfig(r.Context())
 	if strings.TrimSpace(eff.BaseURL) == "" || strings.TrimSpace(eff.APIKey) == "" || strings.TrimSpace(eff.Model) == "" {
 		fb := fallbackAppGuideAnswer(question, topics, liveState)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"answer":              fb.Answer,
-			"suggested_routes":    fb.SuggestedRoutes,
-			"follow_up_questions": fb.FollowUpQuestions,
-			"source":              "manual_fallback",
-			"model_id":            fb.ModelID,
-			"tokens_in":           0,
-			"tokens_out":          0,
-			"cost_idr":            0,
-		})
+		replyAndPersist(fb.Answer, "manual_fallback", fb.ModelID, fb.SuggestedRoutes, fb.FollowUpQuestions, 0, 0, 0)
 		return
 	}
 
@@ -816,7 +1174,7 @@ func (s *Server) handleAskAppGuide(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.recordAIUsage(r.Context(), aiUsageRecord{
 			ModelID:       eff.Model,
-			PromptVersion: "app-guide-v1",
+			PromptVersion: "app-guide-v2",
 			UsagePurpose:  "app_guide",
 			UsageDetail:   "AI Guide gagal: " + question,
 			Intent:        "app_guide_error",
@@ -825,20 +1183,10 @@ func (s *Server) handleAskAppGuide(w http.ResponseWriter, r *http.Request) {
 			ErrorMessage:  err.Error(),
 		})
 		fb := fallbackAppGuideAnswer(question, topics, liveState)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"answer":              fb.Answer,
-			"suggested_routes":    fb.SuggestedRoutes,
-			"follow_up_questions": fb.FollowUpQuestions,
-			"source":              "manual_fallback",
-			"model_id":            fb.ModelID,
-			"tokens_in":           0,
-			"tokens_out":          0,
-			"cost_idr":            0,
-		})
+		replyAndPersist(fb.Answer, "manual_fallback", fb.ModelID, fb.SuggestedRoutes, fb.FollowUpQuestions, 0, 0, 0)
 		return
 	}
 
-	safeRoutes := sanitizeAppGuideRoutes(resp.SuggestedRoutes, u.Role)
 	var brandUUID uuid.UUID
 	if bs := strings.TrimSpace(body.BrandID); bs != "" && bs != "all" {
 		brandUUID, _ = uuid.Parse(bs)
@@ -846,7 +1194,7 @@ func (s *Server) handleAskAppGuide(w http.ResponseWriter, r *http.Request) {
 	s.recordAIUsage(r.Context(), aiUsageRecord{
 		BrandID:       brandUUID,
 		ModelID:       resp.ModelID,
-		PromptVersion: "app-guide-v1",
+		PromptVersion: "app-guide-v2",
 		UsagePurpose:  "app_guide",
 		UsageDetail:   "Tanya AI Guide (" + liveState.CurrentPageTitle + "): " + question,
 		Intent:        "app_guide",
@@ -858,14 +1206,5 @@ func (s *Server) handleAskAppGuide(w http.ResponseWriter, r *http.Request) {
 		Status:        "sent",
 	})
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"answer":              resp.Answer,
-		"suggested_routes":    safeRoutes,
-		"follow_up_questions": resp.FollowUpQuestions,
-		"source":              "ai_live",
-		"model_id":            resp.ModelID,
-		"tokens_in":           resp.TokensIn,
-		"tokens_out":          resp.TokensOut,
-		"cost_idr":            resp.CostIDR,
-	})
+	replyAndPersist(resp.Answer, "ai_live", resp.ModelID, resp.SuggestedRoutes, resp.FollowUpQuestions, resp.TokensIn, resp.TokensOut, resp.CostIDR)
 }

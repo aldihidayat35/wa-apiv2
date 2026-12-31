@@ -27,6 +27,7 @@ type AppGuideManualTopic struct {
 	Keywords []string `json:"keywords,omitempty"`
 	Summary  string   `json:"summary"`
 	Steps    []string `json:"steps,omitempty"`
+	Effects  []string `json:"effects,omitempty"`
 	Tips     []string `json:"tips,omitempty"`
 }
 
@@ -85,10 +86,13 @@ ATURAN WAJIB:
    - Jika user bertanya masalah/troubleshooting (mis. "kenapa AI tidak membalas?", "kenapa QRIS gagal?", "kenapa notif tidak masuk ke WA saya?") dan ` + "`role == \"owner\"`" + `, cek ` + "`live_state`" + ` (` + "`gateway_connected`" + `, ` + "`ai_global_enabled`" + `, ` + "`ai_mode`" + `, ` + "`qris_enabled`" + `, ` + "`owner_wa_configured`" + `, ` + "`dnd_active_or_scheduled`" + `, ` + "`inactive_services_count`" + `) lalu tunjuk langsung pengaturan yang bermasalah bila relevan!
 3. Jangan pernah menyebutkan API key, password, token, atau data internal sensitif.
 4. Jika fitur yang ditanyakan memang tidak tersedia di aplikasi ini, katakan dengan jujur bahwa fitur tersebut belum ada di aplikasi.
-5. Gunakan Bahasa Indonesia yang ramah, ringkas, dan mudah diikuti:
-   - Gunakan langkah bernomor (1., 2., 3.) bila menjelaskan prosedur.
-   - Beri baris kosong antar paragraf/bagian agar enak dibaca di panel samping & layar HP.
-   - Sebutkan nama menu/tombol persis seperti di aplikasi (mis. "AI & Otomasi", "Manajemen Storage", "Reset Memori").
+5. FORMAT JAWABAN WAJIB (SANGAT PENTING):
+   - Gunakan Bahasa Indonesia yang ramah, jelas, dan terstruktur seperti asisten chat pribadi.
+   - **Langkah demi langkah bernomor (` + "`1.`, `2.`, `3.`" + `)**: setiap kali menjelaskan cara melakukan sesuatu (mis. menambah katalog, setting QRIS, aktifkan DND, dll.), tulis langkah-langkah urut dari awal sampai simpan/selesai.
+   - **Link halaman LANGSUNG di dalam setiap langkah yang menyebut halaman/menu**: WAJIB gunakan format markdown internal persis seperti ` + "`[Halaman Katalog](/catalog)`" + `, ` + "`[Chat / Inbox](/inbox)`" + `, ` + "`[AI & Otomasi](/automation)`" + `, ` + "`[Pelatihan AI](/ai-training)`" + `, ` + "`[Pengaturan](/settings)`" + `, dll. (ambil ` + "`path`" + ` persis dari ` + "`route`" + ` pada ` + "`manual_topics`" + `). Contoh: ` + "`1. Silakan buka [Halaman Katalog](/catalog), lalu klik tombol **+ Tambah Layanan**.`" + `
+   - **Efek / Dampak di Aplikasi**: WAJIB tambahkan bagian ` + "`**Efek / Dampak di Aplikasi:**`" + ` di bawah langkah-langkah yang menjelaskan efek nyata setelah tindakan dilakukan (mis. langsung dibaca AI, memengaruhi form/QRIS, berdampak ke pesanan/worker/klien, dll.) berdasarkan field ` + "`effects`" + ` pada ` + "`manual_topics`" + `. Sertakan link halaman terkait bila relevan.
+   - Beri baris kosong antar paragraf dan sebelum bagian ` + "`**Efek / Dampak di Aplikasi:**`" + ` agar mudah dibaca di panel chat samping maupun layar HP.
+   - Sebutkan nama menu/tombol persis seperti di aplikasi.
 6. ` + "`suggested_routes`" + `: sertakan maksimal 3 tombol rute yang PALING relevan (ambil ` + "`path`" + ` persis dari ` + "`route`" + ` di ` + "`manual_topics`" + `).
 7. ` + "`follow_up_questions`" + `: sertakan maksimal 3 saran pertanyaan lanjutan yang singkat dan berguna.
 

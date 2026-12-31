@@ -14,6 +14,18 @@ import (
 	"github.com/projekgowa/app/internal/auth"
 )
 
+func ensureTestGuideOwner(t *testing.T, pool interface {
+	QueryRow(context.Context, string, ...any) interface{ Scan(...any) error }
+}) *auth.Principal {
+	t.Helper()
+	var uid uuid.UUID
+	var email, fullName string
+	if err := pool.QueryRow(context.Background(), `SELECT id, email, full_name FROM users WHERE role='owner' ORDER BY created_at ASC LIMIT 1`).Scan(&uid, &email, &fullName); err != nil {
+		t.Fatalf("expected seeded owner user in test DB: %v", err)
+	}
+	return &auth.Principal{UserID: uid, Role: "owner", Email: email, FullName: fullName}
+}
+
 func TestAppGuideRoleIsolationAndRouteWhitelist(t *testing.T) {
 	ownerTopics := appGuideTopicsForRole("owner")
 	workerTopics := appGuideTopicsForRole("worker")
@@ -49,13 +61,33 @@ func TestAppGuideRoleIsolationAndRouteWhitelist(t *testing.T) {
 	if got := sanitizeAppGuideRoutes(dirtyRoutes, "owner"); len(got) != 3 {
 		t.Fatalf("expected owner allowed 3 valid whitelisted routes, got %+v", got)
 	}
+
+	rawMD := "Buka [Halaman Katalog](/catalog), cek [Pengaturan](/settings), atau [Phish](https://evil.example) dan [Bad](/unknown)."
+	ownerClean := sanitizeInlineMarkdownLinks(rawMD, "owner")
+	if !strings.Contains(ownerClean, "[Halaman Katalog](/catalog)") || !strings.Contains(ownerClean, "[Pengaturan](/settings)") {
+		t.Fatalf("owner should keep valid internal links, got %q", ownerClean)
+	}
+	if strings.Contains(ownerClean, "https://evil.example") || strings.Contains(ownerClean, "/unknown") {
+		t.Fatalf("external/invalid links must be stripped, got %q", ownerClean)
+	}
+	workerClean := sanitizeInlineMarkdownLinks(rawMD, "worker")
+	if strings.Contains(workerClean, "/catalog") || strings.Contains(workerClean, "/settings") {
+		t.Fatalf("worker must NOT keep owner-only inline links, got %q", workerClean)
+	}
 }
 
-func TestAppGuideMetaAndFallbackAsk(t *testing.T) {
+func TestAppGuideMetaFallbackPersistenceAndEffects(t *testing.T) {
 	srv, pool, _, _, _ := setupTestServer(t)
 	ctx := context.Background()
+	srv.ensureAppGuideMessagesTable(ctx)
 
-	// Temporarily clear AI settings so fallback runs deterministically.
+	var ownerID uuid.UUID
+	var ownerEmail, ownerName string
+	if err := pool.QueryRow(ctx, `SELECT id, email, full_name FROM users WHERE role='owner' ORDER BY created_at ASC LIMIT 1`).Scan(&ownerID, &ownerEmail, &ownerName); err != nil {
+		t.Fatalf("load seeded owner: %v", err)
+	}
+	owner := &auth.Principal{UserID: ownerID, Role: "owner", Email: ownerEmail, FullName: ownerName}
+
 	saved := make(map[string]string)
 	for _, k := range []string{"ai_global_enabled", "ai_mode", "ai_base_url", "ai_api_key", "ai_model"} {
 		var raw []byte
@@ -66,8 +98,10 @@ func TestAppGuideMetaAndFallbackAsk(t *testing.T) {
 	}
 	prevKey := srv.cfg.AIAPIKey
 	srv.cfg.AIAPIKey = ""
+	_, _ = pool.Exec(ctx, `DELETE FROM app_guide_messages WHERE user_id=$1`, ownerID)
 	t.Cleanup(func() {
 		srv.cfg.AIAPIKey = prevKey
+		_, _ = pool.Exec(ctx, `DELETE FROM app_guide_messages WHERE user_id=$1`, ownerID)
 		for k, raw := range saved {
 			_, _ = pool.Exec(ctx, `
 				INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2::jsonb, NOW())
@@ -76,9 +110,7 @@ func TestAppGuideMetaAndFallbackAsk(t *testing.T) {
 		}
 	})
 
-	owner := &auth.Principal{UserID: uuid.New(), Role: "owner", Email: "owner@test.local", FullName: "Owner"}
-
-	// 1. Meta endpoint on /inbox returns contextual quick questions & live_state
+	// 1. Meta endpoint on /inbox returns contextual quick questions
 	mReq := httptest.NewRequest(http.MethodGet, "/api/v1/ai/guide/meta?path=/inbox", nil)
 	mReq = mReq.WithContext(auth.WithPrincipal(mReq.Context(), owner))
 	mRec := httptest.NewRecorder()
@@ -98,7 +130,7 @@ func TestAppGuideMetaAndFallbackAsk(t *testing.T) {
 		t.Fatalf("unexpected meta: %+v", meta)
 	}
 
-	// 2. Ask fallback questions
+	// 2. Ask exact user scenario: "bagaimana untuk menambahkan katalog"
 	ask := func(q, path string) (string, string, []ai.AppGuideRouteSuggestion) {
 		b, _ := json.Marshal(map[string]any{"question": q, "current_path": path})
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/ai/guide/ask", bytes.NewReader(b))
@@ -119,23 +151,68 @@ func TestAppGuideMetaAndFallbackAsk(t *testing.T) {
 		return out.Answer, out.Source, out.SuggestedRoutes
 	}
 
-	ans1, src1, rts1 := ask("cara kirim qris manual dari hp", "/inbox")
-	if src1 != "manual_fallback" || !strings.Contains(ans1, "#pay") || len(rts1) == 0 {
-		t.Fatalf("expected #pay guidance & route, got src=%q routes=%+v ans=%q", src1, rts1, ans1)
+	catAns, catSrc, catRoutes := ask("bagaimana untuk menambahkan katalog", "/dashboard")
+	if catSrc != "manual_fallback" {
+		t.Fatalf("expected manual_fallback, got %q", catSrc)
 	}
-	ans2, _, _ := ask("cara aktifkan mode dnd", "/dashboard")
-	if !strings.Contains(strings.ToLower(ans2), "masa kerja") && !strings.Contains(strings.ToLower(ans2), "dnd") {
-		t.Fatalf("expected DND guidance, got %q", ans2)
+	if !strings.Contains(catAns, "[Halaman Katalog](/catalog)") {
+		t.Fatalf("expected inline link [Halaman Katalog](/catalog), got %q", catAns)
 	}
-	ans3, _, rts3 := ask("cara hapus media storage", "/storage")
-	if !strings.Contains(strings.ToLower(ans3), "storage") || len(rts3) == 0 || rts3[0].Path != "/storage" {
-		t.Fatalf("expected storage guidance & /storage route, got routes=%+v ans=%q", rts3, ans3)
+	if !strings.Contains(catAns, "Efek / Dampak di Aplikasi") {
+		t.Fatalf("expected Effects section in answer, got %q", catAns)
+	}
+	if len(catRoutes) == 0 || catRoutes[0].Path != "/catalog" {
+		t.Fatalf("expected /catalog suggested route, got %+v", catRoutes)
+	}
+
+	// 3. Verify chat history persists across drawer close/reopen via GET /api/v1/ai/guide/messages
+	listReq := httptest.NewRequest(http.MethodGet, "/api/v1/ai/guide/messages", nil)
+	listReq = listReq.WithContext(auth.WithPrincipal(listReq.Context(), owner))
+	listRec := httptest.NewRecorder()
+	srv.handleListAppGuideMessages(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("list status=%d body=%s", listRec.Code, listRec.Body.String())
+	}
+	var listOut struct {
+		Items []appGuideMessageDTO `json:"items"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listOut); err != nil {
+		t.Fatalf("unmarshal list: %v", err)
+	}
+	if len(listOut.Items) != 2 || listOut.Items[0].Role != "user" || listOut.Items[1].Role != "assistant" {
+		t.Fatalf("expected 2 persisted messages (user + assistant), got %+v", listOut.Items)
+	}
+	if !strings.Contains(listOut.Items[1].Content, "[Halaman Katalog](/catalog)") {
+		t.Fatalf("expected persisted assistant message to retain inline link, got %q", listOut.Items[1].Content)
+	}
+
+	// 4. Verify DELETE /api/v1/ai/guide/messages clears persisted history cleanly
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/v1/ai/guide/messages", nil)
+	delReq = delReq.WithContext(auth.WithPrincipal(delReq.Context(), owner))
+	delRec := httptest.NewRecorder()
+	srv.handleClearAppGuideMessages(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("delete status=%d body=%s", delRec.Code, delRec.Body.String())
+	}
+	listRec2 := httptest.NewRecorder()
+	srv.handleListAppGuideMessages(listRec2, listReq)
+	_ = json.Unmarshal(listRec2.Body.Bytes(), &listOut)
+	if len(listOut.Items) != 0 {
+		t.Fatalf("expected 0 messages after reset, got %d", len(listOut.Items))
 	}
 }
 
 func TestAppGuideLiveLLMAndUsageLogging(t *testing.T) {
 	srv, pool, _, _, _ := setupTestServer(t)
 	ctx := context.Background()
+	srv.ensureAppGuideMessagesTable(ctx)
+
+	var ownerID uuid.UUID
+	var ownerEmail, ownerName string
+	if err := pool.QueryRow(ctx, `SELECT id, email, full_name FROM users WHERE role='owner' ORDER BY created_at ASC LIMIT 1`).Scan(&ownerID, &ownerEmail, &ownerName); err != nil {
+		t.Fatalf("load seeded owner: %v", err)
+	}
+	owner := &auth.Principal{UserID: ownerID, Role: "owner", Email: ownerEmail, FullName: ownerName}
 
 	mockAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -143,7 +220,7 @@ func TestAppGuideLiveLLMAndUsageLogging(t *testing.T) {
 			"choices": []map[string]any{
 				{
 					"message": map[string]any{
-						"content": `{"answer":"1. Buka menu Katalog.\n2. Matikan toggle aktif pada layanan yang kosong.","suggested_routes":[{"path":"/catalog","label":"Katalog"},{"path":"/illegal-route","label":"Bad"}],"follow_up_questions":["Bagaimana SOP Cek AI?"]}`,
+						"content": `{"answer":"1. Silakan buka [Halaman Katalog](/catalog), lalu klik **+ Tambah Layanan**.\n2. Cek juga [Evil](https://evil.example).\n\n**Efek / Dampak di Aplikasi:**\n• Layanan langsung dibaca AI.","suggested_routes":[{"path":"/catalog","label":"Katalog"},{"path":"/illegal-route","label":"Bad"}],"follow_up_questions":["Bagaimana SOP Cek AI?"]}`,
 					},
 				},
 			},
@@ -170,10 +247,12 @@ func TestAppGuideLiveLLMAndUsageLogging(t *testing.T) {
 	srv.cfg.AIBaseURL = mockAI.URL
 	srv.cfg.AIAPIKey = "test-guide-key"
 	srv.cfg.AIModel = "glm-5.3-flash"
+	_, _ = pool.Exec(ctx, `DELETE FROM app_guide_messages WHERE user_id=$1`, ownerID)
 
 	t.Cleanup(func() {
 		srv.cfg.AIBaseURL, srv.cfg.AIAPIKey, srv.cfg.AIModel = prevURL, prevKey, prevModel
 		srv.cfg.AIGlobalEnabled, srv.cfg.AIMode = prevEnabled, prevMode
+		_, _ = pool.Exec(ctx, `DELETE FROM app_guide_messages WHERE user_id=$1`, ownerID)
 		_, _ = pool.Exec(ctx, `DELETE FROM ai_runs WHERE usage_purpose='app_guide'`)
 		for k, raw := range saved {
 			_, _ = pool.Exec(ctx, `
@@ -183,11 +262,9 @@ func TestAppGuideLiveLLMAndUsageLogging(t *testing.T) {
 		}
 	})
 
-	owner := &auth.Principal{UserID: uuid.New(), Role: "owner", Email: "owner@test.local", FullName: "Owner"}
 	b, _ := json.Marshal(map[string]any{
-		"question":     "Cara menonaktifkan layanan yang stoknya kosong?",
+		"question":     "Cara menambahkan katalog layanan?",
 		"current_path": "/catalog",
-		"history":      []map[string]string{{"role": "user", "content": "halo"}, {"role": "assistant", "content": "hai"}},
 	})
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/ai/guide/ask", bytes.NewReader(b))
 	req = req.WithContext(auth.WithPrincipal(req.Context(), owner))
@@ -211,11 +288,18 @@ func TestAppGuideLiveLLMAndUsageLogging(t *testing.T) {
 	if out.Source != "ai_live" || out.TokensIn != 320 || out.TokensOut != 90 {
 		t.Fatalf("unexpected live response: %+v", out)
 	}
+	if !strings.Contains(out.Answer, "[Halaman Katalog](/catalog)") || strings.Contains(out.Answer, "https://evil.example") {
+		t.Fatalf("expected inline link kept & evil link stripped, got %q", out.Answer)
+	}
 	if len(out.SuggestedRoutes) != 1 || out.SuggestedRoutes[0].Path != "/catalog" {
 		t.Fatalf("expected only /catalog after whitelist sanitization, got %+v", out.SuggestedRoutes)
 	}
 	var cnt int
 	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM ai_runs WHERE usage_purpose='app_guide' AND tokens_in=320 AND tokens_out=90`).Scan(&cnt); err != nil || cnt != 1 {
 		t.Fatalf("expected 1 ai_runs usage row for app_guide, got cnt=%d err=%v", cnt, err)
+	}
+	var msgCnt int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM app_guide_messages WHERE user_id=$1`, ownerID).Scan(&msgCnt); err != nil || msgCnt != 2 {
+		t.Fatalf("expected 2 persisted messages in app_guide_messages, got %d err=%v", msgCnt, err)
 	}
 }

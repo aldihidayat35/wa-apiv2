@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom';
 import {
   ArrowRight,
+  ArrowUpRight,
   BookOpen,
   Compass,
   Loader2,
@@ -72,20 +73,60 @@ interface GuideMessage {
   created_at: string;
 }
 
-const STORAGE_KEY = 'catchat_ai_guide_history_v1';
+function storageKeyForUser(userId?: string) {
+  return `catchat_ai_guide_history_v2_${userId || 'anon'}`;
+}
 
-function loadStoredMessages(): GuideMessage[] {
+function loadStoredMessages(userId?: string): GuideMessage[] {
   try {
-    const raw = sessionStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(storageKeyForUser(userId));
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.slice(-30) : [];
+    return Array.isArray(parsed) ? parsed.slice(-80) : [];
   } catch {
     return [];
   }
 }
 
-function renderFormattedText(text: string) {
+function renderInlineTokens(line: string, onNavigate: (path: string) => void) {
+  const tokenRe = /(\[[^\]]+\]\(\/[^)\s]+\)|\*\*[^*]+\*\*|`[^`]+`)/g;
+  const parts = line.split(tokenRe);
+  return parts.map((part, pIdx) => {
+    if (!part) return null;
+    const linkMatch = /^\[([^\]]+)\]\((\/[^)\s]+)\)$/.exec(part);
+    if (linkMatch) {
+      const [, label, path] = linkMatch;
+      return (
+        <button
+          key={pIdx}
+          type="button"
+          onClick={() => onNavigate(path)}
+          className="mx-0.5 inline-flex items-center gap-0.5 rounded-[7px] border-[1.5px] border-ink bg-mint px-1.5 py-0.5 align-baseline text-[11px] font-black leading-tight text-ink transition-colors hover:bg-lemon"
+        >
+          <span>{label}</span>
+          <ArrowUpRight className="h-3 w-3 shrink-0" strokeWidth={2.7} />
+        </button>
+      );
+    }
+    if (part.startsWith('**') && part.endsWith('**')) {
+      return (
+        <strong key={pIdx} className="font-black text-ink">
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    if (part.startsWith('`') && part.endsWith('`')) {
+      return (
+        <code key={pIdx} className="rounded bg-paper-muted px-1 py-0.5 font-mono text-[11px] font-bold text-ink">
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    return <React.Fragment key={pIdx}>{part}</React.Fragment>;
+  });
+}
+
+function renderFormattedText(text: string, onNavigate: (path: string) => void) {
   const blocks = text.split(/\n{2,}/);
   return (
     <div className="space-y-2">
@@ -93,22 +134,11 @@ function renderFormattedText(text: string) {
         const lines = block.split('\n');
         return (
           <div key={bIdx} className="space-y-1">
-            {lines.map((line, lIdx) => {
-              const parts = line.split(/(\*\*[^*]+\*\*)/g);
-              return (
-                <p key={lIdx} className="whitespace-pre-wrap break-words text-[13px] font-semibold leading-relaxed">
-                  {parts.map((part, pIdx) =>
-                    part.startsWith('**') && part.endsWith('**') ? (
-                      <strong key={pIdx} className="font-black text-ink">
-                        {part.slice(2, -2)}
-                      </strong>
-                    ) : (
-                      <React.Fragment key={pIdx}>{part}</React.Fragment>
-                    )
-                  )}
-                </p>
-              );
-            })}
+            {lines.map((line, lIdx) => (
+              <p key={lIdx} className="whitespace-pre-wrap break-words text-[13px] font-semibold leading-relaxed">
+                {renderInlineTokens(line, onNavigate)}
+              </p>
+            ))}
           </div>
         );
       })}
@@ -131,7 +161,8 @@ export function AIGuideDrawer({
   const [tab, setTab] = useState<'ask' | 'map'>('ask');
   const [meta, setMeta] = useState<GuideMetaResponse | null>(null);
   const [loadingMeta, setLoadingMeta] = useState(false);
-  const [messages, setMessages] = useState<GuideMessage[]>(() => loadStoredMessages());
+  const [messages, setMessages] = useState<GuideMessage[]>(() => loadStoredMessages(user?.id));
+  const [loadingHistory, setLoadingHistory] = useState(false);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [search, setSearch] = useState('');
@@ -140,13 +171,38 @@ export function AIGuideDrawer({
   const endRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
 
+  // Sync localStorage cache keyed by user ID so history stays instantly visible on reopen.
   useEffect(() => {
     try {
-      sessionStorage.setItem(STORAGE_KEY, JSON.stringify(messages.slice(-30)));
+      localStorage.setItem(storageKeyForUser(user?.id), JSON.stringify(messages.slice(-80)));
     } catch {
       // ignore storage quota errors
     }
-  }, [messages]);
+  }, [messages, user?.id]);
+
+  // Reload user cache when switching account.
+  useEffect(() => {
+    setMessages(loadStoredMessages(user?.id));
+  }, [user?.id]);
+
+  // Sync authoritative persistent chat history from DB whenever drawer opens.
+  useEffect(() => {
+    if (!open || !user) return;
+    let active = true;
+    setLoadingHistory(true);
+    apiFetch<{ items: GuideMessage[] }>('/api/v1/ai/guide/messages')
+      .then((res) => {
+        if (!active || !Array.isArray(res.items)) return;
+        setMessages(res.items);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setLoadingHistory(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, user]);
 
   const fetchMeta = useCallback(() => {
     if (!open || !user) return;
@@ -258,12 +314,17 @@ export function AIGuideDrawer({
     onClose();
   };
 
-  const handleResetChat = () => {
+  const handleResetChat = async () => {
     setMessages([]);
     try {
-      sessionStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem(storageKeyForUser(user?.id));
     } catch {
       // ignore
+    }
+    try {
+      await apiFetch('/api/v1/ai/guide/messages', { method: 'DELETE' });
+    } catch {
+      // ignore transient errors; local state already cleared
     }
   };
 
@@ -418,14 +479,20 @@ export function AIGuideDrawer({
         {tab === 'ask' ? (
           <>
             <div className="no-scrollbar flex-1 space-y-3 overflow-y-auto px-4 py-4">
-              {messages.length === 0 ? (
+              {loadingHistory && messages.length === 0 && (
+                <div className="flex items-center gap-2 py-2 text-xs font-bold text-ink/60">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Memuat riwayat chat tersimpan…
+                </div>
+              )}
+              {messages.length === 0 && !loadingHistory ? (
                 <div className="space-y-3">
                   <div className="rounded-[16px] border-2 border-ink bg-mint-soft/55 p-3.5 shadow-pop-sm">
                     <div className="text-sm font-black text-ink">
                       Bingung pakai fitur di {appName}? Tanya aja di sini!
                     </div>
                     <p className="mt-1 text-xs font-semibold leading-relaxed text-ink/80">
-                      Saya membaca panduan resmi aplikasi dan status konfigurasi Anda secara langsung, jadi jawaban lebih akurat &amp; bisa langsung mengarahkan ke halaman terkait.
+                      AI Guide akan menjelaskan <strong>langkah demi langkah</strong>, menyertakan <strong>link halaman langsung</strong> di setiap langkah, dan menjelaskan <strong>efeknya di aplikasi</strong>. Riwayat chat Anda selalu tersimpan otomatis.
                     </p>
                   </div>
 
@@ -484,7 +551,7 @@ export function AIGuideDrawer({
                           )}
                         </div>
                       )}
-                      {renderFormattedText(m.content)}
+                      {renderFormattedText(m.content, handleGoRoute)}
 
                       {m.role === 'assistant' && m.suggested_routes && m.suggested_routes.length > 0 && (
                         <div className="mt-2.5 flex flex-wrap gap-1.5 border-t border-warm-line pt-2">
@@ -630,14 +697,14 @@ export function AIGuideDrawer({
                           {t.steps && t.steps.length > 0 && (
                             <ol className="list-decimal space-y-1 pl-4">
                               {t.steps.map((s, idx) => (
-                                <li key={idx}>{s}</li>
+                                <li key={idx}>{renderInlineTokens(s, handleGoRoute)}</li>
                               ))}
                             </ol>
                           )}
                           {t.tips && t.tips.length > 0 && (
                             <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-ink/70">
                               {t.tips.map((tp, idx) => (
-                                <li key={idx}>{tp}</li>
+                                <li key={idx}>{renderInlineTokens(tp, handleGoRoute)}</li>
                               ))}
                             </ul>
                           )}
