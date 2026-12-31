@@ -7,6 +7,7 @@ import {
   CalendarClock,
   CheckCircle2,
   Copy,
+  Cpu,
   GraduationCap,
   PlugZap,
   Plus,
@@ -41,6 +42,9 @@ interface AISettings {
   draft_auto_expire_hours: number;
   ai_api_key_set: boolean;
   ai_api_key_masked: string;
+  saved_models_count?: number;
+  default_model_name?: string;
+  custom_feature_routes_count?: number;
 }
 
 interface AIConnectionResult {
@@ -313,11 +317,34 @@ export function AutomationPage() {
         </Link>
       </div>
 
+      {/* Shortcut to Multi-Model Management */}
+      <div className="pop-card flex flex-wrap items-center justify-between gap-3 bg-lemon-soft p-4">
+        <div className="flex items-center gap-3">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] border-2 border-ink bg-paper">
+            <Cpu className="h-5 w-5" />
+          </span>
+          <div>
+            <div className="text-sm font-black text-ink">
+              Manajemen Multi-Model AI ({settings.saved_models_count ?? 1} model aktif · {settings.custom_feature_routes_count ?? 0} rute khusus)
+            </div>
+            <p className="text-xs font-semibold text-ink/75">
+              Simpan banyak model (SumoPod, OpenAI, Gemini, OpenRouter, DeepSeek, Groq) lalu pilih model berbeda untuk Chat WA, AI Guide, Vision, Copilot Admin &amp; lainnya.
+            </p>
+          </div>
+        </div>
+        <Link to="/ai-models" className="pop-btn inline-flex items-center gap-1.5 bg-mint px-4 py-2 text-xs">
+          Kelola Model AI <ArrowRight className="h-4 w-4" />
+        </Link>
+      </div>
+
       {/* SumoPod Config Card */}
       <form onSubmit={saveSumoPod} className="pop-card space-y-3 p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="flex items-center gap-2 text-lg font-black"><Settings2 className="h-5 w-5" /> Konfigurasi Penyedia AI (SumoPod)</h2>
           <div className="flex flex-wrap items-center gap-2">
+            <Link to="/ai-models" className="pop-btn inline-flex items-center gap-1.5 bg-lemon px-3 py-1.5 text-xs">
+              <Cpu className="h-3.5 w-3.5" /> Model AI
+            </Link>
             <Link to="/ai-tracking" className="pop-btn inline-flex items-center gap-1.5 bg-mint px-3 py-1.5 text-xs">
               <Terminal className="h-3.5 w-3.5" /> Tracking AI Live
             </Link>

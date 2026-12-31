@@ -242,6 +242,14 @@ func (s *Server) buildRouter() chi.Router {
 				ow.Put("/ai/settings", s.handleUpdateAISettings)
 				ow.Post("/ai/test-connection", s.handleTestAIConnection)
 				ow.Post("/ai/test-reply", s.handleTestAIReply)
+				ow.Get("/ai/models", s.handleListAIModels)
+				ow.Post("/ai/models", s.handleCreateAIModel)
+				ow.Post("/ai/models/test-draft", s.handleTestDraftAIModel)
+				ow.Put("/ai/models/{id}", s.handleUpdateAIModel)
+				ow.Post("/ai/models/{id}/default", s.handleSetDefaultAIModel)
+				ow.Delete("/ai/models/{id}", s.handleDeleteAIModel)
+				ow.Post("/ai/models/{id}/test", s.handleTestSavedAIModel)
+				ow.Put("/ai/feature-models", s.handleUpdateFeatureModels)
 
 				// Multi-Brand AI Agent Manager & Training Center
 				ow.Get("/ai/agents", s.handleListAIAgents)

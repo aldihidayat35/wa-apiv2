@@ -221,6 +221,6 @@ SKEMA JSON WAJIB:
 	plan.ModelID = p.modelID
 	plan.TokensIn = oai.Usage.PromptTokens
 	plan.TokensOut = oai.Usage.CompletionTokens
-	plan.CostIDR = estimateCostIDR(p.modelID, plan.TokensIn, plan.TokensOut)
+	plan.CostIDR = p.calcCostIDR(plan.TokensIn, plan.TokensOut)
 	return plan, nil
 }

@@ -453,7 +453,8 @@ func (s *Server) buildAdminCopilotContext(
 				if s.visionImageAnalyzer != nil {
 					vRes = s.visionImageAnalyzer(ctx, imgBytes, mime, cand.Caption, question)
 				} else {
-					prov := ai.NewSumoPodProvider(eff.BaseURL, eff.APIKey, eff.Model)
+					vResolved := s.resolveAIModelForFeature(ctx, "vision_general", "")
+					prov := vResolved.NewLiveProvider()
 					vRes = prov.AnalyzeGeneralImage(ctx, imgBytes, mime, cand.Caption, question)
 				}
 				vLat := int(time.Since(vStart).Milliseconds())
@@ -684,8 +685,8 @@ func (s *Server) handleAskAdminCopilot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	eff := s.loadEffectiveAIConfig(ctx)
-	aiReq.ReasoningEffort = eff.ReasoningEffort
+	resolved := s.resolveAIModelForFeature(ctx, "admin_copilot", "")
+	aiReq.ReasoningEffort = resolved.ReasoningEffort
 
 	copTraceID := s.startAITrace(ctx, aiTraceStartParams{
 		BrandID:        brandID,
@@ -696,23 +697,23 @@ func (s *Server) handleAskAdminCopilot(w http.ResponseWriter, r *http.Request) {
 		WAJID:          waJID,
 		Kind:           "admin_copilot",
 		Title:          "Copilot Admin · " + truncateTraceText(question, 50),
-		ModelID:        eff.Model,
+		ModelID:        resolved.ModelID,
 		InputPreview:   question,
 	})
-	s.traceStepStart(ctx, copTraceID, "thinking", "thinking", "Analisis Copilot Admin ("+eff.Model+")", "Membaca konteks chat & order")
+	s.traceStepStart(ctx, copTraceID, "thinking", "thinking", "Analisis Copilot Admin ("+resolved.ModelID+")", "Membaca konteks chat & order")
 
 	callStart := time.Now()
 	var aiResp ai.AdminCopilotResponse
 	if s.adminCopilotFn != nil {
 		aiResp, err = s.adminCopilotFn(ctx, aiReq)
 	} else {
-		if eff.APIKey == "" {
-			s.traceStepUpdate(ctx, copTraceID, "thinking", "failed", "API Key SumoPod belum dikonfigurasi")
-			s.finishAITrace(ctx, copTraceID, "failed", "", "API Key SumoPod belum dikonfigurasi")
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "ai_not_configured", "message": "API Key SumoPod belum dikonfigurasi."})
+		if !resolved.HasCredentials() {
+			s.traceStepUpdate(ctx, copTraceID, "thinking", "failed", "API Key model AI belum dikonfigurasi")
+			s.finishAITrace(ctx, copTraceID, "failed", "", "API Key model AI belum dikonfigurasi")
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "ai_not_configured", "message": "API Key model AI belum dikonfigurasi."})
 			return
 		}
-		prov := ai.NewSumoPodProvider(eff.BaseURL, eff.APIKey, eff.Model)
+		prov := resolved.NewLiveProvider()
 		aiResp, err = prov.AnalyzeAdminCopilotQuery(ctx, aiReq)
 	}
 	latencyMS := int(time.Since(callStart).Milliseconds())
@@ -724,7 +725,7 @@ func (s *Server) handleAskAdminCopilot(w http.ResponseWriter, r *http.Request) {
 		s.recordAIUsage(ctx, aiUsageRecord{
 			BrandID:        brandID,
 			ConversationID: &convPtr,
-			ModelID:        eff.Model,
+			ModelID:        resolved.ModelID,
 			PromptVersion:  "admin-copilot-v1",
 			UsagePurpose:   "admin_copilot",
 			UsageDetail:    "Gagal analisis · " + truncateUTF8(question, 60),
@@ -739,7 +740,7 @@ func (s *Server) handleAskAdminCopilot(w http.ResponseWriter, r *http.Request) {
 
 	s.traceStepUpdate(ctx, copTraceID, "thinking", "done", fmt.Sprintf("%d→%d tok", aiResp.TokensIn, aiResp.TokensOut))
 	s.traceSetMeta(ctx, copTraceID, func(d *aiLiveTraceDTO) {
-		d.ModelID = nonEmptyStr(aiResp.ModelID, eff.Model)
+		d.ModelID = nonEmptyStr(aiResp.ModelID, resolved.ModelID)
 		d.TokensIn = aiResp.TokensIn
 		d.TokensOut = aiResp.TokensOut
 		d.CostIDR = aiResp.CostIDR
@@ -750,7 +751,7 @@ func (s *Server) handleAskAdminCopilot(w http.ResponseWriter, r *http.Request) {
 	s.recordAIUsage(ctx, aiUsageRecord{
 		BrandID:        brandID,
 		ConversationID: &convPtr,
-		ModelID:        nonEmptyStr(aiResp.ModelID, eff.Model),
+		ModelID:        nonEmptyStr(aiResp.ModelID, resolved.ModelID),
 		PromptVersion:  "admin-copilot-v1",
 		UsagePurpose:   "admin_copilot",
 		UsageDetail:    "Asisten AI Admin · " + truncateUTF8(question, 60),
@@ -856,7 +857,7 @@ func (s *Server) handleAskAdminCopilot(w http.ResponseWriter, r *http.Request) {
 			model_id, tokens_in, tokens_out, cost_idr, created_at, updated_at
 		) VALUES ($1,$2,$3,$4,'assistant',$5,$6,$7,$8,$9,$10,$11,$12,$12)
 	`, asstMsgID, brandID, convID, actorPtr, strings.TrimSpace(aiResp.Answer), actionJSON, actionStatus,
-		nonEmptyStr(aiResp.ModelID, eff.Model), aiResp.TokensIn, aiResp.TokensOut, aiResp.CostIDR, asstTime); err != nil {
+		nonEmptyStr(aiResp.ModelID, resolved.ModelID), aiResp.TokensIn, aiResp.TokensOut, aiResp.CostIDR, asstTime); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "db_error"})
 		return
 	}
@@ -871,7 +872,7 @@ func (s *Server) handleAskAdminCopilot(w http.ResponseWriter, r *http.Request) {
 		"assistant_message": adminCopilotMsgDTO{
 			ID: asstMsgID, BrandID: brandID, ConversationID: convID, Role: "assistant", Content: strings.TrimSpace(aiResp.Answer),
 			ProposedAction: cleanAction, ActionStatus: actionStatus,
-			ModelID: nonEmptyStr(aiResp.ModelID, eff.Model), TokensIn: aiResp.TokensIn, TokensOut: aiResp.TokensOut, CostIDR: aiResp.CostIDR,
+			ModelID: nonEmptyStr(aiResp.ModelID, resolved.ModelID), TokensIn: aiResp.TokensIn, TokensOut: aiResp.TokensOut, CostIDR: aiResp.CostIDR,
 			CreatedAt: asstTime,
 		},
 	})

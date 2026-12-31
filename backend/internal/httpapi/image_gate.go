@@ -164,19 +164,19 @@ func (s *Server) analyzePaymentProofWithActiveModel(ctx context.Context, imgByte
 	if s.visionProofAnalyzer != nil {
 		return s.visionProofAnalyzer(ctx, imgBytes, mimeType, expectedAmt, caption)
 	}
-	eff := s.loadEffectiveAIConfig(ctx)
-	if eff.Mode != "live" || strings.TrimSpace(eff.APIKey) == "" {
+	resolved := s.resolveAIModelForFeature(ctx, "vision_payment", "")
+	if !resolved.IsLiveReady() {
 		return ai.PaymentProofAnalysis{
 			Status:       "tidak_terbaca",
 			Analyzed:     false,
 			Supported:    false,
 			FallbackNote: "Mode AI live atau API Key belum aktif. Mohon cek manual dari gambar bukti terlampir.",
-			ModelID:      eff.Model,
+			ModelID:      resolved.ModelID,
 		}
 	}
 	vctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	prov := ai.NewSumoPodProvider(eff.BaseURL, eff.APIKey, eff.Model)
+	prov := resolved.NewLiveProvider()
 	return prov.AnalyzePaymentProof(vctx, imgBytes, mimeType, expectedAmt, caption)
 }
 
@@ -184,19 +184,19 @@ func (s *Server) analyzeGeneralImageWithActiveModel(ctx context.Context, imgByte
 	if s.visionImageAnalyzer != nil {
 		return s.visionImageAnalyzer(ctx, imgBytes, mimeType, caption, contextHint)
 	}
-	eff := s.loadEffectiveAIConfig(ctx)
-	if eff.Mode != "live" || strings.TrimSpace(eff.APIKey) == "" {
+	resolved := s.resolveAIModelForFeature(ctx, "vision_general", "")
+	if !resolved.IsLiveReady() {
 		return ai.VisionImageResult{
 			Category:  "other",
 			Analyzed:  false,
 			Supported: false,
 			Error:     "mode AI live atau API Key belum aktif",
-			ModelID:   eff.Model,
+			ModelID:   resolved.ModelID,
 		}
 	}
 	vctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	prov := ai.NewSumoPodProvider(eff.BaseURL, eff.APIKey, eff.Model)
+	prov := resolved.NewLiveProvider()
 	return prov.AnalyzeGeneralImage(vctx, imgBytes, mimeType, caption, contextHint)
 }
 

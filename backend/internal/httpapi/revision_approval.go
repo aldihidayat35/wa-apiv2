@@ -259,8 +259,8 @@ func (s *Server) summarizeRevisionFromHistory(
 	fallbackTitle, fallbackDL := extractRevisionMeta(fallbackSummary, orderTitle, attachedFilename)
 	fallbackReply := "Baik Kak, permintaan revisinya sudah kami catat dan diteruskan ke tim untuk dicek dulu ya. Mohon ditunggu sebentar, Kak."
 
-	eff := s.loadEffectiveAIConfig(ctx)
-	if !eff.GlobalEnabled || eff.Mode != "live" || eff.BaseURL == "" || eff.APIKey == "" {
+	resolved := s.resolveAIModelForFeature(ctx, "order_summary", "")
+	if !resolved.GlobalEnabled || !resolved.IsLiveReady() {
 		return fallbackSummary, fallbackTitle, fallbackDL, fallbackReply
 	}
 	histCtx := s.loadClientHistoryContextForMessage(ctx, brandID, custID, convID, latestMsg, nil)
@@ -268,7 +268,7 @@ func (s *Server) summarizeRevisionFromHistory(
 	for _, m := range histCtx.Messages {
 		recentHistory = append(recentHistory, fmt.Sprintf("[%s] %s: %s", m.Timestamp, m.Role, m.Body))
 	}
-	provider := ai.NewSumoPodProvider(eff.BaseURL, eff.APIKey, eff.Model)
+	provider := resolved.NewLiveProvider()
 	sys := "Kamu adalah asisten admin yang merangkum daftar revisi akhir dari seluruh riwayat percakapan klien dengan bahasa Indonesia formal, detail, dan jelas agar worker tinggal copy & eksekusi. " +
 		"HAPUS TOTAL semua poin revisi yang dibatalkan klien (mis. 'gak jadi', 'batal', 'hapus') — JANGAN sebutkan poin yang dibatalkan di dalam field facts. " +
 		"Field facts HANYA boleh berisi poin revisi aktif yang konkret (array kosong [] jika klien membatalkan semua revisinya). " +
@@ -289,7 +289,7 @@ func (s *Server) summarizeRevisionFromHistory(
 		SystemPrompt:    sys,
 		Temperature:     0.2,
 		MaxTokens:       8192,
-		ReasoningEffort: eff.ReasoningEffort,
+		ReasoningEffort: resolved.ReasoningEffort,
 		StageContext:    stageMeta,
 	})
 	if err != nil || (len(out.Facts) == 0 && strings.TrimSpace(out.DraftReply) == "") {

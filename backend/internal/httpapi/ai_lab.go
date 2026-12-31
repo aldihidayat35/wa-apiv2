@@ -689,14 +689,10 @@ func (s *Server) extractSimulatorAttachments(
 
 func (s *Server) buildAIProviderForAgent(ctx context.Context, agent aiAgentDTO) (ai.Provider, effectiveAIConfig, string) {
 	eff := s.loadEffectiveAIConfig(ctx)
-	model := eff.Model
-	if strings.TrimSpace(agent.ModelOverride) != "" {
-		model = strings.TrimSpace(agent.ModelOverride)
-	}
-	if eff.Mode == "live" && eff.BaseURL != "" && eff.APIKey != "" {
-		return ai.NewSumoPodProvider(eff.BaseURL, eff.APIKey, model), eff, model
-	}
-	return ai.NewSimulatorProvider(model), eff, model
+	resolved := s.resolveAIModelForFeature(ctx, "ai_lab", agent.ModelOverride)
+	eff.Model = resolved.ModelID
+	eff.ReasoningEffort = resolved.ReasoningEffort
+	return resolved.NewProvider(), eff, resolved.ModelID
 }
 
 func inferZoneFromSimulateResult(intent string, needsEscalation, needsOwnerPrice bool, imgGate simImageGateReport) string {

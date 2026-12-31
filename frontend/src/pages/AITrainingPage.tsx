@@ -150,8 +150,8 @@ interface SimTurn {
   };
 }
 
-const MODEL_OVERRIDE_OPTIONS = [
-  { value: '', label: 'Ikut Model Terpusat (SumoPod)' },
+const FALLBACK_MODEL_OVERRIDE_OPTIONS = [
+  { value: '', label: 'Ikut Pengaturan Fitur Chat (/ai-models)' },
   { value: 'glm-5.3-flash', label: 'glm-5.3-flash (Hemat · 50% Off)' },
   { value: 'glm-5.3-flash:fast', label: 'glm-5.3-flash:fast' },
   { value: 'glm-5.3', label: 'glm-5.3' },
@@ -167,6 +167,7 @@ export function AITrainingPage() {
 
   const [agents, setAgents] = useState<AIAgent[]>([]);
   const [sessions, setSessions] = useState<GowaSession[]>([]);
+  const [savedModels, setSavedModels] = useState<Array<{ id: string; name: string; model_id: string; provider: string; is_active: boolean; is_default: boolean; supports_vision: boolean }>>([]);
   const [selectedAgentId, setSelectedAgentId] = useState('');
   const [activeTab, setActiveTab] = useState<TabKey>('personality');
   const [loading, setLoading] = useState(true);
@@ -248,16 +249,41 @@ export function AITrainingPage() {
     [agents, selectedAgentId]
   );
 
+  const modelOverrideOptions = useMemo(() => {
+    const base: Array<{ value: string; label: string }> = [
+      { value: '', label: 'Ikut Pengaturan Fitur Chat (/ai-models)' },
+    ];
+    const activeSaved = savedModels.filter((m) => m.is_active);
+    if (activeSaved.length > 0) {
+      for (const m of activeSaved) {
+        base.push({
+          value: m.id,
+          label: `${m.name} · ${m.model_id}${m.is_default ? ' (Default)' : ''}`,
+        });
+      }
+    } else {
+      for (const opt of FALLBACK_MODEL_OVERRIDE_OPTIONS.slice(1)) {
+        base.push(opt);
+      }
+    }
+    if (pModel && !base.some((o) => o.value === pModel)) {
+      base.push({ value: pModel, label: `${pModel} (Override lama)` });
+    }
+    return base;
+  }, [savedModels, pModel]);
+
   const loadTopLevel = useCallback(async () => {
     setLoading(true);
     try {
-      const [agRes, devRes] = await Promise.all([
+      const [agRes, devRes, mdlRes] = await Promise.all([
         apiFetch<{ items: AIAgent[] }>('/api/v1/ai/agents'),
         apiFetch<{ items: GowaSession[] }>('/api/v1/gowa/devices').catch(() => ({ items: [] as GowaSession[] })),
+        apiFetch<{ models: typeof savedModels }>('/api/v1/ai/models').catch(() => ({ models: [] as typeof savedModels })),
       ]);
       const list = agRes.items || [];
       setAgents(list);
       setSessions(devRes.items || []);
+      setSavedModels(mdlRes.models || []);
       setSelectedAgentId((prev) => {
         if (activeBrandId !== 'all' && list.some((a) => a.id === activeBrandId)) {
           return activeBrandId;
@@ -944,7 +970,7 @@ export function AITrainingPage() {
                 </label>
                 <div className="text-[11px] font-black uppercase">
                   <span className="mb-1 block">Override Model (Opsional)</span>
-                  <PopSelect value={pModel} onChange={setPModel} size="sm" ariaLabel="Override model" options={MODEL_OVERRIDE_OPTIONS} />
+                  <PopSelect value={pModel} onChange={setPModel} size="sm" ariaLabel="Override model" options={modelOverrideOptions} />
                 </div>
                 <div className="grid grid-cols-2 gap-2">
                   <label className="text-[11px] font-black uppercase">

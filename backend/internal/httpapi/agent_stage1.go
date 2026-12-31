@@ -5378,7 +5378,7 @@ func (s *Server) composeStageReplyWithAI(
 ) string {
 	safeFallback := sanitizeNoProfileName(sanitizeReplyNoOwnerNumber(ctx, s, fallbackReply), custName)
 	eff := s.loadEffectiveAIConfig(ctx)
-	if !eff.GlobalEnabled || eff.Mode != "live" || strings.TrimSpace(eff.BaseURL) == "" || strings.TrimSpace(eff.APIKey) == "" {
+	if !eff.GlobalEnabled || eff.Mode != "live" {
 		return safeFallback
 	}
 
@@ -5425,11 +5425,12 @@ func (s *Server) composeStageReplyWithAI(
 	if histCtx.MemoryRecallActive {
 		personality += "\n\n[RECALL MEMORI AKTIF] Percakapan ini sebelumnya pernah di-reset memorinya, namun klien/admin secara eksplisit meminta menelusuri riwayat sebelumnya. Gunakan riwayat chat & order lama yang tersedia dengan akurat."
 	}
-	model := eff.Model
-	if strings.TrimSpace(agent.ModelOverride) != "" {
-		model = strings.TrimSpace(agent.ModelOverride)
+	resolved := s.resolveAIModelForFeature(ctx, "chat_reply", agent.ModelOverride)
+	if !resolved.IsLiveReady() {
+		return safeFallback
 	}
-	provider := ai.NewSumoPodProvider(eff.BaseURL, eff.APIKey, model)
+	model := resolved.ModelID
+	provider := resolved.NewLiveProvider()
 
 	brandDisplayName, _ := s.loadBrandNameAndColor(ctx, brandID)
 	traceID := s.activeTraceForConv(convID)
@@ -5460,7 +5461,7 @@ func (s *Server) composeStageReplyWithAI(
 		SystemPrompt:       personality,
 		Temperature:        agent.Temperature,
 		MaxTokens:          agent.MaxTokens,
-		ReasoningEffort:    eff.ReasoningEffort,
+		ReasoningEffort:    resolved.ReasoningEffort,
 		StageContext:       stageCtx,
 		WorkDNDContext:     s.buildWorkDNDContextForAI(ctx),
 	})

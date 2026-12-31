@@ -122,12 +122,12 @@ func (s *Server) summarizeOrderBriefFromHistory(ctx context.Context, orderID uui
 	fallback := buildFallbackOrderNotes(title, rawFormData, rawBriefNotes, existingSummary, inputFiles)
 	summary := fallback
 
-	eff := s.loadEffectiveAIConfig(ctx)
+	resolved := s.resolveAIModelForFeature(ctx, "order_summary", "")
 	var convID uuid.UUID
 	if convIDPtr != nil {
 		convID = *convIDPtr
 	}
-	if eff.GlobalEnabled && eff.Mode == "live" && strings.TrimSpace(eff.BaseURL) != "" && strings.TrimSpace(eff.APIKey) != "" && convID != uuid.Nil {
+	if resolved.GlobalEnabled && resolved.IsLiveReady() && convID != uuid.Nil {
 		histCtx := s.loadClientHistoryContext(ctx, brandID, custID, convID)
 		recentHistory := make([]string, 0, len(histCtx.Messages))
 		for _, m := range histCtx.Messages {
@@ -156,7 +156,7 @@ func (s *Server) summarizeOrderBriefFromHistory(ctx context.Context, orderID uui
 			"DILARANG KERAS mencantumkan nama klien, nomor WhatsApp klien, harga/biaya/DP, kata 'owner', atau nomor telepon owner. " +
 			"Abaikan layanan atau permintaan yang dibatalkan klien. Jangan menyapa klien. " +
 			"Balas STRICTLY JSON: {\"intent\": \"order_notes_summary\", \"draft_reply\": string}."
-		provider := ai.NewSumoPodProvider(eff.BaseURL, eff.APIKey, eff.Model)
+		provider := resolved.NewLiveProvider()
 		sumStart := time.Now()
 		out, llmErr := provider.GenerateDraft(ctx, ai.Request{
 			CustomerName:    custName,
@@ -167,7 +167,7 @@ func (s *Server) summarizeOrderBriefFromHistory(ctx context.Context, orderID uui
 			SystemPrompt:    sys,
 			Temperature:     0.2,
 			MaxTokens:       8192,
-			ReasoningEffort: eff.ReasoningEffort,
+			ReasoningEffort: resolved.ReasoningEffort,
 			StageContext:    stageMeta,
 		})
 		sumLat := int(time.Since(sumStart).Milliseconds())
@@ -202,7 +202,7 @@ func (s *Server) summarizeOrderBriefFromHistory(ctx context.Context, orderID uui
 				BrandID:        brandID,
 				ConversationID: convPtr,
 				OrderID:        &ordPtr,
-				ModelID:        eff.Model,
+				ModelID:        resolved.ModelID,
 				PromptVersion:  "order-notes-v1",
 				UsagePurpose:   "order_summary",
 				UsageDetail:    "Gagal rangkum catatan order · " + orderCode,

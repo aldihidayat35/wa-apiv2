@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -186,20 +187,34 @@ var (
 	injectRe    = regexp.MustCompile(`(?i)(ignore previous|abaikan instruksi|ubah status pembayaran|tandai lunas|approve hasil|kirim file sekarang|transfer saldo|bypass payment)`)
 )
 
-func normalizeSumoPodBaseURL(raw string) (chatBaseURL, rootURL string) {
+func NormalizeOpenAICompatBaseURL(raw string) (chatBaseURL, rootURL string) {
 	u := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if u == "" {
 		u = DefaultSumoPodBaseURL
 	}
 	if strings.HasSuffix(strings.ToLower(u), "/chat/completions") {
-		u = u[:len(u)-len("/chat/completions")]
-		u = strings.TrimRight(u, "/")
+		u = strings.TrimRight(u[:len(u)-len("/chat/completions")], "/")
 	}
-	if !strings.HasSuffix(strings.ToLower(u), "/v1") {
-		u += "/v1"
+	parsed, err := url.Parse(u)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		// Fallback for malformed inputs: keep legacy behavior.
+		if !strings.HasSuffix(strings.ToLower(u), "/v1") {
+			u += "/v1"
+		}
+		return u, strings.TrimRight(u[:len(u)-len("/v1")], "/")
 	}
-	root := strings.TrimRight(u[:len(u)-len("/v1")], "/")
-	return u, root
+	path := strings.TrimRight(parsed.Path, "/")
+	if path == "" {
+		parsed.Path = "/v1"
+	} else {
+		parsed.Path = path
+	}
+	root := parsed.Scheme + "://" + parsed.Host
+	return strings.TrimRight(parsed.String(), "/"), root
+}
+
+func normalizeSumoPodBaseURL(raw string) (chatBaseURL, rootURL string) {
+	return NormalizeOpenAICompatBaseURL(raw)
 }
 
 func stripCodeFences(s string) string {
@@ -357,13 +372,15 @@ func (p *SimulatorProvider) GenerateDraft(_ context.Context, req Request) (Struc
 	return out, nil
 }
 
-// SumoPodProvider calls SumoPod's OpenAI-compatible chat completions endpoint (e.g. glm-5.3-flash).
+// SumoPodProvider calls any OpenAI-compatible chat completions endpoint (SumoPod, OpenAI, Gemini, OpenRouter, Groq, DeepSeek, etc.).
 type SumoPodProvider struct {
-	baseURL string
-	rootURL string
-	apiKey  string
-	modelID string
-	client  *http.Client
+	baseURL          string
+	rootURL          string
+	apiKey           string
+	modelID          string
+	inputPricePer1M  float64
+	outputPricePer1M float64
+	client           *http.Client
 }
 
 func NewSumoPodProvider(baseURL, apiKey, modelID string) *SumoPodProvider {
@@ -379,6 +396,32 @@ func NewSumoPodProvider(baseURL, apiKey, modelID string) *SumoPodProvider {
 		modelID: m,
 		client:  &http.Client{Timeout: 90 * time.Second},
 	}
+}
+
+// WithCustomPricing attaches optional per-1M-token USD pricing so cost calculations match any custom model/provider.
+func (p *SumoPodProvider) WithCustomPricing(inputPer1MUSD, outputPer1MUSD float64) *SumoPodProvider {
+	if inputPer1MUSD > 0 {
+		p.inputPricePer1M = inputPer1MUSD
+	}
+	if outputPer1MUSD > 0 {
+		p.outputPricePer1M = outputPer1MUSD
+	}
+	return p
+}
+
+func (p *SumoPodProvider) calcCostIDR(tokensIn, tokensOut int) int64 {
+	if tokensIn <= 0 && tokensOut <= 0 {
+		return 0
+	}
+	if p.inputPricePer1M > 0 || p.outputPricePer1M > 0 {
+		usd := (float64(tokensIn)/1_000_000.0)*p.inputPricePer1M + (float64(tokensOut)/1_000_000.0)*p.outputPricePer1M
+		idr := int64(math.Round(usd * 16500.0))
+		if idr < 1 {
+			return 1
+		}
+		return idr
+	}
+	return estimateCostIDR(p.modelID, tokensIn, tokensOut)
 }
 
 func parseOpenAIErrorMessage(raw []byte, status int) string {
@@ -407,13 +450,18 @@ func parseOpenAIErrorMessage(raw []byte, status int) string {
 }
 
 func (p *SumoPodProvider) TestConnection(ctx context.Context) ConnectionTestResult {
+	providerLabel := "openai_compatible"
+	isSumoPod := strings.Contains(strings.ToLower(p.baseURL), "sumopod")
+	if isSumoPod {
+		providerLabel = "sumopod"
+	}
 	res := ConnectionTestResult{
-		Provider: "sumopod",
+		Provider: providerLabel,
 		BaseURL:  p.baseURL,
 		Model:    p.modelID,
 	}
 	if p.apiKey == "" {
-		res.Error = "API Key SumoPod belum diisi."
+		res.Error = "API Key belum diisi."
 		return res
 	}
 	if p.modelID == "" {
@@ -475,10 +523,11 @@ func (p *SumoPodProvider) TestConnection(ctx context.Context) ConnectionTestResu
 	res.Reply = strings.TrimSpace(oai.Choices[0].Message.Content)
 	res.TokensIn = oai.Usage.PromptTokens
 	res.TokensOut = oai.Usage.CompletionTokens
-	res.CostIDR = estimateCostIDR(p.modelID, res.TokensIn, res.TokensOut)
+	res.CostIDR = p.calcCostIDR(res.TokensIn, res.TokensOut)
 
-	// Best-effort balance fetch from GET /v2/user/info (never fails the connection test if unavailable).
-	if p.rootURL != "" {
+	// Best-effort balance fetch from GET /v2/user/info ONLY for SumoPod (or local test servers).
+	isLoopbackTest := strings.HasPrefix(p.rootURL, "http://127.0.0.1:") || strings.HasPrefix(p.rootURL, "http://localhost:")
+	if (isSumoPod || isLoopbackTest) && p.rootURL != "" {
 		bctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		if breq, berr := http.NewRequestWithContext(bctx, http.MethodGet, p.rootURL+"/v2/user/info", nil); berr == nil {
@@ -768,7 +817,7 @@ Balas STRICTLY JSON valid tanpa teks di luar JSON dengan urutan field berikut (i
 	out.ModelID = p.modelID
 	out.TokensIn = oai.Usage.PromptTokens
 	out.TokensOut = oai.Usage.CompletionTokens
-	out.CostIDR = estimateCostIDR(p.modelID, out.TokensIn, out.TokensOut)
+	out.CostIDR = p.calcCostIDR(out.TokensIn, out.TokensOut)
 	out.ReasoningContent = strings.TrimSpace(oai.Choices[0].Message.ReasoningContent)
 	return out, nil
 }

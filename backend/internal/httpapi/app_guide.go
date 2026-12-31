@@ -260,6 +260,25 @@ var appGuideAllTopics = []ai.AppGuideManualTopic{
 		},
 	},
 	{
+		ID:       "ai_models",
+		Category: "CRM",
+		Title:    "Manajemen Multi-Model AI",
+		Route:    "/ai-models",
+		Roles:    []string{"owner"},
+		Keywords: []string{"multi model", "model ai", "ganti model", "tambah model", "openai", "gemini", "openrouter", "groq", "deepseek", "pilih ai", "model vision", "model guide"},
+		Summary:  "Simpan banyak model AI sekaligus (SumoPod maupun provider OpenAI-compatible lain seperti OpenAI, Gemini, OpenRouter, Groq, DeepSeek) dan tentukan model mana yang menangani setiap fitur AI secara terpisah.",
+		Steps: []string{
+			"Silakan buka [Halaman Manajemen Model AI](/ai-models) melalui sidebar kelompok **CRM** → **Model AI** (atau tombol **Model AI** di [Halaman AI & Otomasi](/automation)).",
+			"Klik tombol **+ Tambah Model**, pilih provider preset (atau Custom Base URL), isi **Nama Tampilan** dan **Model ID** (kosongkan API Key/Base URL jika ingin memakai kredensial global SumoPod), lalu klik **Tes Koneksi Dulu** dan **Simpan Model**.",
+			"Pada bagian **Pemetaan Model per Fitur**, pilih model yang diinginkan untuk masing-masing fitur (misalnya **Balas Chat Klien WA**, **AI Guide Aplikasi**, **Vision · Bukti Pembayaran**, **Asisten AI Admin**, dan lainnya). Perubahan tersimpan otomatis.",
+		},
+		Effects: []string{
+			"Setiap fitur AI langsung memakai model yang dipilih pada permintaan berikutnya tanpa perlu restart server.",
+			"Fitur **Vision** (bukti bayar & gambar soal) dapat diarahkan ke model multimodal terpisah yang mendukung gambar, sedangkan chat/AI Guide bisa memakai model yang lebih hemat atau lebih pintar.",
+			"Jika sebuah model dihapus atau dinonaktifkan, fitur yang memakainya otomatis kembali memakai **Model Default**.",
+		},
+	},
+	{
 		ID:       "automation",
 		Category: "CRM",
 		Title:    "AI & Otomasi",
@@ -748,9 +767,10 @@ func (s *Server) buildAppGuideLiveState(ctx context.Context, user *auth.Principa
 	}
 
 	eff := s.loadEffectiveAIConfig(ctx)
+	chatModel := s.resolveAIModelForFeature(ctx, "chat_reply", "")
 	st.AIGlobalEnabled = eff.GlobalEnabled
 	st.AIMode = eff.Mode
-	st.AIModel = eff.Model
+	st.AIModel = chatModel.ModelID
 	st.OwnerWAConfigured = normalizeOwnerWAPhone(gcfg.OwnerWANumber) != ""
 
 	if _, isLive := s.liveGOWA(); isLive {
@@ -1153,27 +1173,27 @@ func (s *Server) handleAskAppGuide(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	eff := s.loadEffectiveAIConfig(r.Context())
-	if strings.TrimSpace(eff.BaseURL) == "" || strings.TrimSpace(eff.APIKey) == "" || strings.TrimSpace(eff.Model) == "" {
+	resolved := s.resolveAIModelForFeature(r.Context(), "app_guide", "")
+	if !resolved.HasCredentials() {
 		fb := fallbackAppGuideAnswer(question, topics, liveState)
 		replyAndPersist(fb.Answer, "manual_fallback", fb.ModelID, fb.SuggestedRoutes, fb.FollowUpQuestions, 0, 0, 0)
 		return
 	}
 
 	started := time.Now()
-	provider := ai.NewSumoPodProvider(eff.BaseURL, eff.APIKey, eff.Model)
+	provider := resolved.NewLiveProvider()
 	resp, err := provider.AnswerAppGuide(r.Context(), ai.AppGuideRequest{
 		Question:        question,
 		CurrentPath:     liveState.CurrentPath,
 		LiveState:       liveState,
 		ManualTopics:    topics,
 		History:         hist,
-		ReasoningEffort: eff.ReasoningEffort,
+		ReasoningEffort: resolved.ReasoningEffort,
 	})
 	latencyMS := int(time.Since(started).Milliseconds())
 	if err != nil {
 		s.recordAIUsage(r.Context(), aiUsageRecord{
-			ModelID:       eff.Model,
+			ModelID:       resolved.ModelID,
 			PromptVersion: "app-guide-v2",
 			UsagePurpose:  "app_guide",
 			UsageDetail:   "AI Guide gagal: " + question,

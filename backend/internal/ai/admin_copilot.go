@@ -223,6 +223,6 @@ atau jika ada saran pencatatan:
 	out.ModelID = p.modelID
 	out.TokensIn = oai.Usage.PromptTokens
 	out.TokensOut = oai.Usage.CompletionTokens
-	out.CostIDR = estimateCostIDR(p.modelID, out.TokensIn, out.TokensOut)
+	out.CostIDR = p.calcCostIDR(out.TokensIn, out.TokensOut)
 	return out, nil
 }

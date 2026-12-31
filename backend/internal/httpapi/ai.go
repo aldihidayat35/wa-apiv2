@@ -238,7 +238,8 @@ func (s *Server) handleGenerateAIDraft(w http.ResponseWriter, r *http.Request) {
 	histCtx := s.loadClientHistoryContextForMessage(ctx, convBrandID, custID, convID, req.MessageText, nil)
 
 	effAI := s.loadEffectiveAIConfig(ctx)
-	out, aiErr := s.aiProvider(ctx).GenerateDraft(ctx, ai.Request{
+	resolved := s.resolveAIModelForFeature(ctx, "manual_draft", "")
+	out, aiErr := resolved.NewProvider().GenerateDraft(ctx, ai.Request{
 		CustomerName:       custName,
 		OmitProfileName:    true,
 		MessageText:        req.MessageText,
@@ -252,7 +253,7 @@ func (s *Server) handleGenerateAIDraft(w http.ResponseWriter, r *http.Request) {
 		PastOrders:         histCtx.PastOrders,
 		HistoryUnavailable: histCtx.HistoryUnavailable,
 		SystemPrompt:       effAI.SystemPrompt,
-		ReasoningEffort:    effAI.ReasoningEffort,
+		ReasoningEffort:    resolved.ReasoningEffort,
 	})
 	if aiErr == nil {
 		out.DraftReply = sanitizeNoProfileName(sanitizeReplyNoOwnerNumber(ctx, s, out.DraftReply), custName)
@@ -262,7 +263,7 @@ func (s *Server) handleGenerateAIDraft(w http.ResponseWriter, r *http.Request) {
 		_, _ = s.pool.Exec(ctx, `
 			INSERT INTO ai_runs (id, conversation_id, chat_version, model_id, intent, status, error_message, usage_purpose, usage_detail)
 			VALUES ($1,$2,$3,$4,'fallback_owner','failed',$5,'manual_draft','Gagal buat draf manual Inbox')
-		`, runID, convID, chatVersion, effAI.Model, aiErr.Error())
+		`, runID, convID, chatVersion, resolved.ModelID, aiErr.Error())
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "ai_failed", "message": "Model AI gagal merespons; pesan dialihkan ke antrean owner", "ai_run_id": runID})
 		return
 	}
@@ -427,21 +428,25 @@ func maskSecretKey(k string) string {
 
 func (s *Server) handleGetAISettings(w http.ResponseWriter, r *http.Request) {
 	eff := s.loadEffectiveAIConfig(r.Context())
+	savedCount, defaultName, customRoutes := s.aiModelSummaryCounts(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ai_global_enabled":         eff.GlobalEnabled,
-		"ai_mode":                   eff.Mode,
-		"ai_base_url":               eff.BaseURL,
-		"ai_model":                  eff.Model,
-		"ai_reasoning_effort":       eff.ReasoningEffort,
-		"smart_debounce_enabled":    eff.SmartDebounceEnabled,
-		"debounce_seconds":          eff.DebounceSec,
-		"incomplete_detect_enabled": eff.IncompleteDetectEnabled,
-		"incomplete_extra_seconds":  eff.IncompleteExtraSec,
-		"draft_auto_expire_enabled": eff.DraftAutoExpireEnabled,
-		"draft_auto_expire_hours":   eff.DraftAutoExpireHours,
-		"ai_system_prompt":          eff.SystemPrompt,
-		"ai_api_key_set":            eff.APIKey != "",
-		"ai_api_key_masked":         maskSecretKey(eff.APIKey),
+		"ai_global_enabled":           eff.GlobalEnabled,
+		"ai_mode":                     eff.Mode,
+		"ai_base_url":                 eff.BaseURL,
+		"ai_model":                    eff.Model,
+		"ai_reasoning_effort":         eff.ReasoningEffort,
+		"smart_debounce_enabled":      eff.SmartDebounceEnabled,
+		"debounce_seconds":            eff.DebounceSec,
+		"incomplete_detect_enabled":   eff.IncompleteDetectEnabled,
+		"incomplete_extra_seconds":    eff.IncompleteExtraSec,
+		"draft_auto_expire_enabled":   eff.DraftAutoExpireEnabled,
+		"draft_auto_expire_hours":     eff.DraftAutoExpireHours,
+		"ai_system_prompt":            eff.SystemPrompt,
+		"ai_api_key_set":              eff.APIKey != "",
+		"ai_api_key_masked":           maskSecretKey(eff.APIKey),
+		"saved_models_count":          savedCount,
+		"default_model_name":          defaultName,
+		"custom_feature_routes_count": customRoutes,
 	})
 }
 
@@ -551,21 +556,25 @@ func (s *Server) handleUpdateAISettings(w http.ResponseWriter, r *http.Request) 
 	}
 	s.audit(r.Context(), actor, "ai.settings_updated", "setting", "ai", changed)
 	eff := s.loadEffectiveAIConfig(r.Context())
+	savedCount, defaultName, customRoutes := s.aiModelSummaryCounts(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ai_global_enabled":         eff.GlobalEnabled,
-		"ai_mode":                   eff.Mode,
-		"ai_base_url":               eff.BaseURL,
-		"ai_model":                  eff.Model,
-		"ai_reasoning_effort":       eff.ReasoningEffort,
-		"smart_debounce_enabled":    eff.SmartDebounceEnabled,
-		"debounce_seconds":          eff.DebounceSec,
-		"incomplete_detect_enabled": eff.IncompleteDetectEnabled,
-		"incomplete_extra_seconds":  eff.IncompleteExtraSec,
-		"draft_auto_expire_enabled": eff.DraftAutoExpireEnabled,
-		"draft_auto_expire_hours":   eff.DraftAutoExpireHours,
-		"ai_system_prompt":          eff.SystemPrompt,
-		"ai_api_key_set":            eff.APIKey != "",
-		"ai_api_key_masked":         maskSecretKey(eff.APIKey),
+		"ai_global_enabled":           eff.GlobalEnabled,
+		"ai_mode":                     eff.Mode,
+		"ai_base_url":                 eff.BaseURL,
+		"ai_model":                    eff.Model,
+		"ai_reasoning_effort":         eff.ReasoningEffort,
+		"smart_debounce_enabled":      eff.SmartDebounceEnabled,
+		"debounce_seconds":            eff.DebounceSec,
+		"incomplete_detect_enabled":   eff.IncompleteDetectEnabled,
+		"incomplete_extra_seconds":    eff.IncompleteExtraSec,
+		"draft_auto_expire_enabled":   eff.DraftAutoExpireEnabled,
+		"draft_auto_expire_hours":     eff.DraftAutoExpireHours,
+		"ai_system_prompt":            eff.SystemPrompt,
+		"ai_api_key_set":              eff.APIKey != "",
+		"ai_api_key_masked":           maskSecretKey(eff.APIKey),
+		"saved_models_count":          savedCount,
+		"default_model_name":          defaultName,
+		"custom_feature_routes_count": customRoutes,
 	})
 }
 
@@ -591,19 +600,20 @@ func (s *Server) handleTestAIReply(w http.ResponseWriter, r *http.Request) {
 	}
 
 	start := time.Now()
-	out, err := s.aiProvider(ctx).GenerateDraft(ctx, ai.Request{
-		CustomerName:   custName,
-		MessageText:    strings.TrimSpace(req.MessageText),
-		KnowledgeSnips: s.loadAIPublishedKnowledge(ctx),
+	resolved := s.resolveAIModelForFeature(ctx, "ai_lab", "")
+	out, err := resolved.NewProvider().GenerateDraft(ctx, ai.Request{
+		CustomerName:    custName,
+		MessageText:     strings.TrimSpace(req.MessageText),
+		KnowledgeSnips:  s.loadAIPublishedKnowledge(ctx),
 		ServiceCatalog:  s.loadAIServiceCatalog(ctx),
 		SystemPrompt:    sysPrompt,
-		ReasoningEffort: eff.ReasoningEffort,
+		ReasoningEffort: resolved.ReasoningEffort,
 	})
 	latencyMS := time.Since(start).Milliseconds()
 	if err != nil {
 		s.recordAIUsage(ctx, aiUsageRecord{
 			BrandID:       defaultBrandID,
-			ModelID:       eff.Model,
+			ModelID:       resolved.ModelID,
 			PromptVersion: "test-reply-v1",
 			UsagePurpose:  "connection_test",
 			UsageDetail:   "Gagal uji balas AI di halaman Otomasi",

@@ -679,7 +679,7 @@ func (s *Server) polishOwnerGuidanceForClient(
 		return "", fmt.Errorf("balasan owner kosong")
 	}
 	eff := s.loadEffectiveAIConfig(ctx)
-	if !eff.GlobalEnabled || eff.Mode != "live" || strings.TrimSpace(eff.BaseURL) == "" || strings.TrimSpace(eff.APIKey) == "" {
+	if !eff.GlobalEnabled || eff.Mode != "live" {
 		return formatListSpacing(formatClientSafeReply(ctx, s, guidance, clientName)), nil
 	}
 
@@ -718,12 +718,12 @@ func (s *Server) polishOwnerGuidanceForClient(
 	if personality == "" {
 		personality = ai.DefaultGreetingSystemPrompt
 	}
-	model := eff.Model
-	if strings.TrimSpace(agent.ModelOverride) != "" {
-		model = strings.TrimSpace(agent.ModelOverride)
+	resolved := s.resolveAIModelForFeature(ctx, "escalation_reply", agent.ModelOverride)
+	if !resolved.IsLiveReady() {
+		return formatListSpacing(formatClientSafeReply(ctx, s, guidance, clientName)), nil
 	}
 	brandDisplayName, _ := s.loadBrandNameAndColor(ctx, brandID)
-	provider := ai.NewSumoPodProvider(eff.BaseURL, eff.APIKey, model)
+	provider := resolved.NewLiveProvider()
 
 	out, err := provider.GenerateDraft(ctx, ai.Request{
 		BrandName:       brandDisplayName,
@@ -735,7 +735,7 @@ func (s *Server) polishOwnerGuidanceForClient(
 		SystemPrompt:    personality,
 		Temperature:     agent.Temperature,
 		MaxTokens:       agent.MaxTokens,
-		ReasoningEffort: eff.ReasoningEffort,
+		ReasoningEffort: resolved.ReasoningEffort,
 		StageContext: map[string]any{
 			"action":              "polish_owner_guidance",
 			"owner_guidance":      guidance,

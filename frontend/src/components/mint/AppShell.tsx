@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   ChevronDown,
   CircleAlert,
+  Cpu,
   GraduationCap,
   HardDrive,
   Workflow,
@@ -75,6 +76,7 @@ const OWNER_NAV_GROUPS: NavGroup[] = [
       { to: '/ai-training', label: 'Pelatihan AI', icon: <GraduationCap className="h-5 w-5 shrink-0" strokeWidth={2.3} /> },
       { to: '/ai-lab', label: 'AI Lab & Tracker', icon: <Workflow className="h-5 w-5 shrink-0" strokeWidth={2.3} /> },
       { to: '/automation', label: 'AI & Otomasi', icon: <Sparkles className="h-5 w-5 shrink-0" strokeWidth={2.3} /> },
+      { to: '/ai-models', label: 'Model AI', icon: <Cpu className="h-5 w-5 shrink-0" strokeWidth={2.3} /> },
     ],
   },
   {

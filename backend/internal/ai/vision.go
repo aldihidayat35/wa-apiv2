@@ -270,7 +270,7 @@ Jangan menebak atau mengarang angka yang tidak tampak jelas. Jika buram/tidak te
 		fallback.FallbackNote = "Hasil pembacaan gambar tidak terstruktur. Mohon cek manual dari gambar bukti terlampir."
 		fallback.TokensIn = tin
 		fallback.TokensOut = tout
-		fallback.CostIDR = estimateCostIDR(p.modelID, tin, tout)
+		fallback.CostIDR = p.calcCostIDR(tin, tout)
 		return fallback
 	}
 
@@ -301,7 +301,7 @@ Jangan menebak atau mengarang angka yang tidak tampak jelas. Jika buram/tidak te
 		ModelID:        p.modelID,
 		TokensIn:       tin,
 		TokensOut:      tout,
-		CostIDR:        estimateCostIDR(p.modelID, tin, tout),
+		CostIDR:        p.calcCostIDR(tin, tout),
 	}
 }
 
@@ -348,7 +348,7 @@ Balas STRICTLY JSON valid:
 		out.Error = "hasil vision tidak valid JSON"
 		out.TokensIn = tin
 		out.TokensOut = tout
-		out.CostIDR = estimateCostIDR(p.modelID, tin, tout)
+		out.CostIDR = p.calcCostIDR(tin, tout)
 		return out
 	}
 
@@ -368,6 +368,6 @@ Balas STRICTLY JSON valid:
 		ModelID:       p.modelID,
 		TokensIn:      tin,
 		TokensOut:     tout,
-		CostIDR:       estimateCostIDR(p.modelID, tin, tout),
+		CostIDR:       p.calcCostIDR(tin, tout),
 	}
 }

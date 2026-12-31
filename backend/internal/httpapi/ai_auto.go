@@ -987,16 +987,9 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 	if histCtx.MemoryRecallActive {
 		personality += "\n\n[RECALL MEMORI AKTIF] Percakapan ini sebelumnya pernah di-reset memorinya, namun klien/admin secara eksplisit meminta menelusuri riwayat sebelumnya. Gunakan riwayat chat & order lama yang tersedia dengan akurat."
 	}
-	model := eff.Model
-	if strings.TrimSpace(agent.ModelOverride) != "" {
-		model = strings.TrimSpace(agent.ModelOverride)
-	}
-	var provider ai.Provider
-	if eff.Mode == "live" && eff.BaseURL != "" && eff.APIKey != "" {
-		provider = ai.NewSumoPodProvider(eff.BaseURL, eff.APIKey, model)
-	} else {
-		provider = ai.NewSimulatorProvider(model)
-	}
+	resolved := s.resolveAIModelForFeature(ctx, "chat_reply", agent.ModelOverride)
+	model := resolved.ModelID
+	provider := resolved.NewProvider()
 
 	brandDisplayName, _ := s.loadBrandNameAndColor(ctx, convBrandID)
 	var stage4Ctx map[string]any
@@ -1038,7 +1031,7 @@ func (s *Server) processDebouncedInboundBatch(ctx context.Context, batch debounc
 		SystemPrompt:        personality,
 		Temperature:         agent.Temperature,
 		MaxTokens:           agent.MaxTokens,
-		ReasoningEffort:     eff.ReasoningEffort,
+		ReasoningEffort:     resolved.ReasoningEffort,
 		WorkDNDContext:      s.buildWorkDNDContextForAI(ctx),
 	})
 	if aiErr == nil && len(fileAnalysis.Attachments) > 0 {
