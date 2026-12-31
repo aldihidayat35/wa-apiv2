@@ -110,6 +110,12 @@ var (
 	stageEmailRe    = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 	stagePageNumRe  = regexp.MustCompile(`(?i)(\d+)\s*(halaman|hlm|hal|pages?|kata|words?|slide|menit)`)
 	stageLineKVRe   = regexp.MustCompile(`^\s*(?:[-*•]|\d+[.)])?\s*([^:\n]{2,55}?)\s*:\s*(.*)$`)
+	stageNatDeadlineLabeledRe = regexp.MustCompile(`(?i)\b(?:deadline|dead\s*line|dedlain|tenggat|batas\s*waktu|kumpul)\s*(?:nya|ny|ku)?\s*(?:hari|besok|lusa|minggu|senin|selasa|rabu|kamis|jumat|sabtu|malam|sore|pagi|siang|tgl|tanggal|jam|pukul|\d)[^,;\n]{0,40}`)
+	stageNatDeadlinePhraseRe  = regexp.MustCompile(`(?i)\b(?:hari\s+ini|besok|lusa|malam\s+ini|sore\s+ini|pagi\s+ini|siang\s+ini|minggu\s+depan|akhir\s+bulan|(?:tgl|tanggal)\s*\d{1,2}(?:\s+[a-z]{3,9})?(?:\s+\d{2,4})?|\d{1,2}[/\-]\d{1,2}(?:[/\-]\d{2,4})?|\d{1,2}\s+(?:jan|feb|mar|apr|mei|may|jun|jul|agu|ags|aug|sep|okt|oct|nov|des|dec)[a-z]*(?:\s+\d{2,4})?|(?:senin|selasa|rabu|kamis|jum'?at|sabtu|minggu)(?:\s+(?:pagi|siang|sore|malam|depan|besok|ini))?(?:\s+(?:jam|pukul)\s*\d{1,2}(?:[:.]\d{2})?)?|(?:jam|pukul)\s*\d{1,2}(?:[:.]\d{2})?(?:\s*(?:wib|wita|wit|pagi|siang|sore|malam))?)\b`)
+	stageNatDeadlineLeadRe    = regexp.MustCompile(`(?i)^\s*(?:deadline|dead\s*line|dedlain|tenggat|batas\s*waktu|kumpul)\s*(?:nya|ny|ku)?\s*(?:untuk|pada|di|sampai|sebelum|paling\s+lambat)?\s*`)
+	stageNatPoliteTailRe      = regexp.MustCompile(`(?i)(?:[\s,;.\-]+(?:kak|kaka|min|admin|gan|sis|ya|yaa|yah|nih|dong|deh|saja|aja|banget|bgt|mksh|makasih|thanks))+\s*$`)
+	stageNatPoliteLeadRe      = regexp.MustCompile(`(?i)^\s*(?:kak|kaka|min|admin|gan|sis|halo|hai|permisi|punten|assalamu'?alaikum|wa'?alaikumussalam)[\s,;.\-!]+`)
+	stageNatNonDataRe         = regexp.MustCompile(`(?i)^\s*(?:(?:ok|oke|okay|okey|siap|sip|baik|boleh|iya|ya|yaa|yoi|gas|lanjut|deal|setuju|terima\s*kasih|makasih|thanks|tq|bentar|sebentar|tunggu|nanti|belum|blm|gak|nggak|ga|tidak|tdk|kak|min|admin|gimana|bagaimana|berapa|kapan|apa|mana|siapa|kenapa)[\s,.!]*)+$`)
 	stageSpaceMulti     = regexp.MustCompile(`[ \t]{2,}`)
 	stageBlankLineMulti = regexp.MustCompile(`\n{3,}`)
 )
@@ -1258,7 +1264,75 @@ func parseFormSubmission(msg string, existing map[string]string, fc ServiceFormC
 			}
 		}
 	}
-	// If single missing required field and client replies with a concise value without key:value label
+	// Opportunistic natural free-text extraction when clients answer without "Label: Value" format
+	// (e.g., "untuk tugas uas kak , deadline nya besok kak").
+	trimmedMsg := strings.TrimSpace(msg)
+	if trimmedMsg != "" && !strings.Contains(trimmedMsg, "?") && !isSimpleGreetingOrPing(trimmedMsg) && !stageNatNonDataRe.MatchString(trimmedMsg) {
+		var deadlineFieldKey, detailFieldKey string
+		for _, f := range fc.RequiredFields {
+			if !f.Required || strings.TrimSpace(merged[f.Key]) != "" {
+				continue
+			}
+			fk := normalizeFieldToken(f.Key)
+			fl := normalizeFieldToken(f.Label)
+			if deadlineFieldKey == "" && (fk == "deadline" || strings.Contains(fl, "deadline") || strings.Contains(fl, "tenggat")) {
+				deadlineFieldKey = f.Key
+				continue
+			}
+			if detailFieldKey == "" && (fk == "detail" || fk == "topik" || fk == "judul" || fk == "kebutuhan" ||
+				strings.Contains(fl, "detail") || strings.Contains(fl, "kebutuhan") || strings.Contains(fl, "topik") || strings.Contains(fl, "judul") || strings.Contains(fl, "deskripsi")) {
+				detailFieldKey = f.Key
+				continue
+			}
+		}
+
+		// Only run free-text heuristic if the message wasn't already parsed strictly as K:V lines.
+		remaining := trimmedMsg
+		hasLineKV := false
+		for _, line := range strings.Split(trimmedMsg, "\n") {
+			if stageLineKVRe.MatchString(strings.TrimSpace(line)) {
+				hasLineKV = true
+				break
+			}
+		}
+		if !hasLineKV {
+			if deadlineFieldKey != "" {
+				if loc := stageNatDeadlineLabeledRe.FindStringIndex(remaining); loc != nil {
+					raw := remaining[loc[0]:loc[1]]
+					cleaned := strings.TrimSpace(stageNatDeadlineLeadRe.ReplaceAllString(raw, ""))
+					cleaned = strings.TrimSpace(stageNatPoliteTailRe.ReplaceAllString(cleaned, ""))
+					cleaned = strings.Trim(cleaned, " ,;.-–—")
+					if cleaned != "" {
+						merged[deadlineFieldKey] = cleaned
+						parsedAny = true
+						remaining = strings.TrimSpace(remaining[:loc[0]] + " " + remaining[loc[1]:])
+					}
+				} else if loc := stageNatDeadlinePhraseRe.FindStringIndex(remaining); loc != nil {
+					raw := strings.TrimSpace(remaining[loc[0]:loc[1]])
+					if raw != "" {
+						merged[deadlineFieldKey] = raw
+						parsedAny = true
+						remaining = strings.TrimSpace(remaining[:loc[0]] + " " + remaining[loc[1]:])
+					}
+				}
+			}
+
+			if detailFieldKey != "" {
+				cleaned := strings.TrimSpace(remaining)
+				cleaned = stageNatPoliteLeadRe.ReplaceAllString(cleaned, "")
+				cleaned = stageNatPoliteTailRe.ReplaceAllString(cleaned, "")
+				cleaned = strings.Trim(cleaned, " ,;.-–—")
+				// Avoid storing lone filler words or short non-meaningful tokens.
+				cleaned = stageNatPoliteTailRe.ReplaceAllString(cleaned, "")
+				cleaned = strings.Trim(cleaned, " ,;.-–—")
+				if len(cleaned) >= 4 && !stageNatNonDataRe.MatchString(cleaned) && !isSimpleGreetingOrPing(cleaned) {
+					merged[detailFieldKey] = cleaned
+					parsedAny = true
+				}
+			}
+		}
+	}
+
 	return merged, parsedAny
 }
 
