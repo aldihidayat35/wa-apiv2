@@ -73,6 +73,12 @@ const OWNER_NAV_GROUPS: NavGroup[] = [
       { to: '/broadcast', label: 'Broadcast', icon: <Megaphone className="h-5 w-5 shrink-0" strokeWidth={2.3} /> },
       { to: '/customers', label: 'Pelanggan', icon: <Users className="h-5 w-5 shrink-0" strokeWidth={2.3} /> },
       { to: '/templates', label: 'Template', icon: <Layers className="h-5 w-5 shrink-0" strokeWidth={2.3} /> },
+    ],
+  },
+  {
+    key: 'ai',
+    label: 'AI',
+    items: [
       { to: '/ai-training', label: 'Pelatihan AI', icon: <GraduationCap className="h-5 w-5 shrink-0" strokeWidth={2.3} /> },
       { to: '/ai-lab', label: 'AI Lab & Tracker', icon: <Workflow className="h-5 w-5 shrink-0" strokeWidth={2.3} /> },
       { to: '/automation', label: 'AI & Otomasi', icon: <Sparkles className="h-5 w-5 shrink-0" strokeWidth={2.3} /> },
