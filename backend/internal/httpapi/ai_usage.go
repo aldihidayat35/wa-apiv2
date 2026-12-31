@@ -88,6 +88,11 @@ var aiUsagePurposeCatalog = map[string]aiUsagePurposeMeta{
 		Label:       "Asisten AI Admin (Panel Kanan)",
 		Description: "Tanya-jawab, ringkasan chat, dan analisis order/revisi dari panel Inbox",
 	},
+	"app_guide": {
+		Purpose:     "app_guide",
+		Label:       "AI Guide Aplikasi",
+		Description: "Tanya-jawab panduan fitur & troubleshooting di dalam aplikasi",
+	},
 }
 
 func usagePurposeLabel(purpose string) (string, string) {

@@ -42,6 +42,7 @@ import { CartoonAvatar } from './CartoonAvatar';
 import { PopSelect } from './PopSelect';
 import { BrandMark } from './BrandMark';
 import { PullToRefresh } from './PullToRefresh';
+import { AIGuideDrawer } from './AIGuideDrawer';
 
 interface NavItem {
   to: string;
@@ -154,7 +155,7 @@ function formatDNDClock(iso?: string, tz = 'Asia/Jakarta'): string {
 }
 
 export function AppShell({ children }: { children: React.ReactNode }) {
-  const { user, appName, branding, timezone, gateway, dndVersion, logout } = useAuth();
+  const { user, branding, timezone, gateway, dndVersion, logout } = useAuth();
   const { brands, activeBrandId, activeBrand, setBrandId, hasBrandAccess, loadingBrands, brandQueryParam } = useBrand();
   const { toast } = useToast();
   const navigate = useNavigate();
@@ -200,6 +201,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       setDndBusy(false);
     }
   };
+
+  useEffect(() => {
+    const onShortcut = (e: KeyboardEvent) => {
+      if (e.key !== '?' || e.ctrlKey || e.metaKey || e.altKey) return;
+      const tgt = e.target as HTMLElement | null;
+      if (tgt && (tgt.tagName === 'INPUT' || tgt.tagName === 'TEXTAREA' || tgt.tagName === 'SELECT' || tgt.isContentEditable)) {
+        return;
+      }
+      e.preventDefault();
+      setHelpOpen((o) => !o);
+    };
+    window.addEventListener('keydown', onShortcut);
+    return () => window.removeEventListener('keydown', onShortcut);
+  }, []);
 
   useEffect(() => {
     if (!profileOpen && !notifOpen) return;
@@ -570,11 +585,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             )}
           </div>
 
-          {/* Help button (desktop header; inside profile dropdown on mobile) */}
+          {/* AI Guide & Help button (desktop header; inside profile dropdown on mobile) */}
           <button
             type="button"
             onClick={() => setHelpOpen(true)}
-            aria-label="Bantuan"
+            aria-label="AI Guide & Bantuan"
+            title="AI Guide & Bantuan (Shift+?)"
             className="pop-btn pop-focus hidden h-11 w-11 items-center justify-center bg-paper lg:flex"
           >
             <HelpCircle className="h-5 w-5" strokeWidth={2.4} />
@@ -798,7 +814,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     className="pop-focus flex w-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-left text-xs font-extrabold text-ink hover:bg-paper-muted"
                   >
                     <HelpCircle className="h-4 w-4" strokeWidth={2.4} />
-                    Bantuan &amp; Tentang
+                    AI Guide &amp; Bantuan
                   </button>
                 </div>
 
@@ -898,37 +914,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </main>
       </div>
 
-      {/* Help Modal */}
-      {helpOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink/45 p-4" role="dialog" aria-modal="true" aria-label="Bantuan Aplikasi">
-          <div className="pop-card w-full max-w-md p-5">
-            <div className="flex items-center justify-between">
-              <h2 className="text-xl font-black">Bantuan · {appName}</h2>
-              <button
-                type="button"
-                onClick={() => setHelpOpen(false)}
-                className="pop-btn flex h-9 w-9 items-center justify-center bg-paper"
-                aria-label="Tutup bantuan"
-              >
-                <X className="h-4 w-4" strokeWidth={2.6} />
-              </button>
-            </div>
-            <p className="mt-3 text-sm font-semibold leading-relaxed text-ink/85">
-              Aplikasi ini menggunakan arsitektur terpisah antara dashboard bisnis dan gateway WhatsApp (GOWA).
-              Seluruh percakapan, manajemen sesi, pesanan, dan pengiriman file dikelola langsung dari dashboard ini tanpa perlu membuka antarmuka GOWA.
-            </p>
-            <div className="mt-4 flex justify-end">
-              <button
-                type="button"
-                onClick={() => setHelpOpen(false)}
-                className="pop-btn bg-lemon px-4 py-2 text-sm"
-              >
-                Mengerti
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* AI Guide Drawer */}
+      <AIGuideDrawer open={helpOpen} onClose={() => setHelpOpen(false)} />
     </div>
   );
 }

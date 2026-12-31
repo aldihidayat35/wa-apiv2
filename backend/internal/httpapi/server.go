@@ -132,6 +132,8 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Get("/notifications", s.handleListNotifications)
 			pr.Post("/notifications/{id}/read", s.handleMarkNotificationRead)
 			pr.Get("/brands", s.handleListBrands)
+			pr.Get("/ai/guide/meta", s.handleGetAppGuideMeta)
+			pr.Post("/ai/guide/ask", s.handleAskAppGuide)
 
 			// Owner-only routes
 			pr.Group(func(ow chi.Router) {
