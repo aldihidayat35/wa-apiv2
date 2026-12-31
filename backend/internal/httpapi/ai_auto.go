@@ -1568,7 +1568,7 @@ type errString string
 func (e errString) Error() string { return string(e) }
 
 func isOrderStatusInquiry(msg string) bool {
-	l := strings.ToLower(strings.TrimSpace(msg))
+	l := normalizeTypoText(strings.TrimSpace(msg))
 	l = strings.Trim(l, ".!?,😊🙏 ")
 	if l == "" || len([]rune(l)) > 120 {
 		return false

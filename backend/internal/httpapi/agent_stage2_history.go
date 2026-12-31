@@ -309,7 +309,7 @@ func isPromptInjectionAttempt(msg string) bool {
 }
 
 func isPastOrderReference(msg string) bool {
-	low := strings.ToLower(strings.TrimSpace(msg))
+	low := normalizeTypoText(strings.TrimSpace(msg))
 	phrases := []string{
 		"kayak kemarin", "seperti kemarin", "sama kayak kemarin", "sama seperti kemarin",
 		"seperti sebelumnya", "kayak sebelumnya", "sama kayak sebelumnya", "sama seperti sebelumnya",

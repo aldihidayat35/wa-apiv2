@@ -342,7 +342,7 @@ func isAmbiguousAnswer(msg string) bool {
 }
 
 func isOrderIntent(msg string) bool {
-	low := strings.ToLower(msg)
+	low := normalizeTypoText(msg)
 	for _, kw := range []string{"mau pesan", "mau order", "lanjut pesan", "lanjut order", "boleh pesan", "oke pesan", "ok pesan", "siap pesan", "oke, saya mau pesan", "saya mau pesan", "iya mau", "mau lanjut", "gas pesan", "lanjut isi form", "mau isi form", "kirim form"} {
 		if strings.Contains(low, kw) {
 			return true
@@ -357,7 +357,7 @@ func isUpfrontCheckOrderIntent(msg string) bool {
 	if isOrderIntent(msg) || isPaymentDestinationRequest(msg) {
 		return true
 	}
-	low := strings.ToLower(strings.TrimSpace(msg))
+	low := normalizeTypoText(strings.TrimSpace(msg))
 	if low == "" {
 		return false
 	}
@@ -404,7 +404,7 @@ var (
 )
 
 func normalizeQRISSpelling(low string) string {
-	s := qrisTypoRe.ReplaceAllString(low, "qris$1")
+	s := qrisTypoRe.ReplaceAllString(normalizeTypoText(low), "qris$1")
 	return qrStandaloneRe.ReplaceAllString(s, "qris$1")
 }
 
@@ -449,7 +449,7 @@ func isPaymentDestinationRequest(msg string) bool {
 		"bayarnya ke mana", "bayarnya kemana",
 		"transfer ke mana", "transfer kemana",
 		"tf ke mana", "tf kemana",
-		"no rek", "nomor rekening", "rekeningnya", "minta rek", "kirim rek",
+		"no rek", "no rekening", "nomor rekening", "rekeningnya", "rekening nya", "minta rek", "minta rekening", "kirim rek", "kirim rekening",
 		"ada qris", "punya qris",
 		"minta qris", "kirim qris", "qris nya", "qrisnya", "mana qris", "scan qris",
 		"pake qris", "pakai qris", "make qris", "bayar qris", "via qris", "lewat qris",
@@ -464,7 +464,7 @@ func isPaymentDestinationRequest(msg string) bool {
 }
 
 func isDPApprovalAnswer(msg string) bool {
-	low := strings.ToLower(strings.TrimSpace(msg))
+	low := normalizeTypoText(strings.TrimSpace(msg))
 	for _, block := range []string{
 		"tunggu", "nanti", "nego", "kurang", "mahal",
 		"sebentar", "bentar", "bntr", "sabar", "otw",
@@ -500,7 +500,7 @@ func isDPApprovalAnswer(msg string) bool {
 }
 
 func isPaymentReportMessage(msg string, hasAttachment bool) bool {
-	low := strings.ToLower(strings.TrimSpace(msg))
+	low := normalizeTypoText(strings.TrimSpace(msg))
 	clean := strings.Trim(low, ".!?,😊🙏 ")
 	clean = strings.Join(strings.Fields(clean), " ")
 	for _, kw := range []string{
@@ -539,7 +539,8 @@ var (
 // stripNegatedServiceMentions removes negated or cancelled service phrases so messages like
 // "Iya kak artikel tdi batal kak" never match "Artikel" as a newly chosen or switched service.
 func stripNegatedServiceMentions(msg string) string {
-	s := negatedParenRe.ReplaceAllString(msg, " ")
+	s := normalizeTypoText(msg)
+	s = negatedParenRe.ReplaceAllString(s, " ")
 	s = negatedAfterSvcRe.ReplaceAllString(s, " ")
 	s = negatedBeforeSvcRe.ReplaceAllString(s, " ")
 	return strings.TrimSpace(s)
@@ -643,6 +644,7 @@ var (
 )
 
 func isReferenceSearchPhrase(low string) bool {
+	low = normalizeTypoText(low)
 	for _, kw := range []string{
 		"pencarian referensi",
 		"cari referensi",
@@ -678,7 +680,7 @@ func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.U
 	if cleaned == "" {
 		return uuid.Nil, "", "", 0, ServiceFormConfig{}, false
 	}
-	low := strings.ToLower(cleaned)
+	low := normalizeTypoText(cleaned)
 	type svcCand struct {
 		id    uuid.UUID
 		code  string
@@ -999,7 +1001,7 @@ func (s *Server) matchInactiveBrandServiceForMessage(ctx context.Context, brandI
 	if cleaned == "" {
 		return "", "", "", nil, false
 	}
-	low := strings.ToLower(cleaned)
+	low := normalizeTypoText(cleaned)
 	type inactiveCand struct {
 		id       uuid.UUID
 		code     string
@@ -2109,7 +2111,7 @@ func isStaleUnpaidSwitchIntent(msg string) bool {
 	if isExplicitServiceSwitch(msg) {
 		return true
 	}
-	low := strings.ToLower(strings.TrimSpace(msg))
+	low := normalizeTypoText(strings.TrimSpace(msg))
 	for _, kw := range []string{"yang baru", "yg baru", "order baru", "gak jadi", "ga jadi", "nggak jadi", "tidak jadi", "cek plagiat", "cek turnitin", "cek tuerntin", "cek ithenticate", "cek ai", "deteksi ai", "gptzero", "parafrase", "parafase", "paket cek"} {
 		if strings.Contains(low, kw) {
 			return true
@@ -2620,7 +2622,7 @@ func parseExplicitFileQuantity(msg string) int {
 }
 
 func isAdditionalFileOrReorderCue(msg string) bool {
-	low := strings.ToLower(strings.TrimSpace(msg))
+	low := normalizeTypoText(strings.TrimSpace(msg))
 	if low == "" {
 		return false
 	}
@@ -5672,7 +5674,7 @@ func isShortAffirmative(msg string) bool {
 }
 
 func isExplicitServiceSwitch(msg string) bool {
-	l := strings.ToLower(strings.TrimSpace(msg))
+	l := normalizeTypoText(strings.TrimSpace(msg))
 	for _, kw := range []string{"jadinya", "ganti ke", "ganti ", "pindah ke", "ubah ke", "gak jadi", "ga jadi", "nggak jadi", "batal ", "aja kak", "aja deh", "saja kak"} {
 		if strings.Contains(l, kw) {
 			return true

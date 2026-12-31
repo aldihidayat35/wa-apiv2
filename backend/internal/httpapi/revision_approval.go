@@ -29,7 +29,7 @@ var (
 )
 
 func isRevisionRequestIntent(msg string) bool {
-	l := strings.ToLower(strings.TrimSpace(msg))
+	l := normalizeTypoText(strings.TrimSpace(msg))
 	if l == "" {
 		return false
 	}
@@ -47,7 +47,7 @@ func isRevisionRequestIntent(msg string) bool {
 
 // isPureRevisionAsk returns true only when client asks whether they can revise without specifying concrete revision points/cancellations yet.
 func isPureRevisionAsk(msg string) bool {
-	l := strings.ToLower(strings.TrimSpace(msg))
+	l := normalizeTypoText(strings.TrimSpace(msg))
 	if !isRevisionRequestIntent(l) {
 		return false
 	}
