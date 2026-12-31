@@ -795,6 +795,7 @@ func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.U
 		{"cek turnitin", "CEK-TURNITIN"},
 		{"cek plagiasi", "CEK-TURNITIN"},
 		{"cek plagiat", "CEK-TURNITIN"},
+		{"cek plagiar", "CEK-TURNITIN"},
 		{"review jurnal", "TKT-CJR"},
 		{"mereview jurnal", "TKT-CJR"},
 		{"cjr", "TKT-CJR"},
@@ -812,7 +813,8 @@ func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.U
 		strings.Contains(low, "trunitin") ||
 		strings.Contains(low, "turnit") ||
 		strings.Contains(low, "plagiasi") ||
-		strings.Contains(low, "plagiat")
+		strings.Contains(low, "plagiat") ||
+		strings.Contains(low, "plagiar")
 	hasAITerm := aiTermRe.MatchString(low)
 	hasParafraseTerm := strings.Contains(low, "parafrase") ||
 		strings.Contains(low, "parafase") ||
@@ -952,6 +954,9 @@ func (s *Server) matchBrandServiceForMessage(ctx context.Context, brandID uuid.U
 		{"turnitn", "CEK-TURNITIN"},
 		{"trunitin", "CEK-TURNITIN"},
 		{"turnit", "CEK-TURNITIN"},
+		{"plagiasi", "CEK-TURNITIN"},
+		{"plagiat", "CEK-TURNITIN"},
+		{"plagiar", "CEK-TURNITIN"},
 		{"parafrase", "PRF-20"},
 		{"parafase", "PRF-20"},
 		{"video animasi", "VID-ANIM-S"},

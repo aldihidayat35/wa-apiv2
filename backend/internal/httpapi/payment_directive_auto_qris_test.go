@@ -273,3 +273,163 @@ func TestPaymentDirectiveAutoQRISFlow6283190767928(t *testing.T) {
 		t.Fatalf("expected catalog DP between 10000-15000 (not 50000), got type=%q amt=%d", inv3Type, inv3Amt)
 	}
 }
+
+func TestRafisGagah6281318788459ExactPaymentDirectiveAndServiceAttribution(t *testing.T) {
+	srv, pool, _, _, _ := setupTestServer(t)
+	ctx := context.Background()
+	brandID := uuid.MustParse("00000000-0000-4000-8000-000000000101")
+
+	var prevQRIS []byte
+	hadQRIS := pool.QueryRow(ctx, `SELECT value FROM app_settings WHERE key='payment_qris'`).Scan(&prevQRIS) == nil
+	qCfg, _ := json.Marshal(map[string]any{
+		"enabled":        true,
+		"provider_label": "Test QRIS",
+		"static_payload": testValidStaticQRISPayload(),
+	})
+	_, _ = pool.Exec(ctx, `
+		INSERT INTO app_settings (key, value, updated_at) VALUES ('payment_qris', $1::jsonb, NOW())
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+	`, string(qCfg))
+
+	var cekSvcID uuid.UUID
+	var createdCek bool
+	if pool.QueryRow(ctx, `SELECT id FROM services WHERE brand_id=$1 AND UPPER(code)='CEK-TURNITIN' LIMIT 1`, brandID).Scan(&cekSvcID) != nil {
+		cekSvcID = uuid.New()
+		_, err := pool.Exec(ctx, `
+			INSERT INTO services (id, brand_id, code, name, category, skill_required, unit, base_price, duration_days, revision_limit, is_fixed_price, is_active)
+			VALUES ($1,$2,'CEK-TURNITIN','Cek Turnitin','Pengecekan Plagiasi & AI','turnitin','dokumen',10000,1,0,TRUE,TRUE)
+		`, cekSvcID, brandID)
+		if err != nil {
+			t.Fatalf("insert CEK-TURNITIN: %v", err)
+		}
+		createdCek = true
+	}
+
+	// 1. Exact Trace 3 reply must be detected AND yield Rp10.000 (never 0, never page count 14!).
+	trace3Reply := "Siap Kak, file jurnalnya (14 halaman) sudah kami terima ya. Untuk cek Turnitin pembayarannya di awal Rp10.000, silakan payment di sini ya Kak 😊"
+	if !looksLikeQRISPromiseText(trace3Reply) {
+		t.Fatalf("expected looksLikeQRISPromiseText=true for exact Trace 3 reply")
+	}
+	if got := extractPaymentDirectiveAmount(trace3Reply); got != 10000 {
+		t.Fatalf("expected extractPaymentDirectiveAmount=10000 for exact Trace 3 reply, got %d", got)
+	}
+
+	// 2. Plagiarism spelling variants ("plagiatrisme" & "plagiarisme") must match CEK-TURNITIN.
+	for _, msg := range []string{"bisa cek plagiatrisme kak?", "mau cek plagiarisme kak"} {
+		_, code, _, _, _, ok := srv.matchBrandServiceForMessage(ctx, brandID, msg)
+		if !ok || code != "CEK-TURNITIN" {
+			t.Fatalf("matchBrandServiceForMessage(%q) = ok:%v code:%q, want CEK-TURNITIN", msg, ok, code)
+		}
+	}
+
+	// 3. Exact Trace 5 self-healing claim must also trigger looksLikeQRISPromiseText.
+	trace5Reply := "QRIS pembayarannya dikirim otomatis di chat ini ya Kak, coba dicek lagi di atasnya ya 😊"
+	if !looksLikeQRISPromiseText(trace5Reply) {
+		t.Fatalf("expected looksLikeQRISPromiseText=true for exact Trace 5 reply")
+	}
+
+	dev := "dev-rafis-" + uuid.NewString()[:4]
+	_, _ = pool.Exec(ctx, `INSERT INTO brand_devices (device_id, brand_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, dev, brandID)
+
+	var custIDs, convIDs []uuid.UUID
+	newChat := func(name string) (uuid.UUID, uuid.UUID, string) {
+		phone := fmt.Sprintf("628131%07d", time.Now().UnixNano()%10000000)
+		jid := phone + "@s.whatsapp.net"
+		cid, cvid := uuid.New(), uuid.New()
+		_, _ = pool.Exec(ctx, `INSERT INTO customers (id, brand_id, wa_jid, phone, name, avatar_seed) VALUES ($1,$2,$3,$4,$5,'rg')`, cid, brandID, jid, phone, name)
+		_, _ = pool.Exec(ctx, `INSERT INTO conversations (id, brand_id, gateway_device_id, customer_id, ai_mode, chat_version) VALUES ($1,$2,$3,$4,'auto',1)`, cvid, brandID, dev, cid)
+		custIDs = append(custIDs, cid)
+		convIDs = append(convIDs, cvid)
+		return cid, cvid, jid
+	}
+
+	t.Cleanup(func() {
+		for _, cvid := range convIDs {
+			_, _ = pool.Exec(ctx, `DELETE FROM chat_attachments WHERE conversation_id=$1`, cvid)
+			_, _ = pool.Exec(ctx, `DELETE FROM ai_runs WHERE conversation_id=$1`, cvid)
+			_, _ = pool.Exec(ctx, `DELETE FROM agent_inbound_events WHERE conversation_id=$1`, cvid)
+			_, _ = pool.Exec(ctx, `DELETE FROM invoices WHERE order_id IN (SELECT id FROM orders WHERE conversation_id=$1)`, cvid)
+			_, _ = pool.Exec(ctx, `DELETE FROM messages WHERE conversation_id=$1`, cvid)
+			_, _ = pool.Exec(ctx, `DELETE FROM orders WHERE conversation_id=$1`, cvid)
+			_, _ = pool.Exec(ctx, `DELETE FROM conversations WHERE id=$1`, cvid)
+		}
+		for _, cid := range custIDs {
+			_, _ = pool.Exec(ctx, `DELETE FROM customers WHERE id=$1`, cid)
+		}
+		_, _ = pool.Exec(ctx, `DELETE FROM brand_devices WHERE device_id=$1`, dev)
+		if createdCek {
+			_, _ = pool.Exec(ctx, `DELETE FROM services WHERE id=$1`, cekSvcID)
+		}
+		if hadQRIS {
+			_, _ = pool.Exec(ctx, `UPDATE app_settings SET value=$1::jsonb WHERE key='payment_qris'`, string(prevQRIS))
+		} else {
+			_, _ = pool.Exec(ctx, `DELETE FROM app_settings WHERE key='payment_qris'`)
+		}
+	})
+
+	// 4. Full DB test: brand-new client (0 prior orders) + uploaded DOCX -> Trace 3 emits 1-bubble QRIS,
+	//    creates CEK-TURNITIN draft (NOT "Tugas Custom"), and links the DOCX attachment.
+	c1, cv1, j1 := newChat("Rafis Gagah")
+	attID := uuid.New()
+	_, _ = pool.Exec(ctx, `
+		INSERT INTO chat_attachments (id, brand_id, device_id, conversation_id, customer_id, gateway_message_id, media_type, filename, mime_type, detected_kind, processing_status, received_at)
+		VALUES ($1,$2,$3,$4,$5,'RG-DOC-1','document','jurnal_hukum_laut.docx','application/vnd.openxmlformats-officedocument.wordprocessingml.document','docx','complete',NOW())
+	`, attID, brandID, dev, cv1, c1)
+
+	qid, sent := srv.emitQRISIfPaymentDirective(ctx, brandID, cv1, c1, dev, j1, trace3Reply)
+	if !sent || qid == "" {
+		t.Fatalf("expected 1-bubble QRIS emitted on exact Trace 3 reply for brand-new client")
+	}
+
+	var ordID uuid.UUID
+	var svcID *uuid.UUID
+	var ordTitle string
+	var ordNet int64
+	if err := pool.QueryRow(ctx, `
+		SELECT id, service_id, title, net_amount FROM orders WHERE conversation_id=$1 ORDER BY created_at DESC LIMIT 1
+	`, cv1).Scan(&ordID, &svcID, &ordTitle, &ordNet); err != nil {
+		t.Fatalf("expected draft order created, err=%v", err)
+	}
+	if svcID == nil || *svcID != cekSvcID || ordTitle != "Cek Turnitin" || ordNet != 10000 {
+		t.Fatalf("expected CEK-TURNITIN draft 10000, got svcID=%v title=%q net=%d", svcID, ordTitle, ordNet)
+	}
+	var linkedID *uuid.UUID
+	_ = pool.QueryRow(ctx, `SELECT linked_order_id FROM chat_attachments WHERE id=$1`, attID).Scan(&linkedID)
+	if linkedID == nil || *linkedID != ordID {
+		t.Fatalf("expected DOCX attachment linked to %s, got %v", ordID, linkedID)
+	}
+
+	var imgCnt int
+	var imgCaption string
+	_ = pool.QueryRow(ctx, `SELECT COUNT(*) FROM messages WHERE conversation_id=$1 AND direction='outbound' AND content_type='image'`, cv1).Scan(&imgCnt)
+	_ = pool.QueryRow(ctx, `SELECT COALESCE(body,'') FROM messages WHERE conversation_id=$1 AND direction='outbound' AND content_type='image' ORDER BY sent_at DESC LIMIT 1`, cv1).Scan(&imgCaption)
+	if imgCnt != 1 || imgCaption != trace3Reply {
+		t.Fatalf("expected 1 QRIS image bubble with exact Trace 3 caption, got count=%d caption=%q", imgCnt, imgCaption)
+	}
+
+	// Second call (Trace 5) MUST be blocked cleanly (NO duplicate QRIS).
+	if _, sentDup := srv.emitQRISIfPaymentDirective(ctx, brandID, cv1, c1, dev, j1, trace5Reply); sentDup {
+		t.Fatalf("expected NO duplicate QRIS when Trace 5 runs after QRIS already sent")
+	}
+
+	// 5. Self-healing test: brand-new client with NO draft yet and prior outbound Turnitin Rp10.000 message ->
+	//    Trace 5 reply MUST emit 1-bubble QRIS Rp10.000 attributed to CEK-TURNITIN.
+	c2, cv2, j2 := newChat("Rafis SelfHeal")
+	_, _ = pool.Exec(ctx, `
+		INSERT INTO messages (id, conversation_id, gateway_account, direction, origin, content_type, body, delivery_status, sent_at)
+		VALUES ($1,$2,$3,'outbound','ai','text',$4,'sent',NOW()-interval '1 minute')
+	`, uuid.New(), cv2, dev, trace3Reply)
+
+	qid2, sent2 := srv.emitQRISIfPaymentDirective(ctx, brandID, cv2, c2, dev, j2, trace5Reply)
+	if !sent2 || qid2 == "" {
+		t.Fatalf("expected self-healing QRIS emitted on Trace 5 when QRIS had not been sent yet")
+	}
+	var ord2Svc *uuid.UUID
+	var ord2Net int64
+	if err := pool.QueryRow(ctx, `SELECT service_id, net_amount FROM orders WHERE conversation_id=$1 ORDER BY created_at DESC LIMIT 1`, cv2).Scan(&ord2Svc, &ord2Net); err != nil {
+		t.Fatalf("expected draft order created on self-heal, err=%v", err)
+	}
+	if ord2Svc == nil || *ord2Svc != cekSvcID || ord2Net != 10000 {
+		t.Fatalf("expected self-healed CEK-TURNITIN 10000, got svc=%v net=%d", ord2Svc, ord2Net)
+	}
+}

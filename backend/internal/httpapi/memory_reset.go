@@ -940,7 +940,7 @@ func (s *Server) tryHandleProactivePaymentProof(
 			resetAt := s.loadConversationMemoryResetAt(ctx, convID)
 			if mRows, merr := s.pool.Query(ctx, `
 				SELECT COALESCE(body, '') FROM messages
-				WHERE conversation_id = $1 AND direction = 'inbound'
+				WHERE conversation_id = $1 AND direction IN ('inbound', 'outbound')
 				  AND sent_at >= NOW() - interval '60 minutes'
 				  AND ($2::timestamptz IS NULL OR sent_at >= $2)
 				ORDER BY sent_at DESC LIMIT 10

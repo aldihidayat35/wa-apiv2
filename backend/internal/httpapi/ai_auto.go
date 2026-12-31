@@ -1238,8 +1238,9 @@ var (
 	aiPayDirectiveActionRe          = regexp.MustCompile(`(?i)\b(?:tinggal|silakan|silahkan|boleh\s+langsung|bisa\s+langsung|yuk\s+langsung|lanjut)\s+(?:bayar|pembayaran|payment|transfer|tf|dp|scan)\b`)
 	aiPayViaQRISRe                  = regexp.MustCompile(`(?i)\b(?:bayar|pembayaran|payment|transfer|tf|dp)\b[^.\n]{0,50}?\b(?:lewat|via|pakai|pake|ke)\s+qris\b`)
 	aiQRISSentHereRe                = regexp.MustCompile(`(?i)\b(?:lewat|via)\s+qris\b[^.\n]{0,35}?\b(?:yang\s+dikirim|di\s+sini|ini|sekarang)\b`)
-	aiPayDirectiveMoneyAfterRe      = regexp.MustCompile(`(?i)\b(?:bayar|dp(?:-nya|nya)?|payment|transfer|tf|sebesar|nominal|pelunasan|total|cek(?:-nya|nya)?|biaya(?:-nya|nya)?|harga(?:-nya|nya)?)\b[^.\n]{0,30}?(` + moneyTokenPattern + `)`)
+	aiPayDirectiveMoneyAfterRe      = regexp.MustCompile(`(?i)\b(?:bayar|pembayaran(?:-nya|nya)?|di\s+awal|lunas(?:\s+di\s+awal)?|dp(?:-nya|nya)?|payment|transfer|tf|sebesar|nominal|pelunasan|total|cek(?:-nya|nya)?|biaya(?:-nya|nya)?|harga(?:-nya|nya)?)\b[^.\n]{0,60}?(` + moneyTokenPattern + `)`)
 	aiPayDirectiveMoneyBeforeQRISRe = regexp.MustCompile(`(?i)(` + moneyTokenPattern + `)(?:-nya|nya)?\s*(?:lewat|via|ke|pakai|pake)\s+qris\b`)
+	aiPayDirectiveFallbackMoneyRe   = regexp.MustCompile(`(?i)(` + moneyTokenPattern + `)`)
 	aiMoneyRangeRe                  = regexp.MustCompile(`(?i)(?:rp\.?\s*)?\d[\d.,]*\s*(?:k|rb|ribu)?\s*(?:-|–|—|s/?d|sampai)\s*(?:rp\.?\s*)?\d[\d.,]*\s*(?:k|rb|ribu)?`)
 	aiPostPaymentRe                 = regexp.MustCompile(`(?i)(?:kami\s+cek\s+dulu\s+pembayaran|sudah\s+terkonfirmasi|pembayaran[^\n.]{0,30}diterima|bukti\s+pembayaran[^\n.]{0,30}diterima|sudah\s+kami\s+terima\s+pembayaran|langsung\s+kami\s+proses|\bsudah\s+bayar\b|\bsudah\s+lunas\b)`)
 )
@@ -1269,6 +1270,13 @@ func looksLikeQRISPromiseText(body string) bool {
 		"silakan payment di sini",
 		"silahkan payment di sini",
 		"payment di sini",
+		"qris pembayarannya dikirim",
+		"dikirim otomatis di chat ini",
+		"qris sudah kami kirim",
+		"qris-nya sudah dikirim",
+		"qrisnya sudah dikirim",
+		"qris-nya sudah kami kirim",
+		"qrisnya sudah kami kirim",
 	}
 	for _, kw := range directClaims {
 		if strings.Contains(low, kw) {
@@ -1329,6 +1337,11 @@ func extractPaymentDirectiveAmount(body string) int64 {
 			return val
 		}
 	}
+	if m := aiPayDirectiveFallbackMoneyRe.FindStringSubmatch(cleaned); len(m) == 2 {
+		if val := parseIndonesianMoneyToken(m[1]); val >= 1000 {
+			return val
+		}
+	}
 	return 0
 }
 
@@ -1366,6 +1379,41 @@ func (s *Server) emitQRISIfPaymentDirective(ctx context.Context, brandID, convID
 	lowReply := strings.ToLower(reply)
 	var emitAmt int64
 	var isFull bool
+
+	// Fallback when a confirmed payment-directive / self-healing QRIS claim lacks an inline amount
+	// and no unpaid draft exists yet (e.g. "QRIS pembayarannya dikirim otomatis di chat ini ya Kak").
+	if !found && explicitAmt < 1000 {
+		if _, mCode, mName, mPrice, _, matched := s.matchBrandServiceForMessage(ctx, brandID, reply); matched && mPrice >= 1000 && isUpfrontFullPaymentService(mCode, mName) {
+			explicitAmt = mPrice
+		} else {
+			resetAt := s.loadConversationMemoryResetAt(ctx, convID)
+			if mRows, merr := s.pool.Query(ctx, `
+				SELECT COALESCE(body, '') FROM messages
+				WHERE conversation_id = $1 AND direction IN ('inbound', 'outbound')
+				  AND sent_at >= NOW() - interval '30 minutes'
+				  AND ($2::timestamptz IS NULL OR sent_at >= $2)
+				ORDER BY sent_at DESC LIMIT 6
+			`, convID, resetAt); merr == nil {
+				var recentTexts []string
+				for mRows.Next() {
+					var rb string
+					if mRows.Scan(&rb) == nil && strings.TrimSpace(rb) != "" {
+						recentTexts = append(recentTexts, rb)
+					}
+				}
+				mRows.Close()
+				for _, rb := range recentTexts {
+					if _, mCode, mName, mPrice, _, matched := s.matchBrandServiceForMessage(ctx, brandID, rb); matched && mPrice >= 1000 && isUpfrontFullPaymentService(mCode, mName) {
+						explicitAmt = mPrice
+						if lowReply != "" && !strings.Contains(lowReply, strings.ToLower(mName)) {
+							lowReply = lowReply + " " + strings.ToLower(mName)
+						}
+						break
+					}
+				}
+			}
+		}
+	}
 
 	if found {
 		upfront := isUpfrontFullPaymentService(pSvcCode, pSvcName)
@@ -1427,11 +1475,74 @@ func (s *Server) emitQRISIfPaymentDirective(ctx context.Context, brandID, convID
 				upfrontReorder = isUpfrontFullPaymentService(cSvcCode, cSvcName) || upfrontReorder
 			}
 		}
+		// For brand-new clients (no closed order), match catalog service directly from the reply text (or recent 30m chat).
+		if matchedSvcPtr == nil {
+			if mID, mCode, mName, mPrice, _, matched := s.matchBrandServiceForMessage(ctx, brandID, reply); matched && mPrice > 0 {
+				if explicitAmt == mPrice {
+					sid := mID
+					matchedSvcPtr = &sid
+					orderTitle = mName
+					upfrontReorder = isUpfrontFullPaymentService(mCode, mName) || upfrontReorder
+				} else if explicitAmt > mPrice && explicitAmt%mPrice == 0 && explicitAmt/mPrice <= 10 {
+					sid := mID
+					matchedSvcPtr = &sid
+					qty := explicitAmt / mPrice
+					orderTitle = fmt.Sprintf("%s (%d file)", mName, qty)
+					upfrontReorder = isUpfrontFullPaymentService(mCode, mName) || upfrontReorder
+				}
+			}
+		}
+		if matchedSvcPtr == nil {
+			resetAt := s.loadConversationMemoryResetAt(ctx, convID)
+			if mRows, merr := s.pool.Query(ctx, `
+				SELECT COALESCE(body, '') FROM messages
+				WHERE conversation_id = $1 AND direction IN ('inbound', 'outbound')
+				  AND sent_at >= NOW() - interval '30 minutes'
+				  AND ($2::timestamptz IS NULL OR sent_at >= $2)
+				ORDER BY sent_at DESC LIMIT 6
+			`, convID, resetAt); merr == nil {
+				var recentTexts []string
+				for mRows.Next() {
+					var rb string
+					if mRows.Scan(&rb) == nil && strings.TrimSpace(rb) != "" {
+						recentTexts = append(recentTexts, rb)
+					}
+				}
+				mRows.Close()
+				for _, rb := range recentTexts {
+					if mID, mCode, mName, mPrice, _, matched := s.matchBrandServiceForMessage(ctx, brandID, rb); matched && mPrice > 0 {
+						if explicitAmt == mPrice {
+							sid := mID
+							matchedSvcPtr = &sid
+							orderTitle = mName
+							upfrontReorder = isUpfrontFullPaymentService(mCode, mName) || upfrontReorder
+							break
+						} else if explicitAmt > mPrice && explicitAmt%mPrice == 0 && explicitAmt/mPrice <= 10 {
+							sid := mID
+							matchedSvcPtr = &sid
+							qty := explicitAmt / mPrice
+							orderTitle = fmt.Sprintf("%s (%d file)", mName, qty)
+							upfrontReorder = isUpfrontFullPaymentService(mCode, mName) || upfrontReorder
+							break
+						}
+					}
+				}
+			}
+		}
 
 		if newOID, newCode, _, uerr := s.upsertCustomOrderForDPOffer(ctx, brandID, convID, custID, orderTitle, explicitAmt, explicitAmt, reply); uerr == nil {
 			if matchedSvcPtr != nil {
 				_, _ = s.pool.Exec(ctx, `UPDATE orders SET service_id = $2, title = $3, updated_at = NOW() WHERE id = $1`, newOID, *matchedSvcPtr, orderTitle)
 			}
+			// Link any recent unlinked non-payment document uploaded in the last 30m to the new order.
+			_, _ = s.pool.Exec(ctx, `
+				UPDATE chat_attachments SET linked_order_id = $3, updated_at = NOW()
+				WHERE brand_id = $1 AND conversation_id = $2
+				  AND linked_order_id IS NULL
+				  AND COALESCE(inferred_role, '') <> 'payment_proof'
+				  AND (media_type = 'document' OR detected_kind IN ('docx','pdf','text'))
+				  AND received_at >= NOW() - interval '30 minutes'
+			`, brandID, convID, newOID)
 			pOrdID = newOID
 			pOrdCode = newCode
 			emitAmt = explicitAmt
