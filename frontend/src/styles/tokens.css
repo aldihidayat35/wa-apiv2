@@ -23,6 +23,28 @@ body {
   background-color: var(--paper);
   color: var(--ink);
   overscroll-behavior-y: auto;
+  -webkit-text-size-adjust: 100%;
+  touch-action: manipulation;
+}
+
+/* Prevent iOS Safari & iOS PWA auto-zoom when focusing inputs/textareas/selects (< 16px triggers WebKit zoom).
+   Scoped to iOS WebKit & coarse touch devices so desktop compact typography stays unchanged. */
+@supports (-webkit-touch-callout: none) {
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']):not([type='hidden']):not([type='button']):not([type='submit']):not([type='reset']):not([type='color']),
+  textarea,
+  select,
+  [contenteditable='true'] {
+    font-size: 16px !important;
+  }
+}
+
+@media (hover: none) and (pointer: coarse) and (max-width: 1024px) {
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']):not([type='hidden']):not([type='button']):not([type='submit']):not([type='reset']):not([type='color']),
+  textarea,
+  select,
+  [contenteditable='true'] {
+    font-size: 16px !important;
+  }
 }
 
 #root {

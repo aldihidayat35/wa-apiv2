@@ -710,7 +710,7 @@ self.addEventListener('fetch', (event) => {
       fetch(req, { cache: 'no-store' }).catch(
         () =>
           new Response(
-            '<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%s · Offline</title></head><body style="font-family:sans-serif;background:#FFFBF2;color:#10100F;padding:32px;text-align:center;"><h2>Tidak Ada Koneksi</h2><p>Periksa jaringan internet Anda lalu muat ulang halaman.</p><button onclick="location.reload()" style="padding:10px 18px;border:2px solid #10100F;background:#B8F2C6;border-radius:10px;font-weight:bold;">Muat Ulang</button></body></html>',
+            '<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover"><title>%s · Offline</title></head><body style="font-family:sans-serif;background:#FFFBF2;color:#10100F;padding:32px;text-align:center;"><h2>Tidak Ada Koneksi</h2><p>Periksa jaringan internet Anda lalu muat ulang halaman.</p><button onclick="location.reload()" style="padding:10px 18px;border:2px solid #10100F;background:#B8F2C6;border-radius:10px;font-weight:bold;">Muat Ulang</button></body></html>',
             { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
           )
       )
